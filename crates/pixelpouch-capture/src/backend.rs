@@ -20,6 +20,16 @@ pub struct Capture {
     pub image: RgbaImage,
     /// The captured area in virtual-desktop units.
     pub bounds: Rect,
+    /// The window this is a capture of, for window captures.
+    pub window: Option<CapturedWindow>,
+}
+
+/// Metadata about the window a capture shows, kept for search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedWindow {
+    pub title: String,
+    /// Name of the owning application.
+    pub app_name: String,
 }
 
 /// A source of screen pixels.
@@ -57,6 +67,7 @@ pub trait CaptureBackend {
         Ok(Capture {
             image,
             bounds: monitor.bounds,
+            window: None,
         })
     }
 
@@ -124,6 +135,7 @@ pub(crate) fn compose(
         return Ok(Capture {
             image,
             bounds: rect,
+            window: None,
         });
     }
 
@@ -157,6 +169,7 @@ pub(crate) fn compose(
     Ok(Capture {
         image: out,
         bounds: rect,
+        window: None,
     })
 }
 

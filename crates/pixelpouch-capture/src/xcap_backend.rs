@@ -58,17 +58,59 @@ fn pixel_size(bounds: Rect, _scale_factor: f32) -> Size {
     bounds.size()
 }
 
-fn window_info(w: &xcap::Window) -> xcap::XCapResult<WindowInfo> {
+fn window_info(w: &xcap::Window, z_order: i32) -> xcap::XCapResult<WindowInfo> {
     Ok(WindowInfo {
         id: WindowId(w.id()?),
         title: w.title()?,
         app_name: w.app_name()?,
         pid: w.pid()?,
+        // Windows: DWM extended frame bounds, which leave out the invisible
+        // resize border and the shadow. macOS: the frame without shadow.
+        // X11: the client area only; `x11::adjust_frames` adds the frame.
         bounds: Rect::new(w.x()?, w.y()?, w.width()?, w.height()?),
-        z_order: w.z()?,
+        z_order,
         is_minimized: w.is_minimized()?,
+        // xcap's X11 implementation reports the minimized state here;
+        // `x11::adjust_frames` reads the real one.
+        is_maximized: cfg!(not(target_os = "linux")) && w.is_maximized()?,
+        corner_radius: 0,
     })
 }
+
+/// Windows that are part of the macOS desktop itself rather than apps.
+#[cfg(target_os = "macos")]
+fn is_system_window(w: &WindowInfo) -> bool {
+    matches!(
+        w.app_name.as_str(),
+        "Window Server" | "Dock" | "WindowManager"
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn is_system_window(_w: &WindowInfo) -> bool {
+    false
+}
+
+/// Windows 11 rounds the corners of floating windows by 8 effective
+/// pixels; desktop units on Windows are physical pixels.
+#[cfg(windows)]
+fn set_corner_radius(windows: &mut [WindowInfo], monitors: &[MonitorInfo]) {
+    const WINDOWS_11_BUILD: u32 = 22000;
+    if windows_version::OsVersion::current().build < WINDOWS_11_BUILD {
+        return;
+    }
+    for w in windows {
+        let scale = crate::geometry::monitor_at(monitors, w.bounds.center())
+            .map_or(1.0, |m| m.scale_factor);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            w.corner_radius = (8.0 * scale).round() as u32;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+const fn set_corner_radius(_windows: &mut [WindowInfo], _monitors: &[MonitorInfo]) {}
 
 impl CaptureBackend for XcapBackend {
     fn monitors(&self) -> Result<Vec<MonitorInfo>> {
@@ -80,17 +122,25 @@ impl CaptureBackend for XcapBackend {
     }
 
     fn windows(&self) -> Result<Vec<WindowInfo>> {
-        let mut windows: Vec<WindowInfo> = xcap::Window::all()
-            .map_err(capture_err)?
+        // xcap lists windows topmost first. Its per-window `z()` lists all
+        // windows again, so the stacking order comes from the position.
+        let all = xcap::Window::all().map_err(capture_err)?;
+        let count = i32::try_from(all.len()).unwrap_or(i32::MAX);
+        let mut windows: Vec<WindowInfo> = all
             .iter()
+            .zip((0..count).rev())
             // Windows can close while we enumerate; skip those that vanish.
-            .filter_map(|w| {
-                window_info(w)
+            .filter_map(|(w, z)| {
+                window_info(w, z)
                     .inspect_err(|e| tracing::debug!("skipping window: {e}"))
                     .ok()
             })
-            .filter(|w| !w.bounds.is_empty())
+            .filter(|w| !is_system_window(w))
             .collect();
+        #[cfg(target_os = "linux")]
+        crate::x11::adjust_frames(&mut windows);
+        windows.retain(|w| !w.bounds.is_empty());
+        set_corner_radius(&mut windows, &self.monitors()?);
         windows.sort_by_key(|w| std::cmp::Reverse(w.z_order));
         Ok(windows)
     }
