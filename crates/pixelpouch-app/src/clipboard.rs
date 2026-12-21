@@ -18,12 +18,24 @@ impl std::fmt::Debug for Clipboard {
 }
 
 impl Clipboard {
-    pub fn copy_image(&mut self, image: &RgbaImage) -> Result<(), String> {
-        let clipboard = match &mut self.inner {
+    fn open(&mut self) -> Result<&mut arboard::Clipboard, String> {
+        Ok(match &mut self.inner {
             Some(c) => c,
             slot @ None => slot.insert(arboard::Clipboard::new().map_err(|e| e.to_string())?),
-        };
-        clipboard
+        })
+    }
+
+    /// Puts files on the clipboard, to paste into a file manager or an app
+    /// that takes files.
+    pub fn copy_files(&mut self, files: &[std::path::PathBuf]) -> Result<(), String> {
+        self.open()?
+            .set()
+            .file_list(files)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn copy_image(&mut self, image: &RgbaImage) -> Result<(), String> {
+        self.open()?
             .set_image(arboard::ImageData {
                 width: image.width() as usize,
                 height: image.height() as usize,

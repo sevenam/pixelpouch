@@ -28,6 +28,7 @@ interprocess.workspace = true
 arboard.workspace = true
 directories.workspace = true
 image.workspace = true
+jiff.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["global_shortcuts"] }

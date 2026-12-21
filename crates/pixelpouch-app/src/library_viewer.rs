@@ -1,0 +1,814 @@
+//! The single-image viewer: one screenshot at a time, with zoom and pan,
+//! next and previous by arrow keys, and a panel with its details.
+//!
+//! Images are decoded on a worker thread and arrive as textures; until then
+//! the grid's thumbnail is shown stretched, so the viewer opens at once.
+//! The neighbours are decoded ahead, so stepping through is instant too.
+//! The GPU has no mipmaps here, so the worker also makes half and quarter
+//! size copies, used when the image is shown that small, which keeps text
+//! in a zoomed-out screenshot from shimmering.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use pixelpouch_library::{Library, Screenshot, thumbs};
+
+use crate::library_actions::{self, Command};
+use crate::library_grid::Grid;
+use crate::thumbnails::Thumbnails;
+
+/// Zoom limits, as a multiple of the image's own size.
+const MIN_ZOOM: f32 = 0.02;
+const MAX_ZOOM: f32 = 32.0;
+/// Each zoom step (keys, buttons) multiplies or divides by this.
+const ZOOM_STEP: f32 = 1.25;
+/// How many points of mouse wheel scroll double the zoom.
+const WHEEL_POINTS_PER_DOUBLING: f32 = 240.0;
+/// How many smaller copies to make: 1/2, 1/4.
+const LEVELS: u32 = 2;
+
+/// A decoded image: the full size first, then smaller copies as they are
+/// made, in order.
+struct Decoded {
+    levels: Vec<egui::TextureHandle>,
+    /// The size of the image itself, which the largest texture may be
+    /// smaller than if it was over the GPU's limit.
+    size: egui::Vec2,
+}
+
+enum Slot {
+    Loading,
+    Ready(Decoded),
+    Failed(String),
+}
+
+enum Done {
+    Level {
+        id: i64,
+        texture: egui::TextureHandle,
+        size: [u32; 2],
+        elapsed: Duration,
+    },
+    Failed {
+        id: i64,
+        error: String,
+    },
+}
+
+/// What the worker should decode, most wanted first.
+#[derive(Default)]
+struct Wanted {
+    queue: Vec<(i64, PathBuf)>,
+    stop: bool,
+}
+
+/// Decodes screenshots for the viewer on a thread of its own. It lives as
+/// long as the library is open, so the grid can have the focused
+/// screenshot decoded before the viewer opens on it.
+pub struct Loader {
+    wanted: Arc<(Mutex<Wanted>, Condvar)>,
+    done: mpsc::Receiver<Done>,
+    slots: HashMap<i64, Slot>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Loader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Loader")
+            .field("images", &self.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Loader {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let wanted = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
+        let (tx, done) = mpsc::channel();
+        let ctx = ctx.clone();
+        let shared = Arc::clone(&wanted);
+        let thread = std::thread::Builder::new()
+            .name("viewer".into())
+            .spawn(move || worker(&ctx, &shared, &tx))
+            .inspect_err(|e| tracing::error!(error = %e, "could not start the viewer's worker"))
+            .ok();
+        Self {
+            wanted,
+            done,
+            slots: HashMap::new(),
+            thread,
+        }
+    }
+
+    /// Asks for these screenshots, most wanted first, and forgets the
+    /// decoded images of any others.
+    pub fn want(&mut self, library: &Library, items: &[&Screenshot]) {
+        self.slots.retain(|id, _| items.iter().any(|s| s.id == *id));
+        let queue = items
+            .iter()
+            .filter(|s| !self.slots.contains_key(&s.id))
+            .map(|s| (s.id, library.file_path(s)))
+            .collect::<Vec<_>>();
+        if queue.is_empty() {
+            return;
+        }
+        for (id, _) in &queue {
+            self.slots.insert(*id, Slot::Loading);
+        }
+        if self.thread.is_none() {
+            for (id, _) in queue {
+                self.slots
+                    .insert(id, Slot::Failed("the viewer could not start".into()));
+            }
+            return;
+        }
+        let (lock, condvar) = &*self.wanted;
+        let mut wanted = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // What is no longer wanted is dropped, so it isn't decoded for nothing.
+        wanted.queue = queue;
+        condvar.notify_one();
+    }
+
+    pub fn receive(&mut self) {
+        while let Ok(done) = self.done.try_recv() {
+            match done {
+                Done::Level {
+                    id,
+                    texture,
+                    size,
+                    elapsed,
+                } => match self.slots.get_mut(&id) {
+                    Some(Slot::Ready(decoded)) => decoded.levels.push(texture),
+                    Some(slot @ Slot::Loading) => {
+                        tracing::debug!(id, ?elapsed, "viewer image decoded");
+                        #[allow(clippy::cast_precision_loss)]
+                        let size = egui::vec2(size[0] as f32, size[1] as f32);
+                        *slot = Slot::Ready(Decoded {
+                            levels: vec![texture],
+                            size,
+                        });
+                    }
+                    // No longer wanted.
+                    _ => {}
+                },
+                Done::Failed { id, error } => {
+                    if let Some(slot) = self.slots.get_mut(&id) {
+                        *slot = Slot::Failed(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.wanted;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
+        condvar.notify_one();
+        // Not joined: a decode in progress finishes on its own and its
+        // result is dropped.
+        drop(self.thread.take());
+    }
+}
+
+fn worker(ctx: &egui::Context, wanted: &(Mutex<Wanted>, Condvar), tx: &mpsc::Sender<Done>) {
+    let (lock, condvar) = wanted;
+    loop {
+        let (id, path) = {
+            let mut w = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if w.stop {
+                    return;
+                }
+                if !w.queue.is_empty() {
+                    break w.queue.remove(0);
+                }
+                w = condvar.wait(w).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let start = Instant::now();
+        let send = |done| {
+            let sent = tx.send(done).is_ok();
+            ctx.request_repaint();
+            sent
+        };
+        let image = match thumbs::render_source(&path) {
+            Ok(image) => image,
+            Err(e) => {
+                send(Done::Failed {
+                    id,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let size = [image.width(), image.height()];
+        // Over the GPU's limit, the largest texture is scaled down to fit.
+        let max_side = u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(u32::MAX);
+        let mut level = if size[0] > max_side || size[1] > max_side {
+            match thumbs::downscale(&image, max_side) {
+                Ok(smaller) => smaller,
+                Err(e) => {
+                    send(Done::Failed {
+                        id,
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            image
+        };
+        for n in 0..=LEVELS {
+            let texture = upload(ctx, id, n, &level);
+            if !send(Done::Level {
+                id,
+                texture,
+                size,
+                elapsed: start.elapsed(),
+            }) {
+                return;
+            }
+            let longest = level.width().max(level.height());
+            if n == LEVELS || longest < 512 {
+                break;
+            }
+            // Something else became more wanted meanwhile: do that first.
+            if !lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .is_empty()
+            {
+                break;
+            }
+            match thumbs::downscale(&level, longest / 2) {
+                Ok(smaller) => level = smaller,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn upload(
+    ctx: &egui::Context,
+    id: i64,
+    level: u32,
+    image: &pixelpouch_library::image::RgbaImage,
+) -> egui::TextureHandle {
+    let size = [image.width() as usize, image.height() as usize];
+    let raw = image.as_raw();
+    // Screenshots are nearly always opaque, and then premultiplying changes
+    // nothing; skipping it saves a third of the time on a 4K image.
+    let color = if raw.chunks_exact(4).all(|p| p[3] == u8::MAX) {
+        egui::ColorImage::from_rgba_premultiplied(size, raw)
+    } else {
+        egui::ColorImage::from_rgba_unmultiplied(size, raw)
+    };
+    // Pixels stay sharp when zoomed in; smooth when zoomed out.
+    let options = egui::TextureOptions {
+        magnification: egui::TextureFilter::Nearest,
+        minification: egui::TextureFilter::Linear,
+        ..egui::TextureOptions::LINEAR
+    };
+    ctx.load_texture(format!("viewer-{id}-{level}"), color, options)
+}
+
+/// How the image is placed in the view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Zoom {
+    /// As large as fits, but never larger than its own size.
+    Fit,
+    /// Screen pixels per image pixel, with the image's centre this far
+    /// from the view's centre, in points.
+    Scale { scale: f32, pan: egui::Vec2 },
+}
+
+impl Zoom {
+    const ACTUAL: Self = Self::Scale {
+        scale: 1.0,
+        pan: egui::Vec2::ZERO,
+    };
+}
+
+/// What the toolbar and keys asked for this frame.
+#[derive(Debug, Default)]
+struct Input {
+    action: Option<ViewerAction>,
+    /// Go to the screenshot at this index.
+    target: Option<usize>,
+    zoom_by: Option<f32>,
+}
+
+/// The library the viewer steps through.
+#[derive(Debug)]
+pub struct Browse<'a> {
+    pub grid: &'a mut Grid,
+    pub library: &'a Library,
+    pub count: u64,
+    pub thumbs: &'a mut Thumbnails,
+    pub loader: &'a mut Loader,
+}
+
+/// What the viewer asks of the app.
+#[derive(Debug)]
+pub enum ViewerAction {
+    Close,
+    Command(Command),
+}
+
+/// The viewer, open on one screenshot.
+pub struct Viewer {
+    current: Screenshot,
+    /// Where `current` is in the grid, newest first.
+    index: usize,
+    zoom: Zoom,
+    /// When the screenshot shown was asked for, until it is on screen.
+    asked: Option<Instant>,
+}
+
+impl std::fmt::Debug for Viewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Viewer")
+            .field("current", &self.current.id)
+            .field("index", &self.index)
+            .field("zoom", &self.zoom)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Viewer {
+    /// Opens the viewer on the screenshot with this id, if the grid has it.
+    pub fn open(grid: &Grid, id: i64) -> Option<Self> {
+        let index = grid.index_of(id)?;
+        Some(Self {
+            current: grid.loaded(index)?.clone(),
+            index,
+            zoom: Zoom::Fit,
+            asked: Some(Instant::now()),
+        })
+    }
+
+    /// Follows the grid after it was reloaded: the same screenshot if it is
+    /// still there, else the one that took its place. `false` if the
+    /// library is now empty.
+    fn sync(&mut self, grid: &mut Grid, library: &Library, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let id = self.current.id;
+        if grid.get(library, self.index).is_some_and(|s| s.id == id) {
+            return true;
+        }
+        // A few new captures push it down.
+        grid.ensure(library, self.index + 8);
+        if let Some(index) = grid.index_of(id) {
+            self.index = index;
+            return true;
+        }
+        // Deleted: show what is now in its place.
+        self.index = self.index.min(count - 1);
+        match grid.get(library, self.index) {
+            Some(s) => {
+                self.current = s.clone();
+                self.zoom = Zoom::Fit;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn go(&mut self, grid: &mut Grid, library: &Library, index: usize) {
+        if index == self.index {
+            return;
+        }
+        if let Some(s) = grid.get(library, index) {
+            self.current = s.clone();
+            self.index = index;
+            self.zoom = Zoom::Fit;
+            self.asked = Some(Instant::now());
+            grid.select_only(self.current.id);
+        }
+    }
+
+    /// Draws the viewer into `ui`. `keys` is whether it may take keyboard
+    /// input (not while a dialog is open).
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        library: Browse<'_>,
+        show_details: &mut bool,
+        keys: bool,
+    ) -> Option<ViewerAction> {
+        let Browse {
+            grid,
+            library,
+            count,
+            thumbs,
+            loader,
+        } = library;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if !self.sync(grid, library, count) {
+            return Some(ViewerAction::Close);
+        }
+
+        // The one shown first, then the next older and newer.
+        let neighbours: Vec<Screenshot> = [self.index + 1, self.index.wrapping_sub(1)]
+            .into_iter()
+            .filter(|&i| i < count)
+            .filter_map(|i| grid.get(library, i).cloned())
+            .collect();
+        let mut wanted = vec![&self.current];
+        wanted.extend(neighbours.iter());
+        loader.want(library, &wanted);
+        loader.receive();
+
+        let mut input = self.toolbar(ui, count, show_details);
+        if keys && !ui.ctx().egui_wants_keyboard_input() {
+            self.keyboard(ui, count, show_details, &mut input);
+        }
+        if let Some(index) = input.target {
+            self.go(grid, library, index);
+        }
+        if *show_details {
+            egui::Panel::right("viewer-details")
+                .resizable(true)
+                .default_size(240.0)
+                .show(ui, |ui| {
+                    if let Some(a) = details(ui, &self.current) {
+                        input.action = Some(a);
+                    }
+                });
+        }
+        self.canvas(ui, thumbs, loader, input.zoom_by);
+        input.action
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, count: usize, show_details: &mut bool) -> Input {
+        let mut input = Input::default();
+        ui.horizontal(|ui| {
+            if ui
+                .button("‹ Library")
+                .on_hover_text("Back to the grid (Esc)")
+                .clicked()
+            {
+                input.action = Some(ViewerAction::Close);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.index > 0, egui::Button::new("‹"))
+                .on_hover_text("Newer (Left arrow)")
+                .clicked()
+            {
+                input.target = Some(self.index - 1);
+            }
+            ui.label(format!("{} of {count}", self.index + 1));
+            if ui
+                .add_enabled(self.index + 1 < count, egui::Button::new("›"))
+                .on_hover_text("Older (Right arrow)")
+                .clicked()
+            {
+                input.target = Some(self.index + 1);
+            }
+            ui.separator();
+            if ui.button("−").on_hover_text("Zoom out (-)").clicked() {
+                input.zoom_by = Some(1.0 / ZOOM_STEP);
+            }
+            if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
+                input.zoom_by = Some(ZOOM_STEP);
+            }
+            if ui
+                .selectable_label(self.zoom == Zoom::Fit, "Fit")
+                .on_hover_text("Fit to the window (0)")
+                .clicked()
+            {
+                self.zoom = Zoom::Fit;
+            }
+            if ui.button("1:1").on_hover_text("Actual size (1)").clicked() {
+                self.zoom = Zoom::ACTUAL;
+            }
+            ui.separator();
+            ui.toggle_value(show_details, "Details")
+                .on_hover_text("Show the details panel (I)");
+        });
+        input
+    }
+
+    /// Esc closes; arrows, Page Up/Down, Space, Home and End move; + - 0 1
+    /// zoom; I toggles the details; Ctrl+C and Delete act on the image.
+    fn keyboard(
+        &mut self,
+        ui: &egui::Ui,
+        count: usize,
+        show_details: &mut bool,
+        input: &mut Input,
+    ) {
+        use egui::Key;
+        let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let shift_pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, key));
+        if pressed(Key::Escape) {
+            input.action = Some(ViewerAction::Close);
+        }
+        if pressed(Key::ArrowLeft) || pressed(Key::PageUp) {
+            input.target = self.index.checked_sub(1);
+        }
+        if pressed(Key::ArrowRight) || pressed(Key::PageDown) || pressed(Key::Space) {
+            input.target = Some((self.index + 1).min(count - 1));
+        }
+        if pressed(Key::Home) {
+            input.target = Some(0);
+        }
+        if pressed(Key::End) {
+            input.target = Some(count - 1);
+        }
+        if pressed(Key::Plus) || pressed(Key::Equals) || shift_pressed(Key::Equals) {
+            input.zoom_by = Some(ZOOM_STEP);
+        }
+        if pressed(Key::Minus) {
+            input.zoom_by = Some(1.0 / ZOOM_STEP);
+        }
+        if pressed(Key::Num0) {
+            self.zoom = Zoom::Fit;
+        }
+        if pressed(Key::Num1) {
+            self.zoom = Zoom::ACTUAL;
+        }
+        if pressed(Key::I) {
+            *show_details = !*show_details;
+        }
+        let current = || vec![self.current.clone()];
+        if library_actions::copy_requested(ui) {
+            input.action = Some(ViewerAction::Command(Command::Copy(current())));
+        }
+        if pressed(Key::Delete) {
+            input.action = Some(ViewerAction::Command(Command::Delete(current())));
+        }
+    }
+
+    /// The image itself, filling the rest of `ui`.
+    fn canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        thumbs: &mut Thumbnails,
+        loader: &Loader,
+        zoom_by: Option<f32>,
+    ) {
+        // Not focusable, so the viewer's keys keep working after a click.
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::CLICK | egui::Sense::DRAG);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+
+        let ppp = ui.ctx().pixels_per_point();
+        let decoded = match loader.slots.get(&self.current.id) {
+            Some(Slot::Ready(decoded)) => Some(decoded),
+            Some(Slot::Failed(error)) => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("This screenshot can't be shown: {error}"),
+                    egui::FontId::proportional(14.0),
+                    ui.visuals().error_fg_color,
+                );
+                return;
+            }
+            _ => None,
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let size = decoded.map_or_else(
+            || {
+                egui::vec2(
+                    self.current.width.max(1) as f32,
+                    self.current.height.max(1) as f32,
+                )
+            },
+            |d| d.size,
+        );
+
+        // Image pixels to points: 1:1 means one image pixel per screen pixel.
+        let fit_scale = (rect.width() / size.x)
+            .min(rect.height() / size.y)
+            .min(1.0 / ppp)
+            * ppp;
+        let (scale, pan) = Self::interact(
+            &mut self.zoom,
+            ui,
+            &response,
+            rect,
+            size,
+            fit_scale,
+            zoom_by,
+        );
+        let slack = ((size * (scale / ppp) - rect.size()) * 0.5).max(egui::Vec2::ZERO);
+        let shown = size * (scale / ppp);
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if response.hovered() && slack != egui::Vec2::ZERO {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        let image_rect = egui::Rect::from_center_size(rect.center() + pan, shown);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let texture = decoded.map(|d| {
+            // The smallest copy that still has a texel per screen pixel.
+            let wanted = shown.x * ppp;
+            d.levels
+                .iter()
+                .rev()
+                .find(|t| t.size_vec2().x >= wanted)
+                .unwrap_or(&d.levels[0])
+        });
+        if let Some(texture) = texture {
+            painter.image(texture.id(), image_rect, uv, egui::Color32::WHITE);
+            if let Some(asked) = self.asked.take() {
+                tracing::debug!(id = self.current.id, elapsed = ?asked.elapsed(), "viewer image shown");
+            }
+        } else if let Ok(Some(thumb)) = thumbs.get(&self.current) {
+            // Still decoding: the thumbnail, stretched.
+            painter.image(thumb.id(), image_rect, uv, egui::Color32::WHITE);
+        } else {
+            painter.rect_filled(image_rect, 0.0, ui.visuals().faint_bg_color);
+        }
+        if decoded.is_none() {
+            painter.text(
+                rect.right_bottom() - egui::vec2(8.0, 8.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "Loading…",
+                egui::FontId::proportional(12.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+        painter.text(
+            rect.left_bottom() + egui::vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{:.0}%", scale * 100.0),
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
+
+    /// Zooming and panning with the mouse; returns the scale (screen pixels
+    /// per image pixel) and pan to draw with.
+    fn interact(
+        zoom: &mut Zoom,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: egui::Rect,
+        size: egui::Vec2,
+        fit_scale: f32,
+        zoom_by: Option<f32>,
+    ) -> (f32, egui::Vec2) {
+        let ppp = ui.ctx().pixels_per_point();
+        let (mut scale, mut pan) = match *zoom {
+            Zoom::Fit => (fit_scale, egui::Vec2::ZERO),
+            Zoom::Scale { scale, pan } => (scale, pan),
+        };
+        // Zoom about the pointer (or the centre for keys and buttons).
+        let wheel = if response.hovered() {
+            ui.input(|i| {
+                i.zoom_delta() * (i.smooth_scroll_delta.y / WHEEL_POINTS_PER_DOUBLING).exp2()
+            })
+        } else {
+            1.0
+        };
+        let factor = zoom_by.unwrap_or(1.0) * wheel;
+        let mut about = None;
+        if (factor - 1.0).abs() > f32::EPSILON {
+            about = Some(if zoom_by.is_some() {
+                rect.center()
+            } else {
+                response.hover_pos().unwrap_or(rect.center())
+            });
+        }
+        if response.double_clicked() {
+            // Between fitting and actual size, about the pointer.
+            let target = if (scale - 1.0).abs() < 1e-3 {
+                fit_scale
+            } else {
+                1.0
+            };
+            about = response.interact_pointer_pos();
+            if let Some(p) = about {
+                let image_point = (p - rect.center() - pan) / (scale / ppp);
+                scale = target;
+                pan = p - rect.center() - image_point * (scale / ppp);
+            }
+            about = None;
+            *zoom = Zoom::Scale { scale, pan };
+        }
+        if let Some(p) = about {
+            let new_scale = (scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+            let image_point = (p - rect.center() - pan) / (scale / ppp);
+            pan = p - rect.center() - image_point * (new_scale / ppp);
+            scale = new_scale;
+            *zoom = Zoom::Scale { scale, pan };
+        }
+        if response.dragged() {
+            pan += response.drag_delta();
+            *zoom = Zoom::Scale { scale, pan };
+        }
+        // Keep the image in view: centred along an axis it fits in, and
+        // with no gap at the edges along one it doesn't.
+        let shown = size * (scale / ppp);
+        let slack = ((shown - rect.size()) * 0.5).max(egui::Vec2::ZERO);
+        pan = pan.clamp(-slack, slack);
+        if let Zoom::Scale { pan: p, .. } = zoom {
+            *p = pan;
+        }
+        (scale, pan)
+    }
+}
+
+/// The details panel: when, where from, how big.
+fn details(ui: &mut egui::Ui, s: &Screenshot) -> Option<ViewerAction> {
+    let mut action = None;
+    ui.add_space(4.0);
+    ui.strong("Details");
+    ui.add_space(4.0);
+    let row = |ui: &mut egui::Ui, name: &str, value: &str| {
+        ui.label(egui::RichText::new(name).weak());
+        ui.add(egui::Label::new(value).wrap());
+        ui.end_row();
+    };
+    egui::Grid::new("viewer-details-grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .striped(false)
+        .show(ui, |ui| {
+            row(ui, "Captured", &format_time(s.captured_at));
+            row(ui, "App", s.source_app.as_deref().unwrap_or("—"));
+            row(ui, "Window", s.window_title.as_deref().unwrap_or("—"));
+            row(ui, "Size", &format!("{} × {} px", s.width, s.height));
+            row(ui, "File size", &format_bytes(s.file_size));
+            row(
+                ui,
+                "Taken as",
+                match s.mode {
+                    pixelpouch_library::CaptureMode::Region => "Region",
+                    pixelpouch_library::CaptureMode::Window => "Window",
+                    pixelpouch_library::CaptureMode::FullScreen => "Full screen",
+                },
+            );
+            if let Some(edited) = s.edited_at {
+                row(ui, "Edited", &format_time(edited));
+            }
+            // Tags come with #15.
+            row(ui, "Tags", "None");
+            row(ui, "File", &s.path);
+        });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Copy").clicked() {
+            action = Some(Command::Copy(vec![s.clone()]));
+        }
+        if ui.button("Show file").clicked() {
+            action = Some(Command::Reveal(vec![s.clone()]));
+        }
+        if ui.button("Delete…").clicked() {
+            action = Some(Command::Delete(vec![s.clone()]));
+        }
+    });
+    action.map(ViewerAction::Command)
+}
+
+/// A capture time in the local time zone, e.g. "2026-12-21 14:53:07".
+pub fn format_time(t: std::time::SystemTime) -> String {
+    jiff::Timestamp::try_from(t).map_or_else(
+        |_| "unknown".to_owned(),
+        |ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        },
+    )
+}
+
+/// A file size for people: "834 KB", "3.2 MB".
+pub fn format_bytes(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if bytes < 1000 {
+        format!("{bytes} B")
+    } else if b < 1e6 {
+        format!("{:.0} KB", b / 1e3)
+    } else if b < 1e9 {
+        format!("{:.1} MB", b / 1e6)
+    } else {
+        format!("{:.1} GB", b / 1e9)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_naturally() {
+        assert_eq!(format_bytes(12), "12 B");
+        assert_eq!(format_bytes(834_000), "834 KB");
+        assert_eq!(format_bytes(3_240_000), "3.2 MB");
+    }
+}
