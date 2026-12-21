@@ -47,6 +47,30 @@ pub enum Error {
     /// desktop's screenshot dialog on Wayland.
     #[error("cancelled")]
     Cancelled,
+
+    /// The library's index database reported an error.
+    #[error("library index error: {0}")]
+    Database(String),
+
+    /// The library's index was written by a newer PixelPouch, whose schema
+    /// this version does not know.
+    #[error(
+        "the library index is from a newer PixelPouch (schema {found}, this version knows up to {supported})"
+    )]
+    NewerSchema {
+        /// Schema version found in the database.
+        found: u32,
+        /// Newest schema version this build can use.
+        supported: u32,
+    },
+
+    /// An image could not be encoded or decoded.
+    #[error("image error: {0}")]
+    Image(String),
+
+    /// No screenshot with this id is in the library.
+    #[error("screenshot {0} not found")]
+    ScreenshotNotFound(i64),
 }
 
 /// Convenience result alias using [`Error`].

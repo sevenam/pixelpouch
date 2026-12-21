@@ -65,6 +65,8 @@ pub enum Event {
     Menu(tray_icon::menu::MenuId),
     /// The desktop portal registered or changed the global shortcuts.
     ShortcutsChanged,
+    /// The library writer finished saving a capture.
+    Saved(Box<pixelpouch_library::SaveResult>),
 }
 
 /// Hands events to the UI thread and wakes it.

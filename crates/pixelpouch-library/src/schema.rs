@@ -1,0 +1,157 @@
+//! Versioned schema migrations for the index database.
+//!
+//! The schema version lives in SQLite's `user_version` pragma. Each entry of
+//! [`MIGRATIONS`] moves the database up by one version and runs in its own
+//! transaction, so a crash halfway leaves the database at the last version
+//! that completed. Migrations are append-only: never edit one that has
+//! shipped, add a new one instead.
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::{Error, Result, db_err};
+
+/// Migration `i` takes the schema from version `i` to version `i + 1`.
+const MIGRATIONS: &[&str] = &[
+    // 1: screenshots. Categories and tags (#15) and full-text search (#16)
+    // add their own tables in later migrations.
+    "
+    CREATE TABLE screenshots (
+        id           INTEGER PRIMARY KEY,
+        -- Relative to the library root, with '/' between components.
+        path         TEXT    NOT NULL UNIQUE,
+        -- Milliseconds since the Unix epoch, UTC.
+        captured_at  INTEGER NOT NULL,
+        width        INTEGER NOT NULL,
+        height       INTEGER NOT NULL,
+        file_size    INTEGER NOT NULL,
+        source_app   TEXT,
+        window_title TEXT,
+        capture_mode TEXT    NOT NULL,
+        -- BLAKE3 of the file's bytes, lowercase hex.
+        content_hash TEXT    NOT NULL,
+        favourite    INTEGER NOT NULL DEFAULT 0 CHECK (favourite IN (0, 1)),
+        -- Milliseconds since the Unix epoch, UTC; NULL until edited.
+        edited_at    INTEGER
+    ) STRICT;
+    -- Newest first is how the library is browsed; id breaks ties.
+    CREATE INDEX screenshots_by_time ON screenshots (captured_at DESC, id DESC);
+    CREATE INDEX screenshots_by_hash ON screenshots (content_hash);
+    ",
+];
+
+/// The schema version this build creates and understands.
+#[allow(clippy::cast_possible_truncation)] // a handful of migrations
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+/// Reads the schema version of a database.
+pub fn version(conn: &Connection) -> Result<u32> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(db_err)
+}
+
+/// Brings the database up to [`SCHEMA_VERSION`].
+///
+/// Refuses a database from a newer PixelPouch instead of guessing at a
+/// schema it does not know.
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    migrate_to(conn, MIGRATIONS)
+}
+
+fn migrate_to(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    #[allow(clippy::cast_possible_truncation)]
+    let latest = migrations.len() as u32;
+    loop {
+        // IMMEDIATE takes the write lock up front, so two connections
+        // opening the same library at once don't both run a migration.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let current = version(&tx)?;
+        if current > latest {
+            return Err(Error::NewerSchema {
+                found: current,
+                supported: latest,
+            });
+        }
+        if current == latest {
+            return Ok(());
+        }
+        tx.execute_batch(migrations[current as usize])
+            .map_err(db_err)?;
+        tx.pragma_update(None, "user_version", current + 1)
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        tracing::info!(version = current + 1, "library index migrated");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V1: &str = "CREATE TABLE a (x INTEGER);";
+    const V2: &str = "ALTER TABLE a ADD COLUMN y TEXT; CREATE TABLE b (z INTEGER);";
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .expect("prepare");
+        stmt.query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows")
+    }
+
+    #[test]
+    fn fresh_database_gets_the_latest_schema() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate(&mut conn).expect("migrate");
+        assert_eq!(version(&conn).expect("version"), SCHEMA_VERSION);
+        assert!(columns(&conn, "screenshots").contains(&"content_hash".to_owned()));
+    }
+
+    #[test]
+    fn migrating_twice_changes_nothing() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate(&mut conn).expect("first");
+        migrate(&mut conn).expect("second");
+        assert_eq!(version(&conn).expect("version"), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn older_database_is_upgraded_step_by_step() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_to(&mut conn, &[V1]).expect("v1");
+        conn.execute("INSERT INTO a (x) VALUES (7)", [])
+            .expect("insert");
+        migrate_to(&mut conn, &[V1, V2]).expect("v2");
+        assert_eq!(version(&conn).expect("version"), 2);
+        assert_eq!(columns(&conn, "a"), ["x", "y"]);
+        assert_eq!(columns(&conn, "b"), ["z"]);
+        let x: i64 = conn
+            .query_row("SELECT x FROM a", [], |r| r.get(0))
+            .expect("kept data");
+        assert_eq!(x, 7);
+    }
+
+    #[test]
+    fn failed_migration_leaves_the_last_good_version() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        let broken = "CREATE TABLE c (q INTEGER); THIS IS NOT SQL;";
+        assert!(migrate_to(&mut conn, &[V1, broken]).is_err());
+        assert_eq!(version(&conn).expect("version"), 1);
+        assert!(columns(&conn, "c").is_empty(), "rolled back");
+    }
+
+    #[test]
+    fn newer_database_is_refused() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .expect("set version");
+        assert!(matches!(
+            migrate(&mut conn),
+            Err(Error::NewerSchema { found, supported })
+                if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
+        ));
+    }
+}

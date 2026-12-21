@@ -1,6 +1,6 @@
 [package]
 name = "pixelpouch-library"
-description = "PixelPouch library subsystem."
+description = "PixelPouch library subsystem: screenshot files on disk and their SQLite index."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,14 @@ repository.workspace = true
 pixelpouch-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rusqlite.workspace = true
+blake3.workspace = true
+jiff.workspace = true
+jpeg-encoder.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

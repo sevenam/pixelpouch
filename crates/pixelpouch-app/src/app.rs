@@ -1,5 +1,6 @@
+use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use pixelpouch_capture::{
@@ -7,9 +8,10 @@ use pixelpouch_capture::{
     portal,
 };
 use pixelpouch_core::settings::{Settings, SettingsStore};
+use pixelpouch_library::{CaptureMode, Library, NewCapture, SaveResult, Screenshot, Writer};
 
 use crate::clipboard::Clipboard;
-use crate::events::{self, Event, Request};
+use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
 use crate::region_overlay::{Outcome, RegionOverlay};
@@ -118,17 +120,78 @@ fn portal_capture(kind: CaptureKind) -> pixelpouch_core::Result<PortalOutcome> {
     }
 }
 
-/// The most recent capture, until the library (#11) takes over.
+/// The most recent capture, and whether it made it into the library.
 struct LastCapture {
-    capture: Capture,
+    capture: NewCapture,
+    saved: Result<Screenshot, String>,
     texture: Option<egui::TextureHandle>,
 }
 
 impl std::fmt::Debug for LastCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LastCapture")
-            .field("bounds", &self.capture.bounds)
+            .field("capture", &self.capture)
+            .field("saved", &self.saved)
             .finish_non_exhaustive()
+    }
+}
+
+/// The open library: a background writer for new captures, and a
+/// connection of its own on the UI thread for reading.
+#[derive(Debug)]
+struct LibraryState {
+    writer: Option<Writer>,
+    reader: Option<Library>,
+    /// Why the library could not be opened.
+    error: Option<String>,
+    count: Option<u64>,
+}
+
+impl LibraryState {
+    fn open(root: &Path, sender: &EventSender) -> Self {
+        let mut errors = Vec::new();
+        let reader = Library::open(root)
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, root = %root.display(), "could not open the library");
+                errors.push(e.to_string());
+            })
+            .ok();
+        let sender = sender.clone();
+        let writer = Writer::spawn(root, move |saved| {
+            sender.send(Event::Saved(Box::new(saved)));
+        })
+        .inspect_err(|e| {
+            tracing::error!(error = %e, "could not start the library writer");
+            errors.push(format!("could not start saving: {e}"));
+        })
+        .ok();
+        let mut state = Self {
+            writer,
+            reader,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
+            count: None,
+        };
+        state.refresh();
+        state
+    }
+
+    fn refresh(&mut self) {
+        self.count = self.reader.as_ref().and_then(|r| {
+            r.count()
+                .inspect_err(|e| tracing::warn!(error = %e, "could not count the library"))
+                .ok()
+        });
+    }
+}
+
+/// How a finished capture was taken, as the library records it.
+fn capture_mode(kind: CaptureKind, capture: &Capture) -> CaptureMode {
+    if capture.window.is_some() {
+        CaptureMode::Window
+    } else if kind == CaptureKind::FullScreen {
+        CaptureMode::FullScreen
+    } else {
+        CaptureMode::Region
     }
 }
 
@@ -184,11 +247,18 @@ pub struct PixelPouchApp {
     /// Last save error, shown on the settings screen.
     save_error: Option<String>,
     region: RegionCapture,
+    /// What the current (or last) capture is, and when the screen was
+    /// taken; an area is picked on a frozen image, so that is the moment
+    /// the capture shows.
+    capture_kind: CaptureKind,
+    captured_at: SystemTime,
     window: MainWindow,
+    library: LibraryState,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
-    /// Hotkeys, the tray, and other instances report here.
+    /// Hotkeys, the tray, other instances and the library writer report here.
     events: mpsc::Receiver<Event>,
+    sender: EventSender,
     /// `None` when the platform has no tray; closing the window then quits.
     tray: Option<Tray>,
     tray_error: Option<String>,
@@ -272,6 +342,8 @@ impl PixelPouchApp {
             }
         }
 
+        let library = LibraryState::open(&settings.library_dir, &sender);
+
         Self {
             section: Section::default(),
             saved: settings.clone(),
@@ -279,14 +351,18 @@ impl PixelPouchApp {
             store,
             save_error: None,
             region,
+            capture_kind: startup.capture.unwrap_or(CaptureKind::Region),
+            captured_at: SystemTime::now(),
             window: MainWindow {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
                 ..MainWindow::default()
             },
+            library,
             last_capture: None,
             capture_error: None,
             events,
+            sender,
             tray,
             tray_error,
             hotkeys,
@@ -308,6 +384,10 @@ impl PixelPouchApp {
                 Event::ShortcutsChanged => {
                     self.hotkeys.refresh();
                     ctx.request_repaint();
+                    None
+                }
+                Event::Saved(saved) => {
+                    self.capture_saved(ctx, *saved);
                     None
                 }
             };
@@ -421,6 +501,8 @@ impl PixelPouchApp {
     }
 
     fn freeze_desktop(&mut self, kind: CaptureKind) {
+        self.capture_kind = kind;
+        self.captured_at = SystemTime::now();
         if self.wayland {
             let (tx, rx) = mpsc::channel();
             let spawned = std::thread::Builder::new()
@@ -553,11 +635,12 @@ impl PixelPouchApp {
                 "captured"
             );
             let options = &self.settings.capture;
-            let mut copied = false;
+            let mut copy_failed = false;
             if options.copy_to_clipboard {
                 match self.clipboard.copy_image(&capture.image) {
-                    Ok(()) => copied = true,
+                    Ok(()) => {}
                     Err(e) => {
+                        copy_failed = true;
                         tracing::warn!(error = %e, "could not copy the capture");
                         self.capture_error = Some(format!(
                             "The capture could not be copied to the clipboard: {e}"
@@ -570,14 +653,11 @@ impl PixelPouchApp {
             } else {
                 Section::Library
             };
-            // Until the library (#11) keeps captures, a capture that went
-            // neither to the clipboard nor the editor is only in the window.
-            show_window |= options.open_editor || !copied;
-            // Hand-off point for the library (#11).
-            self.last_capture = Some(LastCapture {
-                capture,
-                texture: None,
-            });
+            // The capture is safe in the library, so the window only comes
+            // up for the editor or to explain a problem; a failed save
+            // brings it up when the writer reports back.
+            show_window |= options.open_editor || copy_failed;
+            self.save_capture(capture);
         } else {
             tracing::debug!("capture cancelled");
             show_window |= self.capture_error.is_some();
@@ -588,6 +668,69 @@ impl PixelPouchApp {
         ctx.request_repaint();
     }
 
+    /// Hands a capture to the library writer.
+    fn save_capture(&mut self, capture: Capture) {
+        let mode = capture_mode(self.capture_kind, &capture);
+        let (source_app, window_title) = capture.window.map_or((None, None), |w| {
+            let non_empty = |s: String| (!s.is_empty()).then_some(s);
+            (non_empty(w.app_name), non_empty(w.title))
+        });
+        let new = NewCapture {
+            image: capture.image,
+            captured_at: self.captured_at,
+            mode,
+            source_app,
+            window_title,
+        };
+        if let Some(writer) = &self.library.writer {
+            writer.save(new, self.settings.image_format);
+        } else {
+            // No writer thread: keep the capture on screen at least.
+            self.capture_saved_result(
+                new,
+                Err(self
+                    .library
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "the library is not available".to_owned())),
+            );
+        }
+    }
+
+    /// The writer finished a save.
+    fn capture_saved(&mut self, ctx: &egui::Context, saved: SaveResult) {
+        tracing::debug!(elapsed = ?saved.elapsed, "save reported");
+        let failed =
+            self.capture_saved_result(saved.capture, saved.result.map_err(|e| e.to_string()));
+        if failed {
+            self.show_main_window(ctx);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Records where the last capture went; returns whether saving failed.
+    fn capture_saved_result(
+        &mut self,
+        capture: NewCapture,
+        saved: Result<Screenshot, String>,
+    ) -> bool {
+        let failed = if let Err(e) = &saved {
+            self.capture_error = Some(format!(
+                "The capture could not be saved to the library: {e}"
+            ));
+            true
+        } else {
+            self.library.refresh();
+            false
+        };
+        self.last_capture = Some(LastCapture {
+            capture,
+            saved,
+            texture: None,
+        });
+        failed
+    }
+
     /// Persists settings if they changed and applies side effects of the change.
     fn apply_changes(&mut self) {
         if self.settings == self.saved {
@@ -595,6 +738,8 @@ impl PixelPouchApp {
         }
         if self.settings.library_dir != self.saved.library_dir {
             tracing::info!(library = %self.settings.library_dir.display(), "library location changed");
+            // Saves still queued for the old library finish first.
+            self.library = LibraryState::open(&self.settings.library_dir, &self.sender);
         }
         self.hotkeys.apply(&self.settings.hotkeys);
         if self.settings.start_with_os != self.saved.start_with_os {
@@ -639,21 +784,40 @@ impl PixelPouchApp {
                 format!("Capture failed: {err}"),
             );
         }
+        if let Some(err) = &self.library.error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("The library could not be opened: {err}"),
+            );
+        }
+        if let Some(count) = self.library.count {
+            ui.label(match count {
+                1 => "1 screenshot in the library.".to_owned(),
+                n => format!("{n} screenshots in the library."),
+            });
+        }
         ui.add_space(8.0);
         let Some(last) = &mut self.last_capture else {
-            ui.label("Saving captures to the library is coming soon.");
             return;
         };
         let (w, h) = last.capture.image.dimensions();
-        let source = last.capture.window.as_ref().map_or_else(String::new, |w| {
-            match (w.app_name.as_str(), w.title.as_str()) {
-                ("", title) | (title, "") => format!("{title}, "),
-                (app, title) => format!("{app} — {title}, "),
+        let source = match (
+            last.capture.source_app.as_deref(),
+            last.capture.window_title.as_deref(),
+        ) {
+            (Some(app), Some(title)) => format!("{app} — {title}, "),
+            (Some(one), None) | (None, Some(one)) => format!("{one}, "),
+            (None, None) => String::new(),
+        };
+        ui.label(format!("Last capture: {source}{w} × {h} px"));
+        match &last.saved {
+            Ok(saved) => {
+                ui.weak(format!("Saved as {}", saved.path));
             }
-        });
-        ui.label(format!(
-            "Last capture: {source}{w} × {h} px (not saved yet; saving to the library is coming soon)"
-        ));
+            Err(_) => {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not saved.");
+            }
+        }
         let texture = last.texture.get_or_insert_with(|| {
             let image = &last.capture.image;
             let color = egui::ColorImage::from_rgba_unmultiplied(
