@@ -5,8 +5,10 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use image::RgbaImage;
 use pixelpouch_core::settings::ImageFormat;
 
+use crate::thumbs::ThumbKey;
 use crate::{Library, NewCapture, Result, Screenshot};
 
 /// The outcome of one [`Writer::save`].
@@ -18,6 +20,10 @@ pub struct SaveResult {
     pub result: Result<Screenshot>,
     /// Time from [`Writer::save`] to the file being on disk and indexed.
     pub elapsed: Duration,
+    /// The saved capture's thumbnail, already in the thumbnail cache, so the
+    /// library can show it without reading it back. `None` if the save
+    /// failed or the thumbnail could not be made.
+    pub thumbnail: Option<RgbaImage>,
 }
 
 struct Job {
@@ -107,10 +113,21 @@ fn run(root: &Path, rx: &mpsc::Receiver<Job>, on_done: &dyn Fn(SaveResult)) {
             Ok(s) => tracing::info!(id = s.id, path = %s.path, ?elapsed, "capture saved"),
             Err(e) => tracing::warn!(error = %e, root = %root.display(), "could not save capture"),
         }
+        // Made from the pixels in hand, so the library never has to decode
+        // a new capture to show it. After the save, so it doesn't delay it.
+        let thumbnail = match (&result, &library) {
+            (Ok(saved), Some(library)) => library
+                .thumbs()
+                .store(&ThumbKey::of(saved), &job.capture.image)
+                .inspect_err(|e| tracing::warn!(error = %e, "could not make thumbnail"))
+                .ok(),
+            _ => None,
+        };
         on_done(SaveResult {
             capture: job.capture,
             result,
             elapsed,
+            thumbnail,
         });
     }
 }

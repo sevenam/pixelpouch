@@ -13,6 +13,7 @@ thiserror.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true
 blake3.workspace = true
+fast_image_resize.workspace = true
 jiff.workspace = true
 jpeg-encoder.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }

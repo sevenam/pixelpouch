@@ -8,9 +8,11 @@ mod clipboard;
 mod events;
 mod hotkeys;
 mod instance;
+mod library_grid;
 mod portal_shortcuts;
 mod region_overlay;
 mod settings_ui;
+mod thumbnails;
 mod tray;
 
 use anyhow::Context as _;

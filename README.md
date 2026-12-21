@@ -64,6 +64,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - Libraries return typed errors via `thiserror` (`pixelpouch_core::Error`); the binary uses `anyhow`.
 - User settings are TOML in the platform config directory (`%APPDATA%\PixelPouch\config\settings.toml`, `~/Library/Application Support/PixelPouch/settings.toml`, `~/.config/pixelpouch/settings.toml`). A corrupt file is moved to `settings.toml.bak` and defaults are used.
+- The library keeps its index and a thumbnail cache in `.pixelpouch/` inside the library folder. Thumbnails (`.pixelpouch/thumbs/`) are made on capture and on demand; deleting that folder is safe, they are made again as needed.
 - Logging uses `tracing`; set `RUST_LOG` (e.g. `RUST_LOG=debug`) to change verbosity.
 - Rendering uses wgpu with DX12 on Windows (for fast startup). Set `WGPU_BACKEND` (e.g. `vulkan`, `gl`) to override.
 
