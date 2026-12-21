@@ -1,21 +1,54 @@
 //! The Settings screen.
 
 use eframe::egui;
-use pixelpouch_core::settings::{ImageFormat, Settings, default_library_dir};
+use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
+
+use crate::hotkeys::{HotkeyService, Slot, Status};
+
+/// How the parts of the app that talk to the OS are doing.
+#[derive(Debug)]
+pub struct SystemStatus<'a> {
+    pub hotkeys: &'a HotkeyService,
+    pub tray_error: Option<&'a str>,
+    pub autostart_error: Option<&'a str>,
+}
 
 /// Draws the settings form, editing `settings` in place.
-pub fn show(ui: &mut egui::Ui, settings: &mut Settings) {
+pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(ui, "Library", |ui| library(ui, settings));
         section(ui, "Captures", |ui| captures(ui, settings));
-        section(ui, "Hotkeys", |ui| hotkeys(ui, settings));
-        section(ui, "System", |ui| {
-            ui.checkbox(
-                &mut settings.start_with_os,
-                "Start PixelPouch when I log in",
-            );
+        section(ui, "Hotkeys", |ui| {
+            hotkeys(ui, &mut settings.hotkeys, status.hotkeys);
         });
+        section(ui, "System", |ui| system(ui, settings, status));
     });
+}
+
+fn system(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {
+    ui.checkbox(
+        &mut settings.start_with_os,
+        "Start PixelPouch when I log in",
+    )
+    .on_hover_text("PixelPouch then starts in the tray, without opening this window.");
+    if let Some(e) = status.autostart_error {
+        error(ui, &format!("Could not update the login item: {e}"));
+    }
+    match status.tray_error {
+        None => {
+            ui.weak("Closing this window keeps PixelPouch running in the tray. Quit from the tray menu.");
+        }
+        Some(e) => {
+            error(
+                ui,
+                &format!("No tray icon ({e}); closing this window quits PixelPouch."),
+            );
+        }
+    }
+}
+
+fn error(ui: &mut egui::Ui, text: &str) {
+    ui.colored_label(ui.visuals().error_fg_color, text);
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -81,25 +114,72 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
     );
 }
 
-fn hotkeys(ui: &mut egui::Ui, settings: &mut Settings) {
-    let keys = &mut settings.hotkeys;
+fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
+    if let Some(note) = service.unavailable() {
+        ui.colored_label(ui.visuals().warn_fg_color, note);
+        ui.add_space(4.0);
+    }
     egui::Grid::new("hotkeys")
-        .num_columns(2)
+        .num_columns(3)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            for (label, value) in [
-                ("Capture region", &mut keys.capture_region),
-                ("Capture window", &mut keys.capture_window),
-                ("Capture full screen", &mut keys.capture_fullscreen),
+            for (slot, value) in [
+                (Slot::Region, &mut keys.capture_region),
+                (Slot::Window, &mut keys.capture_window),
+                (Slot::FullScreen, &mut keys.capture_fullscreen),
             ] {
-                ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .hint_text("Unbound")
-                        .desired_width(160.0),
-                );
+                ui.label(slot.label());
+                binding_field(ui, slot, value);
+                status_cell(ui, service.status(slot));
                 ui.end_row();
             }
         });
-    ui.weak("Use a combination like Ctrl+Shift+4. Leave empty to disable.");
+    ui.weak("Use a combination like Ctrl+Shift+4, then press Enter. Leave empty to disable.");
+    if cfg!(windows) {
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut keys.print_screen,
+                "Use the Print Screen key for region capture",
+            )
+            .on_hover_text(
+                "If Windows opens the Snipping Tool instead, turn off \"Use the Print screen key \
+                 to open screen capture\" in Settings › Accessibility › Keyboard.",
+            );
+            if keys.print_screen {
+                status_cell(ui, service.status(Slot::PrintScreen));
+            }
+        });
+    }
+}
+
+/// A text field that only commits on Enter or when it loses focus, so a
+/// half-typed binding such as `Ctrl+S` (on the way to `Ctrl+Shift+4`) is
+/// never grabbed from other apps.
+fn binding_field(ui: &mut egui::Ui, slot: Slot, value: &mut String) {
+    let id = ui.make_persistent_id(("hotkey-draft", slot.label()));
+    let mut draft = ui
+        .data_mut(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| value.clone());
+    let response = ui.add_sized(
+        [160.0, ui.spacing().interact_size.y],
+        egui::TextEdit::singleline(&mut draft).hint_text("Unbound"),
+    );
+    if response.lost_focus() {
+        draft.trim().clone_into(value);
+        ui.data_mut(|d| d.remove::<String>(id));
+    } else if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    }
+}
+
+fn status_cell(ui: &mut egui::Ui, status: &Status) {
+    match status.problem() {
+        Some(problem) => error(ui, &problem),
+        None if *status == Status::Active => {
+            ui.weak("Active");
+        }
+        None => {
+            ui.label("");
+        }
+    }
 }

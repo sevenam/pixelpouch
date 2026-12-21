@@ -3,14 +3,87 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
+mod clipboard;
+mod events;
+mod hotkeys;
+mod instance;
 mod region_overlay;
 mod settings_ui;
+mod tray;
 
 use anyhow::Context as _;
 use tracing_subscriber::EnvFilter;
 
+use crate::app::{CaptureKind, Startup};
+use crate::events::Request;
+
+const USAGE: &str = "\
+Usage: pixelpouch [--hidden | --capture region|window|fullscreen]
+
+  --hidden     start in the tray without opening the window
+  --capture    take a capture; if PixelPouch is already running, it takes it
+
+With no options the window opens, or the running PixelPouch comes to the front.";
+
+/// What the command line asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Args {
+    Run {
+        hidden: bool,
+        capture: Option<CaptureKind>,
+    },
+    Help,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut hidden = false;
+    let mut capture = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Args::Help),
+            autostart::HIDDEN_FLAG => hidden = true,
+            "--capture" => {
+                let kind = args.next().ok_or("--capture needs a kind")?;
+                capture = Some(
+                    CaptureKind::from_name(&kind)
+                        .ok_or_else(|| format!("unknown capture kind {kind:?}"))?,
+                );
+            }
+            other => return Err(format!("unknown option {other:?}")),
+        }
+    }
+    Ok(Args::Run { hidden, capture })
+}
+
 fn main() -> anyhow::Result<()> {
     init_logging();
+    let (hidden, capture) = match parse_args(std::env::args().skip(1)) {
+        Ok(Args::Run { hidden, capture }) => (hidden, capture),
+        Ok(Args::Help) => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("pixelpouch: {e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    // A login launch finding PixelPouch already running has nothing to ask.
+    let request = match capture {
+        Some(kind) => Some(Request::Capture(kind)),
+        None if hidden => None,
+        None => Some(Request::Show),
+    };
+    let primary = match instance::claim(request) {
+        Some(instance::Claim::Forwarded) => {
+            tracing::info!("PixelPouch is already running; handed over to it");
+            return Ok(());
+        }
+        Some(instance::Claim::Primary(primary)) => Some(primary),
+        None => None,
+    };
     tracing::info!(version = pixelpouch_core::VERSION, "starting");
 
     let store = match pixelpouch_core::settings::SettingsStore::platform() {
@@ -26,7 +99,9 @@ fn main() -> anyhow::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(pixelpouch_core::APP_NAME)
             .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_min_inner_size([480.0, 320.0])
+            // Login launches and captures start in the tray.
+            .with_visible(!hidden && capture.is_none()),
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
@@ -34,7 +109,17 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         pixelpouch_core::APP_NAME,
         options,
-        Box::new(move |_cc| Ok(Box::new(app::PixelPouchApp::new(store)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::PixelPouchApp::new(
+                &cc.egui_ctx,
+                store,
+                Startup {
+                    instance: primary,
+                    hidden: hidden || capture.is_some(),
+                    capture,
+                },
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
     .context("failed to run the application window")
@@ -67,4 +152,43 @@ fn wgpu_options() -> eframe::WgpuConfiguration {
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn no_arguments_opens_the_window() {
+        assert_eq!(
+            parse(&[]),
+            Ok(Args::Run {
+                hidden: false,
+                capture: None
+            })
+        );
+    }
+
+    #[test]
+    fn capture_and_hidden_are_understood() {
+        assert_eq!(
+            parse(&["--hidden", "--capture", "fullscreen"]),
+            Ok(Args::Run {
+                hidden: true,
+                capture: Some(CaptureKind::FullScreen)
+            })
+        );
+    }
+
+    #[test]
+    fn bad_arguments_are_errors() {
+        assert!(parse(&["--capture"]).is_err());
+        assert!(parse(&["--capture", "everything"]).is_err());
+        assert!(parse(&["--frobnicate"]).is_err());
+        assert_eq!(parse(&["--help"]), Ok(Args::Help));
+    }
 }

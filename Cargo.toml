@@ -28,6 +28,12 @@ image = { version = "0.25", default-features = false }
 xcap = "0.9"
 x11rb = { version = "0.13", default-features = false }
 windows-version = "0.1"
+# ksni talks to the tray over D-Bus, so Linux needs no GTK event loop.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+global-hotkey = "0.11"
+auto-launch = "0.6"
+interprocess = "2"
+arboard = { version = "3", features = ["wayland-data-control"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",

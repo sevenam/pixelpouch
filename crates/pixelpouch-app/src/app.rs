@@ -1,26 +1,61 @@
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use pixelpouch_capture::{Capture, CaptureBackend, CaptureOptions, FrozenDesktop, WindowPicker};
+use pixelpouch_capture::{
+    Capture, CaptureBackend, CaptureOptions, FrozenDesktop, WindowPicker, geometry,
+};
 use pixelpouch_core::settings::{Settings, SettingsStore};
 
+use crate::clipboard::Clipboard;
+use crate::events::{self, Event, Request};
+use crate::hotkeys::HotkeyService;
+use crate::instance;
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
+use crate::tray::Tray;
+use crate::{autostart, settings_ui::SystemStatus};
 
 /// How long to wait after hiding the main window before freezing the
 /// screen, so the window is gone from the capture.
 const HIDE_DELAY: Duration = Duration::from_millis(120);
 
-/// What the capture overlay starts out selecting.
+/// What kind of capture to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
     /// Drag to select an area.
     Region,
     /// Click the window under the pointer, or drag to select an area.
     Window,
+    /// Every monitor at once, without an overlay.
+    FullScreen,
 }
 
-/// Where a region or window capture is.
+impl CaptureKind {
+    /// Parses the name used on the command line.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "region" | "area" => Some(Self::Region),
+            "window" => Some(Self::Window),
+            "fullscreen" | "full-screen" | "screen" => Some(Self::FullScreen),
+            _ => None,
+        }
+    }
+}
+
+/// How the app was launched.
+#[derive(Debug)]
+pub struct Startup {
+    /// Set when this is the only running instance.
+    pub instance: Option<instance::Primary>,
+    /// The main window starts hidden (login launch, or a capture).
+    pub hidden: bool,
+    /// A capture to take right away.
+    pub capture: Option<CaptureKind>,
+}
+
+/// Where a capture is.
 #[derive(Debug, Default)]
 enum RegionCapture {
     #[default]
@@ -29,6 +64,8 @@ enum RegionCapture {
     Hiding { since: Instant, kind: CaptureKind },
     /// The overlay is up.
     Selecting(Box<RegionOverlay>),
+    /// A full-screen capture is ready to be handed over.
+    Done(Option<Capture>),
 }
 
 /// The most recent capture, until the library (#11) takes over.
@@ -97,22 +134,77 @@ pub struct PixelPouchApp {
     /// Last save error, shown on the settings screen.
     save_error: Option<String>,
     region: RegionCapture,
-    /// Whether the main window was hidden for the current capture and
-    /// should come back afterwards.
-    restore_main_window: bool,
-    /// Where the main window was before it was hidden; some X11 window
-    /// managers place it anew when it is shown again.
-    main_window_pos: Option<egui::Pos2>,
+    window: MainWindow,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
+    /// Hotkeys, the tray, and other instances report here.
+    events: mpsc::Receiver<Event>,
+    /// `None` when the platform has no tray; closing the window then quits.
+    tray: Option<Tray>,
+    tray_error: Option<String>,
+    hotkeys: HotkeyService,
+    /// The last result of updating the start-at-login entry.
+    autostart_error: Option<String>,
+    clipboard: Clipboard,
+    /// Quit was chosen, so a close request must not be turned into a hide.
+    quitting: bool,
+}
+
+/// What the app keeps track of about its main window.
+#[derive(Debug, Default)]
+struct MainWindow {
+    /// Whether it is shown, as far as we've asked for it.
+    visible: bool,
+    /// Whether it was hidden for the current capture and should come back
+    /// afterwards.
+    restore_after_capture: bool,
+    /// Where it was before it was hidden; some X11 window managers place it
+    /// anew when it is shown again.
+    pos: Option<egui::Pos2>,
+    /// eframe shows the window after painting its first frame whatever the
+    /// viewport builder said, so a hidden start hides it again afterwards.
+    hide_after_first_frame: bool,
 }
 
 impl PixelPouchApp {
-    pub fn new(store: Option<SettingsStore>) -> Self {
+    /// Sets up the app and its tray icon, hotkeys and single-instance
+    /// listener. Runs on the main thread with the event loop running, as
+    /// the tray and hotkeys require on macOS and Windows.
+    pub fn new(ctx: &egui::Context, store: Option<SettingsStore>, startup: Startup) -> Self {
         let settings = store
             .as_ref()
             .map_or_else(Settings::default, SettingsStore::load_or_default);
         tracing::info!(library = %settings.library_dir.display(), "settings loaded");
+
+        let (sender, events) = events::channel(ctx);
+        events::forward_system_events(&sender);
+        if let Some(primary) = startup.instance {
+            primary.serve(sender.clone());
+        }
+        let (tray, tray_error) = match Tray::create() {
+            Ok(tray) => (Some(tray), None),
+            Err(e) => {
+                tracing::warn!(error = %e, "no tray icon");
+                (None, Some(e))
+            }
+        };
+        let mut hotkeys = HotkeyService::new();
+        hotkeys.apply(&settings.hotkeys);
+        let autostart_error = autostart::set(settings.start_with_os).err();
+        if let Some(e) = &autostart_error {
+            tracing::warn!(error = %e, "could not update start at login");
+        }
+
+        let mut window_visible = !startup.hidden;
+        if startup.hidden && tray.is_none() && startup.capture.is_none() {
+            // Without a tray icon there'd be no way to reach a hidden window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            window_visible = true;
+        }
+        if let Some(kind) = startup.capture {
+            sender.send(Event::Request(Request::Capture(kind)));
+        }
+
         Self {
             section: Section::default(),
             saved: settings.clone(),
@@ -120,10 +212,95 @@ impl PixelPouchApp {
             store,
             save_error: None,
             region: RegionCapture::Idle,
-            restore_main_window: false,
-            main_window_pos: None,
+            window: MainWindow {
+                visible: window_visible,
+                hide_after_first_frame: !window_visible,
+                ..MainWindow::default()
+            },
             last_capture: None,
             capture_error: None,
+            events,
+            tray,
+            tray_error,
+            hotkeys,
+            autostart_error,
+            clipboard: Clipboard::default(),
+            quitting: false,
+        }
+    }
+
+    /// Acts on queued hotkey presses, tray clicks and requests from other
+    /// instances.
+    fn handle_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.events.try_recv() {
+            let request = match event {
+                Event::Request(request) => Some(request),
+                Event::Hotkey(id) => self.hotkeys.capture_for(id).map(Request::Capture),
+                Event::Menu(id) => self.tray.as_ref().and_then(|t| t.request_for(&id)),
+            };
+            if let Some(request) = request {
+                tracing::debug!(?request, "handling request");
+                self.handle_request(ctx, request);
+            }
+        }
+    }
+
+    fn handle_request(&mut self, ctx: &egui::Context, request: Request) {
+        match request {
+            Request::Capture(kind) => {
+                // A visible window would be in the picture; a hidden one
+                // (in the tray) can be captured over straight away.
+                let hide = self.window.visible;
+                self.start_capture(ctx, kind, hide);
+            }
+            Request::Show => self.show_main_window(ctx),
+            Request::Open(section) => {
+                self.section = section;
+                self.show_main_window(ctx);
+            }
+            Request::Quit => {
+                tracing::info!("quitting");
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn show_main_window(&mut self, ctx: &egui::Context) {
+        if !matches!(self.region, RegionCapture::Idle) {
+            // The window comes back by itself when the capture ends.
+            self.window.restore_after_capture = true;
+            return;
+        }
+        if !self.window.visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if let Some(pos) = self.window.pos.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            self.window.visible = true;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_main_window(&mut self, ctx: &egui::Context) {
+        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+            self.window.pos = Some(rect.min);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.window.visible = false;
+    }
+
+    /// Turns closing the window into hiding it in the tray.
+    fn close_to_tray(&mut self, ctx: &egui::Context) {
+        if self.quitting || self.tray.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            tracing::debug!("window closed; staying in the tray");
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_main_window(ctx);
         }
     }
 
@@ -141,10 +318,9 @@ impl PixelPouchApp {
             return;
         }
         self.capture_error = None;
-        self.restore_main_window = hide_main_window;
+        self.window.restore_after_capture = hide_main_window;
         if hide_main_window {
-            self.main_window_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_main_window(ctx);
             self.region = RegionCapture::Hiding {
                 since: Instant::now(),
                 kind,
@@ -162,6 +338,17 @@ impl PixelPouchApp {
             include_cursor: false,
         };
         match FrozenDesktop::capture(&backend, &options) {
+            Ok(frozen) if kind == CaptureKind::FullScreen => {
+                let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
+                match frozen.crop(geometry::virtual_desktop(&monitors)) {
+                    Ok(capture) => self.region = RegionCapture::Done(Some(capture)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not capture the screen");
+                        self.capture_error = Some(e.to_string());
+                        self.region = RegionCapture::Done(None);
+                    }
+                }
+            }
             Ok(frozen) => {
                 tracing::debug!(elapsed = ?start.elapsed(), "desktop frozen");
                 let picker = (kind == CaptureKind::Window).then(|| list_windows(&backend, &frozen));
@@ -174,7 +361,7 @@ impl PixelPouchApp {
             Err(e) => {
                 tracing::warn!(error = %e, "could not freeze the desktop");
                 self.capture_error = Some(e.to_string());
-                self.region = RegionCapture::Idle;
+                self.region = RegionCapture::Done(None);
             }
         }
     }
@@ -203,6 +390,10 @@ impl PixelPouchApp {
                     self.finish_region_capture(ctx, capture);
                 }
             }
+            RegionCapture::Done(capture) => {
+                let capture = capture.take();
+                self.finish_region_capture(ctx, capture);
+            }
         }
         // The overlay windows hang off the main window, whose UI must keep
         // running while it is hidden.
@@ -213,9 +404,11 @@ impl PixelPouchApp {
     }
 
     /// Closes the overlay (by no longer showing it), drops the frozen
-    /// desktop and brings back whatever had focus before.
+    /// desktop, does what the settings ask for after a capture, and brings
+    /// back whatever had focus before.
     fn finish_region_capture(&mut self, ctx: &egui::Context, capture: Option<Capture>) {
         self.region = RegionCapture::Idle;
+        let mut show_window = std::mem::take(&mut self.window.restore_after_capture);
         if let Some(capture) = capture {
             tracing::info!(
                 bounds = ?capture.bounds,
@@ -223,21 +416,38 @@ impl PixelPouchApp {
                 window = ?capture.window,
                 "captured"
             );
+            let options = &self.settings.capture;
+            let mut copied = false;
+            if options.copy_to_clipboard {
+                match self.clipboard.copy_image(&capture.image) {
+                    Ok(()) => copied = true,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not copy the capture");
+                        self.capture_error = Some(format!(
+                            "The capture could not be copied to the clipboard: {e}"
+                        ));
+                    }
+                }
+            }
+            self.section = if options.open_editor {
+                Section::Editor
+            } else {
+                Section::Library
+            };
+            // Until the library (#11) keeps captures, a capture that went
+            // neither to the clipboard nor the editor is only in the window.
+            show_window |= options.open_editor || !copied;
             // Hand-off point for the library (#11).
             self.last_capture = Some(LastCapture {
                 capture,
                 texture: None,
             });
-            self.section = Section::Library;
         } else {
-            tracing::debug!("region capture cancelled");
+            tracing::debug!("capture cancelled");
+            show_window |= self.capture_error.is_some();
         }
-        if std::mem::take(&mut self.restore_main_window) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            if let Some(pos) = self.main_window_pos.take() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if show_window {
+            self.show_main_window(ctx);
         }
         ctx.request_repaint();
     }
@@ -249,6 +459,10 @@ impl PixelPouchApp {
         }
         if self.settings.library_dir != self.saved.library_dir {
             tracing::info!(library = %self.settings.library_dir.display(), "library location changed");
+        }
+        self.hotkeys.apply(&self.settings.hotkeys);
+        if self.settings.start_with_os != self.saved.start_with_os {
+            self.autostart_error = autostart::set(self.settings.start_with_os).err();
         }
         let Some(store) = &self.store else {
             self.saved = self.settings.clone();
@@ -279,11 +493,14 @@ impl PixelPouchApp {
             if ui.button("Capture window").clicked() {
                 self.start_capture(ui.ctx(), CaptureKind::Window, true);
             }
+            if ui.button("Capture full screen").clicked() {
+                self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
+            }
         });
         if let Some(err) = &self.capture_error {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("Could not capture the screen: {err}"),
+                format!("Capture failed: {err}"),
             );
         }
         ui.add_space(8.0);
@@ -333,15 +550,21 @@ impl PixelPouchApp {
                 format!("Could not save settings: {err}"),
             );
         }
-        settings_ui::show(ui, &mut self.settings);
+        let status = SystemStatus {
+            hotkeys: &self.hotkeys,
+            tray_error: self.tray_error.as_deref(),
+            autostart_error: self.autostart_error.as_deref(),
+        };
+        settings_ui::show(ui, &mut self.settings, &status);
     }
 }
 
 impl eframe::App for PixelPouchApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Runs instead of `ui` when the hidden main window is skipped. The
-        // capture is driven from `ui` because the overlay windows need a UI
-        // pass, so ask for one.
+        self.handle_events(ctx);
+        // Also runs instead of `ui` when the hidden main window is skipped.
+        // The capture is driven from `ui` because the overlay windows need a
+        // UI pass, so ask for one.
         if !matches!(self.region, RegionCapture::Idle) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
@@ -349,6 +572,11 @@ impl eframe::App for PixelPouchApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.window.hide_after_first_frame) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());
 
         egui::Panel::left("nav")
@@ -358,8 +586,19 @@ impl eframe::App for PixelPouchApp {
                 ui.add_space(8.0);
                 ui.heading(pixelpouch_core::APP_NAME);
                 ui.separator();
+                let problems = self.hotkeys.has_problems();
                 for section in Section::ALL {
-                    ui.selectable_value(&mut self.section, section, section.label());
+                    let flagged = problems && section == Section::Settings;
+                    let label = if flagged {
+                        egui::RichText::new(format!("{} (!)", section.label()))
+                            .color(ui.visuals().warn_fg_color)
+                    } else {
+                        egui::RichText::new(section.label())
+                    };
+                    let response = ui.selectable_value(&mut self.section, section, label);
+                    if flagged {
+                        response.on_hover_text("Some hotkeys are not working");
+                    }
                 }
             });
 

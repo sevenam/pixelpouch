@@ -1,0 +1,168 @@
+//! Events reaching the app from outside its window: global hotkeys, the tray
+//! menu and other PixelPouch processes.
+//!
+//! They arrive on other threads, often while the main window is hidden, so
+//! each one is queued and the UI woken with [`egui::Context::request_repaint`];
+//! eframe then calls `App::logic`, which drains the queue.
+
+use std::sync::mpsc;
+
+use eframe::egui;
+
+use crate::app::{CaptureKind, Section};
+
+/// Something the user asked the app to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Capture(CaptureKind),
+    /// Bring the main window to the front.
+    Show,
+    /// Show the main window at this section.
+    Open(Section),
+    Quit,
+}
+
+impl Request {
+    /// Text form used between instances, one request per line.
+    #[must_use]
+    pub fn to_wire(self) -> &'static str {
+        match self {
+            Self::Capture(CaptureKind::Region) => "capture region",
+            Self::Capture(CaptureKind::Window) => "capture window",
+            Self::Capture(CaptureKind::FullScreen) => "capture fullscreen",
+            Self::Show => "show",
+            Self::Open(Section::Library) => "open library",
+            Self::Open(Section::Editor) => "open editor",
+            Self::Open(Section::Settings) => "open settings",
+            Self::Quit => "quit",
+        }
+    }
+
+    /// Parses [`Request::to_wire`]'s output.
+    #[must_use]
+    pub fn from_wire(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let request = match (words.next()?, words.next()) {
+            ("capture", Some(kind)) => Self::Capture(CaptureKind::from_name(kind)?),
+            ("show", None) => Self::Show,
+            ("open", Some("library")) => Self::Open(Section::Library),
+            ("open", Some("editor")) => Self::Open(Section::Editor),
+            ("open", Some("settings")) => Self::Open(Section::Settings),
+            ("quit", None) => Self::Quit,
+            _ => return None,
+        };
+        words.next().is_none().then_some(request)
+    }
+}
+
+/// An event waiting for the UI thread.
+#[derive(Debug)]
+pub enum Event {
+    Request(Request),
+    /// A global hotkey with this id was pressed.
+    Hotkey(u32),
+    /// A tray menu item was chosen.
+    Menu(tray_icon::menu::MenuId),
+}
+
+/// Hands events to the UI thread and wakes it.
+#[derive(Debug, Clone)]
+pub struct EventSender {
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl EventSender {
+    pub fn send(&self, event: Event) {
+        // The receiver only goes away when the app is shutting down.
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+/// Creates the queue: senders for the event sources, the receiver for the app.
+pub fn channel(ctx: &egui::Context) -> (EventSender, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        EventSender {
+            tx,
+            ctx: ctx.clone(),
+        },
+        rx,
+    )
+}
+
+/// Forwards global hotkey presses and tray events to `sender`.
+pub fn forward_system_events(sender: &EventSender) {
+    let hotkeys = sender.clone();
+    global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
+        move |event: global_hotkey::GlobalHotKeyEvent| {
+            if event.state() == global_hotkey::HotKeyState::Pressed {
+                hotkeys.send(Event::Hotkey(event.id()));
+            }
+        },
+    ));
+
+    let menu = sender.clone();
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
+        move |event: tray_icon::menu::MenuEvent| {
+            menu.send(Event::Menu(event.id));
+        },
+    )));
+
+    let tray = sender.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        // A plain left click on the icon opens the window; the menu is on
+        // the right button.
+        if let tray_icon::TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } = event
+        {
+            tray.send(Event::Request(Request::Show));
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format_round_trips() {
+        let all = [
+            Request::Capture(CaptureKind::Region),
+            Request::Capture(CaptureKind::Window),
+            Request::Capture(CaptureKind::FullScreen),
+            Request::Show,
+            Request::Open(Section::Library),
+            Request::Open(Section::Editor),
+            Request::Open(Section::Settings),
+            Request::Quit,
+        ];
+        for request in all {
+            assert_eq!(Request::from_wire(request.to_wire()), Some(request));
+        }
+    }
+
+    #[test]
+    fn junk_is_rejected() {
+        for line in [
+            "",
+            "capture",
+            "capture everything",
+            "show me",
+            "open",
+            "quit now",
+        ] {
+            assert_eq!(Request::from_wire(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_ignored() {
+        assert_eq!(Request::from_wire("  show \r"), Some(Request::Show));
+    }
+}

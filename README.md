@@ -21,6 +21,18 @@ cargo run -p pixelpouch-app          # debug build
 cargo run -p pixelpouch-app --release
 ```
 
+### Running
+
+PixelPouch lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
+
+```sh
+pixelpouch                      # open the window (or focus the running one)
+pixelpouch --hidden             # start in the tray (used for start at login)
+pixelpouch --capture region     # or window, fullscreen; the running instance takes it
+```
+
+Global hotkeys use X11 key grabs on Linux. On Wayland, bind `pixelpouch --capture region` to a shortcut in your desktop settings instead.
+
 ### Linux dependencies
 
 Debian/Ubuntu:
