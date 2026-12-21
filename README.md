@@ -44,6 +44,22 @@ Wayland doesn't let apps read the screen or see other windows, so in a Wayland s
 - **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.
 - The mouse cursor setting has no effect, since the portal doesn't offer it.
 
+### Windows dependencies
+
+Rust on Windows links with the MSVC linker (`link.exe`), which comes with the Visual Studio Build Tools. Without it the build fails with `error: linker 'link.exe' not found` or `error linking with link.exe`. Install the tools, and Rust if needed, with winget:
+
+```powershell
+winget install --id Microsoft.VisualStudio.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install Rustlang.Rustup
+```
+
+Keep the `--override`: it adds the C++ build tools workload, which has the MSVC compiler and linker and the Windows SDK. Without it, winget installs only the Visual Studio Installer. Open a new terminal afterwards so the PATH change takes effect.
+
+If linking still fails:
+
+- **Wrong `link.exe`:** Git Bash and MSYS2 have their own `link` command, which can come first on the PATH. `where.exe link` should list a path under `...\VC\Tools\MSVC\...\bin\Hostx64\x64\`. If it doesn't, build from PowerShell or the Developer PowerShell for VS instead.
+- **`LNK1104: cannot open file ...pixelpouch.exe`:** PixelPouch is still running in the tray and Windows has locked the file. Quit it from the tray menu and build again.
+
 ### Linux dependencies
 
 Debian/Ubuntu:
