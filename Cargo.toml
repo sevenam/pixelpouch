@@ -26,6 +26,11 @@ tempfile = "3"
 tracing = "0.1"
 image = { version = "0.25", default-features = false }
 xcap = "0.9"
+# The desktop portal, for capture and global shortcuts on Wayland. async-io
+# lets zbus run its own executor, so a plain `block_on` drives requests.
+ashpd = { version = "0.14", default-features = false, features = ["async-io"] }
+pollster = "1"
+futures-util = { version = "0.3", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 windows-version = "0.1"
 # ksni talks to the tray over D-Bus, so Linux needs no GTK event loop.

@@ -11,11 +11,13 @@ repository.workspace = true
 pixelpouch-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["png"] }
 xcap.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true
+ashpd = { workspace = true, features = ["screenshot"] }
+pollster.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-version.workspace = true

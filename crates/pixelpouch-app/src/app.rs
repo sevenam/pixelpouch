@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pixelpouch_capture::{
-    Capture, CaptureBackend, CaptureOptions, FrozenDesktop, WindowPicker, geometry,
+    Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, geometry,
+    portal,
 };
 use pixelpouch_core::settings::{Settings, SettingsStore};
 
@@ -19,6 +20,11 @@ use crate::{autostart, settings_ui::SystemStatus};
 /// How long to wait after hiding the main window before freezing the
 /// screen, so the window is gone from the capture.
 const HIDE_DELAY: Duration = Duration::from_millis(120);
+/// The same on Wayland, where the window is minimized instead, which the
+/// compositor animates.
+const WAYLAND_HIDE_DELAY: Duration = Duration::from_millis(500);
+/// How often to look for the desktop portal's answer.
+const PORTAL_POLL: Duration = Duration::from_millis(50);
 
 /// What kind of capture to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +68,54 @@ enum RegionCapture {
     Idle,
     /// Waiting for the main window to disappear.
     Hiding { since: Instant, kind: CaptureKind },
+    /// Waiting for the desktop portal (Wayland), which may be showing its
+    /// own screenshot UI.
+    Portal(mpsc::Receiver<pixelpouch_core::Result<PortalOutcome>>),
     /// The overlay is up.
     Selecting(Box<RegionOverlay>),
     /// A full-screen capture is ready to be handed over.
     Done(Option<Capture>),
+}
+
+/// What a capture through the desktop portal produced.
+#[derive(Debug)]
+enum PortalOutcome {
+    /// A screenshot to run our own overlay on.
+    Frozen(FrozenDesktop),
+    /// The finished capture, picked in the desktop's UI or full screen.
+    Captured(Capture),
+}
+
+/// Captures through the desktop portal; blocks until it answers.
+///
+/// Region captures run our overlay on a frozen screenshot where that can
+/// work (see [`portal::overlay_fits`]) and otherwise let the desktop's
+/// screenshot UI pick the area. Window captures always do, because
+/// Wayland apps can't see other windows.
+fn portal_capture(kind: CaptureKind) -> pixelpouch_core::Result<PortalOutcome> {
+    let interactive = |mode| {
+        Ok(PortalOutcome::Captured(portal::whole(portal::screenshot(
+            mode,
+        )?)))
+    };
+    match kind {
+        CaptureKind::FullScreen => Ok(PortalOutcome::Captured(portal::whole(portal::screenshot(
+            portal::Mode::Screen,
+        )?))),
+        CaptureKind::Window => interactive(portal::Mode::InteractiveWindow),
+        CaptureKind::Region => {
+            let monitors = portal::monitors();
+            if portal::overlay_fits(&monitors) {
+                Ok(PortalOutcome::Frozen(portal::freeze(&monitors)?))
+            } else {
+                tracing::debug!(
+                    monitors = monitors.len(),
+                    "using the desktop's screenshot UI for the region"
+                );
+                interactive(portal::Mode::Interactive)
+            }
+        }
+    }
 }
 
 /// The most recent capture, until the library (#11) takes over.
@@ -148,6 +198,9 @@ pub struct PixelPouchApp {
     clipboard: Clipboard,
     /// Quit was chosen, so a close request must not be turned into a hide.
     quitting: bool,
+    /// Wayland: captures go through the desktop portal, and the window can
+    /// only be minimized, not hidden.
+    wayland: bool,
 }
 
 /// What the app keeps track of about its main window.
@@ -188,7 +241,11 @@ impl PixelPouchApp {
                 (None, Some(e))
             }
         };
-        let mut hotkeys = HotkeyService::new();
+        let wayland = DisplayServer::current().is_wayland();
+        if wayland {
+            tracing::info!("Wayland session; capturing through the desktop portal");
+        }
+        let mut hotkeys = HotkeyService::new(&settings.hotkeys, &sender);
         hotkeys.apply(&settings.hotkeys);
         let autostart_error = autostart::set(settings.start_with_os).err();
         if let Some(e) = &autostart_error {
@@ -201,8 +258,18 @@ impl PixelPouchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             window_visible = true;
         }
+        let mut region = RegionCapture::Idle;
         if let Some(kind) = startup.capture {
-            sender.send(Event::Request(Request::Capture(kind)));
+            if wayland {
+                // The window can't start hidden on Wayland; it is minimized
+                // after its first frame, so wait for that to finish.
+                region = RegionCapture::Hiding {
+                    since: Instant::now(),
+                    kind,
+                };
+            } else {
+                sender.send(Event::Request(Request::Capture(kind)));
+            }
         }
 
         Self {
@@ -211,7 +278,7 @@ impl PixelPouchApp {
             settings,
             store,
             save_error: None,
-            region: RegionCapture::Idle,
+            region,
             window: MainWindow {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
@@ -226,6 +293,7 @@ impl PixelPouchApp {
             autostart_error,
             clipboard: Clipboard::default(),
             quitting: false,
+            wayland,
         }
     }
 
@@ -237,6 +305,11 @@ impl PixelPouchApp {
                 Event::Request(request) => Some(request),
                 Event::Hotkey(id) => self.hotkeys.capture_for(id).map(Request::Capture),
                 Event::Menu(id) => self.tray.as_ref().and_then(|t| t.request_for(&id)),
+                Event::ShortcutsChanged => {
+                    self.hotkeys.refresh();
+                    ctx.request_repaint();
+                    None
+                }
             };
             if let Some(request) = request {
                 tracing::debug!(?request, "handling request");
@@ -273,6 +346,16 @@ impl PixelPouchApp {
             self.window.restore_after_capture = true;
             return;
         }
+        if self.wayland {
+            // Wayland apps can't unminimize or raise themselves; asking for
+            // attention lets the desktop offer to bring the window up.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            self.window.visible = true;
+            return;
+        }
         if !self.window.visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             if let Some(pos) = self.window.pos.take() {
@@ -288,7 +371,13 @@ impl PixelPouchApp {
         if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
             self.window.pos = Some(rect.min);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Wayland ignores hiding a window; minimizing gets it off the screen.
+        let command = if self.wayland {
+            egui::ViewportCommand::Minimized(true)
+        } else {
+            egui::ViewportCommand::Visible(false)
+        };
+        ctx.send_viewport_cmd(command);
         self.window.visible = false;
     }
 
@@ -332,6 +421,23 @@ impl PixelPouchApp {
     }
 
     fn freeze_desktop(&mut self, kind: CaptureKind) {
+        if self.wayland {
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("portal-capture".into())
+                .spawn(move || {
+                    // The app may have quit while the dialog was up.
+                    let _ = tx.send(portal_capture(kind));
+                });
+            self.region = match spawned {
+                Ok(_) => RegionCapture::Portal(rx),
+                Err(e) => {
+                    self.capture_error = Some(format!("could not start the capture: {e}"));
+                    RegionCapture::Done(None)
+                }
+            };
+            return;
+        }
         let start = Instant::now();
         let backend = pixelpouch_capture::default_backend();
         let options = CaptureOptions {
@@ -372,7 +478,12 @@ impl PixelPouchApp {
         match &mut self.region {
             RegionCapture::Idle => return,
             RegionCapture::Hiding { since, kind } => {
-                let remaining = HIDE_DELAY.saturating_sub(since.elapsed());
+                let delay = if self.wayland {
+                    WAYLAND_HIDE_DELAY
+                } else {
+                    HIDE_DELAY
+                };
+                let remaining = delay.saturating_sub(since.elapsed());
                 if remaining.is_zero() {
                     let kind = *kind;
                     self.freeze_desktop(kind);
@@ -380,6 +491,31 @@ impl PixelPouchApp {
                     ctx.request_repaint_after(remaining);
                 }
             }
+            RegionCapture::Portal(rx) => match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(PORTAL_POLL),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.capture_error = Some("the capture stopped unexpectedly".to_owned());
+                    self.finish_region_capture(ctx, None);
+                }
+                Ok(Ok(PortalOutcome::Captured(capture))) => {
+                    self.finish_region_capture(ctx, Some(capture));
+                }
+                Ok(Ok(PortalOutcome::Frozen(frozen))) => {
+                    self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
+                        frozen,
+                        None,
+                        self.settings.capture.confirm_on_release,
+                    )));
+                }
+                Ok(Err(pixelpouch_core::Error::Cancelled)) => {
+                    self.finish_region_capture(ctx, None);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "portal capture failed");
+                    self.capture_error = Some(e.to_string());
+                    self.finish_region_capture(ctx, None);
+                }
+            },
             RegionCapture::Selecting(overlay) => {
                 let result = match overlay.show(ctx) {
                     Outcome::Pending => None,
@@ -573,8 +709,12 @@ impl eframe::App for PixelPouchApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.window.hide_after_first_frame) {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            let command = if self.wayland {
+                egui::ViewportCommand::Minimized(true)
+            } else {
+                egui::ViewportCommand::Visible(false)
+            };
+            ui.ctx().send_viewport_cmd(command);
         }
         self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());

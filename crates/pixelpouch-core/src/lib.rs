@@ -42,6 +42,11 @@ pub enum Error {
     /// The capture backend does not support the requested option.
     #[error("not supported by this capture backend: {0}")]
     Unsupported(&'static str),
+
+    /// The user dismissed a dialog the capture depended on, such as the
+    /// desktop's screenshot dialog on Wayland.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Convenience result alias using [`Error`].

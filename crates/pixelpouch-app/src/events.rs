@@ -63,6 +63,8 @@ pub enum Event {
     Hotkey(u32),
     /// A tray menu item was chosen.
     Menu(tray_icon::menu::MenuId),
+    /// The desktop portal registered or changed the global shortcuts.
+    ShortcutsChanged,
 }
 
 /// Hands events to the UI thread and wakes it.

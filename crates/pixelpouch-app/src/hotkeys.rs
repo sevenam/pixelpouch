@@ -1,13 +1,20 @@
 //! Global hotkeys: parsing the bindings from settings, spotting conflicts,
 //! and registering them with the OS.
+//!
+//! On Wayland the shortcuts go to the desktop through the `GlobalShortcuts`
+//! portal ([`crate::portal_shortcuts`]); where it is missing, X11 key grabs
+//! (which only see keys while an Xwayland app has focus) are the fallback.
 
 use std::str::FromStr as _;
 
 use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::{Code, HotKey};
+use pixelpouch_capture::DisplayServer;
 use pixelpouch_core::settings::Hotkeys;
 
 use crate::app::CaptureKind;
+use crate::events::EventSender;
+use crate::portal_shortcuts::{self, PortalShortcuts};
 
 /// One configurable binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +51,7 @@ impl Slot {
         }
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
 
@@ -72,13 +79,17 @@ pub enum Status {
     Duplicate(Slot),
     /// The OS refused it, usually because another app holds it.
     Refused(String),
+    /// Waiting for the desktop to register it (Wayland).
+    Pending,
+    /// The desktop has it bound to this trigger (Wayland).
+    Desktop(String),
 }
 
 impl Status {
     /// A message for the settings screen, `None` when all is well.
     pub fn problem(&self) -> Option<String> {
         match self {
-            Self::Unbound | Self::Active => None,
+            Self::Unbound | Self::Active | Self::Pending | Self::Desktop(_) => None,
             Self::Invalid(e) => Some(format!("Not a valid shortcut: {e}")),
             Self::Duplicate(other) => Some(format!("Already used for “{}”", other.label())),
             Self::Refused(e) => Some(e.clone()),
@@ -162,45 +173,137 @@ fn allowed_alone(code: Code) -> bool {
 /// The registered hotkeys.
 pub struct HotkeyService {
     manager: Option<GlobalHotKeyManager>,
-    /// Why hotkeys can't work at all, for the settings screen.
-    unavailable: Option<String>,
+    /// Set while the desktop portal handles the shortcuts (Wayland).
+    portal: Option<PortalShortcuts>,
+    /// Why hotkeys can't work at all, or how they work, for the settings
+    /// screen.
+    note: Option<Note>,
     registered: Vec<(Slot, HotKey)>,
     applied: Option<Hotkeys>,
     status: [Status; 4],
 }
 
+/// A remark about hotkeys as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    /// Something limits them; shown as a warning.
+    Warning(String),
+    /// How they work here.
+    Info(String),
+}
+
 impl std::fmt::Debug for HotkeyService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HotkeyService")
-            .field("unavailable", &self.unavailable)
+            .field("portal", &self.portal)
+            .field("note", &self.note)
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }
 
+const DESKTOP_NOTE: &str = "Your desktop handles these shortcuts. PixelPouch suggested the keys \
+     below when it first registered them; to change them, use your desktop's keyboard shortcut \
+     settings.";
+
 impl HotkeyService {
-    /// Connects to the OS. Must run on the main thread (macOS, Windows).
-    pub fn new() -> Self {
-        let (manager, unavailable) = match GlobalHotKeyManager::new() {
-            Ok(m) => (Some(m), wayland_note()),
-            Err(e) => {
-                tracing::warn!(error = %e, "global hotkeys are unavailable");
-                (None, Some(format!("Global hotkeys are unavailable: {e}")))
-            }
-        };
-        Self {
-            manager,
-            unavailable,
+    /// Connects to the OS, or on Wayland starts registering `keys` with the
+    /// desktop portal. Must run on the main thread (macOS, Windows).
+    pub fn new(keys: &Hotkeys, sender: &EventSender) -> Self {
+        let mut service = Self {
+            manager: None,
+            portal: None,
+            note: None,
             registered: Vec::new(),
             applied: None,
             status: Default::default(),
+        };
+        if DisplayServer::current().is_wayland() {
+            let shortcuts = plan(keys)
+                .into_iter()
+                .filter(|(slot, _)| *slot != Slot::PrintScreen)
+                .filter_map(|(slot, planned)| match planned {
+                    Ok(key) => Some((slot, Some(key))),
+                    // Still registered, so it can be bound in the desktop's
+                    // settings; only an explicitly empty slot is left out.
+                    Err(Status::Unbound) => None,
+                    Err(_) => Some((slot, None)),
+                })
+                .collect();
+            service.portal = Some(PortalShortcuts::start(shortcuts, sender.clone()));
+            service.applied = Some(keys.clone());
+            service.refresh();
+        } else {
+            service.connect_grabs();
+        }
+        service
+    }
+
+    fn connect_grabs(&mut self) {
+        match GlobalHotKeyManager::new() {
+            Ok(m) => {
+                self.manager = Some(m);
+                self.note = wayland_note().map(Note::Warning);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "global hotkeys are unavailable");
+                self.note = Some(Note::Warning(format!(
+                    "Global hotkeys are unavailable: {e}"
+                )));
+            }
         }
     }
 
+    /// Picks up what the desktop portal reported. Call on
+    /// [`crate::events::Event::ShortcutsChanged`].
+    pub fn refresh(&mut self) {
+        let Some(portal) = &self.portal else {
+            return;
+        };
+        let keys = self.applied.clone().unwrap_or_default();
+        let state = portal.state();
+        if let portal_shortcuts::State::Unavailable(reason) = &state {
+            tracing::info!(%reason, "falling back to X11 key grabs");
+            self.portal = None;
+            self.applied = None;
+            self.connect_grabs();
+            self.apply(&keys);
+            return;
+        }
+        self.note = Some(Note::Info(DESKTOP_NOTE.to_owned()));
+        for slot in Slot::ALL {
+            let wanted = !slot.binding(&keys).trim().is_empty() && slot != Slot::PrintScreen;
+            self.status[slot.index()] = match &state {
+                _ if !wanted => Status::Unbound,
+                portal_shortcuts::State::Connecting => Status::Pending,
+                portal_shortcuts::State::Bound(bound) => {
+                    match bound.iter().find(|(s, _)| *s == slot) {
+                        Some((_, trigger)) if !trigger.is_empty() => {
+                            Status::Desktop(trigger.clone())
+                        }
+                        _ => Status::Refused(
+                            "No key assigned; set one in your desktop's keyboard settings"
+                                .to_owned(),
+                        ),
+                    }
+                }
+                portal_shortcuts::State::Failed(e) | portal_shortcuts::State::Unavailable(e) => {
+                    Status::Refused(e.clone())
+                }
+            };
+        }
+    }
+
+    /// Whether the desktop owns the bindings, so editing them here does
+    /// nothing.
+    pub fn managed_by_desktop(&self) -> bool {
+        self.portal.is_some()
+    }
+
     /// Registers `keys`, replacing what was registered before. Does nothing
-    /// when they haven't changed.
+    /// when they haven't changed, or while the desktop portal handles them.
     pub fn apply(&mut self, keys: &Hotkeys) {
-        if self.applied.as_ref() == Some(keys) {
+        if self.applied.as_ref() == Some(keys) || self.portal.is_some() {
             return;
         }
         self.applied = Some(keys.clone());
@@ -247,9 +350,9 @@ impl HotkeyService {
         &self.status[slot.index()]
     }
 
-    /// Why hotkeys may not work at all.
-    pub fn unavailable(&self) -> Option<&str> {
-        self.unavailable.as_deref()
+    /// A remark about hotkeys as a whole, if any.
+    pub fn note(&self) -> Option<&Note> {
+        self.note.as_ref()
     }
 
     /// Whether any binding needs the user's attention.
@@ -260,12 +363,11 @@ impl HotkeyService {
 
 /// X11 key grabs don't reach Wayland apps; say how to bind a shortcut there.
 fn wayland_note() -> Option<String> {
-    let wayland = cfg!(target_os = "linux")
-        && std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t.eq_ignore_ascii_case("wayland"));
-    wayland.then(|| {
-        "On Wayland these hotkeys only work while an X11 app has focus. To capture from \
-         anywhere, add a keyboard shortcut in your desktop settings that runs \
-         `pixelpouch --capture region` (or `window`, `fullscreen`)."
+    DisplayServer::current().is_wayland().then(|| {
+        "Your desktop has no global shortcuts portal, so these hotkeys only work while an X11 \
+         app has focus. To capture from anywhere, add a keyboard shortcut in your desktop \
+         settings that runs `pixelpouch --capture-region` (or `--capture-window`, \
+         `--capture-fullscreen`)."
             .to_owned()
     })
 }
