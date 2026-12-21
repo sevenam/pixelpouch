@@ -1,7 +1,40 @@
+use std::time::{Duration, Instant};
+
 use eframe::egui;
+use pixelpouch_capture::{Capture, CaptureOptions, FrozenDesktop};
 use pixelpouch_core::settings::{Settings, SettingsStore};
 
+use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
+
+/// How long to wait after hiding the main window before freezing the
+/// screen, so the window is gone from the capture.
+const HIDE_DELAY: Duration = Duration::from_millis(120);
+
+/// Where a region capture is.
+#[derive(Debug, Default)]
+enum RegionCapture {
+    #[default]
+    Idle,
+    /// Waiting for the main window to disappear.
+    Hiding { since: Instant },
+    /// The overlay is up.
+    Selecting(Box<RegionOverlay>),
+}
+
+/// The most recent capture, until the library (#11) takes over.
+struct LastCapture {
+    capture: Capture,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for LastCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastCapture")
+            .field("bounds", &self.capture.bounds)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Top-level sections reachable from the navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +68,15 @@ pub struct PixelPouchApp {
     store: Option<SettingsStore>,
     /// Last save error, shown on the settings screen.
     save_error: Option<String>,
+    region: RegionCapture,
+    /// Whether the main window was hidden for the current capture and
+    /// should come back afterwards.
+    restore_main_window: bool,
+    /// Where the main window was before it was hidden; some X11 window
+    /// managers place it anew when it is shown again.
+    main_window_pos: Option<egui::Pos2>,
+    last_capture: Option<LastCapture>,
+    capture_error: Option<String>,
 }
 
 impl PixelPouchApp {
@@ -49,7 +91,117 @@ impl PixelPouchApp {
             settings,
             store,
             save_error: None,
+            region: RegionCapture::Idle,
+            restore_main_window: false,
+            main_window_pos: None,
+            last_capture: None,
+            capture_error: None,
         }
+    }
+
+    /// Starts a region capture. With `hide_main_window` the main window is
+    /// hidden first and shown again afterwards; without it (e.g. from a
+    /// global hotkey while the app is in the tray) the screen is frozen
+    /// straight away.
+    pub fn start_region_capture(&mut self, ctx: &egui::Context, hide_main_window: bool) {
+        if !matches!(self.region, RegionCapture::Idle) {
+            return;
+        }
+        self.capture_error = None;
+        self.restore_main_window = hide_main_window;
+        if hide_main_window {
+            self.main_window_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.region = RegionCapture::Hiding {
+                since: Instant::now(),
+            };
+        } else {
+            self.freeze_desktop();
+        }
+        ctx.request_repaint();
+    }
+
+    fn freeze_desktop(&mut self) {
+        let start = Instant::now();
+        let backend = pixelpouch_capture::default_backend();
+        let options = CaptureOptions {
+            include_cursor: false,
+        };
+        match FrozenDesktop::capture(&backend, &options) {
+            Ok(frozen) => {
+                tracing::debug!(elapsed = ?start.elapsed(), "desktop frozen");
+                self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
+                    frozen,
+                    self.settings.capture.confirm_on_release,
+                )));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not freeze the desktop");
+                self.capture_error = Some(e.to_string());
+                self.region = RegionCapture::Idle;
+            }
+        }
+    }
+
+    /// Advances the region capture; runs every frame, also while the main
+    /// window is hidden.
+    fn drive_region_capture(&mut self, ctx: &egui::Context) {
+        match &mut self.region {
+            RegionCapture::Idle => return,
+            RegionCapture::Hiding { since } => {
+                let remaining = HIDE_DELAY.saturating_sub(since.elapsed());
+                if remaining.is_zero() {
+                    self.freeze_desktop();
+                } else {
+                    ctx.request_repaint_after(remaining);
+                }
+            }
+            RegionCapture::Selecting(overlay) => {
+                let result = match overlay.show(ctx) {
+                    Outcome::Pending => None,
+                    Outcome::Cancelled => Some(None),
+                    Outcome::Captured(c) => Some(Some(c)),
+                };
+                if let Some(capture) = result {
+                    self.finish_region_capture(ctx, capture);
+                }
+            }
+        }
+        // The overlay windows hang off the main window, whose UI must keep
+        // running while it is hidden.
+        if !matches!(self.region, RegionCapture::Idle) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Closes the overlay (by no longer showing it), drops the frozen
+    /// desktop and brings back whatever had focus before.
+    fn finish_region_capture(&mut self, ctx: &egui::Context, capture: Option<Capture>) {
+        self.region = RegionCapture::Idle;
+        if let Some(capture) = capture {
+            tracing::info!(
+                bounds = ?capture.bounds,
+                size = ?capture.image.dimensions(),
+                "region captured"
+            );
+            // Hand-off point for the library (#11).
+            self.last_capture = Some(LastCapture {
+                capture,
+                texture: None,
+            });
+            self.section = Section::Library;
+        } else {
+            tracing::debug!("region capture cancelled");
+        }
+        if std::mem::take(&mut self.restore_main_window) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if let Some(pos) = self.main_window_pos.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
     }
 
     /// Persists settings if they changed and applies side effects of the change.
@@ -78,11 +230,43 @@ impl PixelPouchApp {
         }
     }
 
-    fn library_ui(&self, ui: &mut egui::Ui) {
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Library folder:");
         ui.monospace(self.settings.library_dir.display().to_string());
         ui.add_space(8.0);
-        ui.label("Coming soon.");
+        if ui.button("Capture region").clicked() {
+            self.start_region_capture(ui.ctx(), true);
+        }
+        if let Some(err) = &self.capture_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Could not capture the screen: {err}"),
+            );
+        }
+        ui.add_space(8.0);
+        let Some(last) = &mut self.last_capture else {
+            ui.label("Saving captures to the library is coming soon.");
+            return;
+        };
+        let (w, h) = last.capture.image.dimensions();
+        ui.label(format!(
+            "Last capture: {w} × {h} px (not saved yet; saving to the library is coming soon)"
+        ));
+        let texture = last.texture.get_or_insert_with(|| {
+            let image = &last.capture.image;
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image.as_raw(),
+            );
+            ui.ctx()
+                .load_texture("last-capture", color, egui::TextureOptions::NEAREST)
+        });
+        egui::ScrollArea::both().show(ui, |ui| {
+            ui.add(egui::Image::new((
+                texture.id(),
+                texture.size_vec2() / ui.ctx().pixels_per_point(),
+            )));
+        });
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -105,7 +289,19 @@ impl PixelPouchApp {
 }
 
 impl eframe::App for PixelPouchApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Runs instead of `ui` when the hidden main window is skipped. The
+        // capture is driven from `ui` because the overlay windows need a UI
+        // pass, so ask for one.
+        if !matches!(self.region, RegionCapture::Idle) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drive_region_capture(ui.ctx());
+
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(140.0)
