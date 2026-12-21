@@ -10,16 +10,19 @@
 //! in a zoomed-out screenshot from shimmering.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use pixelpouch_library::{Kind, Library, Screenshot, thumbs};
+use pixelpouch_library::search::Field;
+use pixelpouch_library::{Kind, Library, Screenshot, Search, thumbs};
 
 use crate::library_actions::{self, Command};
 use crate::library_grid::{self, Grid};
 use crate::library_labels::{self, CategoryPick, Labels, TagEntry};
+use crate::library_search::highlighted;
 use crate::thumbnails::Thumbnails;
 
 /// Zoom limits, as a multiple of the image's own size.
@@ -322,6 +325,66 @@ pub enum ViewerAction {
     Command(Command),
 }
 
+/// The parts of a screenshot's details that match the search.
+#[derive(Debug, Default)]
+struct Matches {
+    app: Vec<Range<usize>>,
+    title: Vec<Range<usize>>,
+    path: Vec<Range<usize>>,
+    category: Vec<Range<usize>>,
+    /// Of each tag, in the order they are shown.
+    tags: Vec<Vec<Range<usize>>>,
+}
+
+impl Matches {
+    fn find(search: &Search, s: &Screenshot, labels: &Labels, tags: &[i64]) -> Self {
+        // Only the file's name is searched, not its folder.
+        let name_at = s.path.rfind('/').map_or(0, |i| i + 1);
+        let category = s.category.and_then(|c| labels.get(Kind::Category, c));
+        let mut texts = vec![
+            (Field::App, s.source_app.as_deref().unwrap_or_default()),
+            (Field::Other, s.window_title.as_deref().unwrap_or_default()),
+            (Field::Other, &s.path[name_at..]),
+            (Field::Category, category.map_or("", |c| &c.name)),
+        ];
+        texts.extend(shown_tags(labels, tags).map(|t| (Field::Tag, t.name.as_str())));
+        let mut found = search
+            .highlight(&texts)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not mark what matched"))
+            .unwrap_or_default()
+            .into_iter();
+        let mut next = || found.next().unwrap_or_default();
+        Self {
+            app: next(),
+            title: next(),
+            path: next()
+                .into_iter()
+                .map(|r| r.start + name_at..r.end + name_at)
+                .collect(),
+            category: next(),
+            tags: found.collect(),
+        }
+    }
+}
+
+/// The tags with these ids, as shown in the details panel.
+fn shown_tags<'a>(
+    labels: &'a Labels,
+    tags: &'a [i64],
+) -> impl Iterator<Item = &'a pixelpouch_library::Label> {
+    tags.iter().filter_map(|t| labels.get(Kind::Tag, *t))
+}
+
+/// The tags of a screenshot and what in its details matches the search.
+#[derive(Debug)]
+struct Details {
+    /// Whose, as of which reading of the labels.
+    of: (i64, u64),
+    search: Search,
+    tags: Vec<i64>,
+    matches: Matches,
+}
+
 /// The viewer, open on one screenshot.
 pub struct Viewer {
     current: Screenshot,
@@ -330,9 +393,8 @@ pub struct Viewer {
     zoom: Zoom,
     /// When the screenshot shown was asked for, until it is on screen.
     asked: Option<Instant>,
-    /// The tags of the screenshot shown: whose, as of which reading of
-    /// the labels, and which.
-    tags: Option<(i64, u64, Vec<i64>)>,
+    /// The rest of the details of the screenshot shown.
+    details: Option<Details>,
     tag_entry: TagEntry,
 }
 
@@ -355,7 +417,7 @@ impl Viewer {
             index,
             zoom: Zoom::Fit,
             asked: Some(Instant::now()),
-            tags: None,
+            details: None,
             tag_entry: TagEntry::default(),
         })
     }
@@ -442,25 +504,35 @@ impl Viewer {
             self.go(grid, library, index);
         }
         if *show_details {
-            let fresh =
-                |t: &(i64, u64, Vec<i64>)| t.0 == self.current.id && t.1 == labels.generation;
-            if !self.tags.as_ref().is_some_and(fresh) {
+            let of = (self.current.id, labels.generation);
+            let known = self
+                .details
+                .take()
+                .filter(|d| d.of == of && d.search == *grid.search());
+            let known = known.unwrap_or_else(|| {
                 let tags = library
                     .tags_of(&[self.current.id])
                     .inspect_err(|e| tracing::warn!(error = %e, "could not read tags"))
                     .unwrap_or_default()
                     .remove(&self.current.id)
                     .unwrap_or_default();
-                self.tags = Some((self.current.id, labels.generation, tags));
-            }
-            let tags = self.tags.as_ref().map_or(&[][..], |t| &t.2[..]);
+                let search = grid.search().clone();
+                let matches = Matches::find(&search, &self.current, labels, &tags);
+                Details {
+                    of,
+                    search,
+                    tags,
+                    matches,
+                }
+            });
+            let known = &*self.details.insert(known);
             let entry = &mut self.tag_entry;
             egui::Panel::right("viewer-details")
                 .resizable(true)
                 .default_size(240.0)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        if let Some(a) = details(ui, &self.current, labels, tags, entry) {
+                        if let Some(a) = details(ui, &self.current, labels, known, entry) {
                             input.action = Some(a);
                         }
                     });
@@ -791,31 +863,34 @@ fn star_button(ui: &mut egui::Ui, favourite: bool) -> egui::Response {
 }
 
 /// The details panel: when, where from, how big, and its category and
-/// tags, which can be changed here.
+/// tags, which can be changed here. What the search matched is marked.
 fn details(
     ui: &mut egui::Ui,
     s: &Screenshot,
     labels: &Labels,
-    tags: &[i64],
+    known: &Details,
     entry: &mut TagEntry,
 ) -> Option<ViewerAction> {
     let mut action = None;
     ui.add_space(4.0);
     ui.strong("Details");
     ui.add_space(4.0);
-    let row = |ui: &mut egui::Ui, name: &str, value: &str| {
+    let Details { tags, matches, .. } = known;
+    let marked_row = |ui: &mut egui::Ui, name: &str, value: &str, marks: &[Range<usize>]| {
         ui.label(egui::RichText::new(name).weak());
-        ui.add(egui::Label::new(value).wrap());
+        ui.add(egui::Label::new(highlighted(ui, value, marks)).wrap());
         ui.end_row();
     };
+    let row = |ui: &mut egui::Ui, name: &str, value: &str| marked_row(ui, name, value, &[]);
     egui::Grid::new("viewer-details-grid")
         .num_columns(2)
         .spacing([8.0, 6.0])
         .striped(false)
         .show(ui, |ui| {
             row(ui, "Captured", &format_time(s.captured_at));
-            row(ui, "App", s.source_app.as_deref().unwrap_or("—"));
-            row(ui, "Window", s.window_title.as_deref().unwrap_or("—"));
+            let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".to_owned());
+            marked_row(ui, "App", &or_none(&s.source_app), &matches.app);
+            marked_row(ui, "Window", &or_none(&s.window_title), &matches.title);
             row(ui, "Size", &format!("{} × {} px", s.width, s.height));
             row(ui, "File size", &format_bytes(s.file_size));
             row(
@@ -831,14 +906,16 @@ fn details(
             if let Some(edited) = s.edited_at {
                 row(ui, "Edited", &format_time(edited));
             }
-            row(ui, "File", &s.path);
+            marked_row(ui, "File", &s.path, &matches.path);
         });
     ui.add_space(10.0);
     ui.strong("Category");
     let category = s.category.and_then(|c| labels.get(Kind::Category, c));
     let response = egui::ComboBox::from_id_salt("viewer-category")
         .width(ui.available_width() - 8.0)
-        .selected_text(category.map_or("None", |c| c.name.as_str()))
+        .selected_text(category.map_or("None".into(), |c| {
+            highlighted(ui, &c.name, &matches.category)
+        }))
         .show_ui(ui, |ui| {
             library_labels::category_menu(ui, labels, s.category)
         });
@@ -859,8 +936,11 @@ fn details(
     ui.add_space(10.0);
     ui.strong("Tags");
     ui.horizontal_wrapped(|ui| {
-        for t in tags.iter().filter_map(|t| labels.get(Kind::Tag, *t)) {
-            if library_labels::chip(ui, t, None, true) {
+        for (i, t) in shown_tags(labels, tags).enumerate() {
+            let marks = matches.tags.get(i).map_or(&[][..], Vec::as_slice);
+            let name = highlighted(ui, &t.name, marks);
+            let color = library_labels::color32(t.color);
+            if library_labels::color_chip(ui, &t.name, name, color, None, true) {
                 action = Some(Command::RemoveTag(vec![s.id], t.id));
             }
         }

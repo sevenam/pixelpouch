@@ -34,6 +34,23 @@ pixelpouch --capture region     # or window, fullscreen; the running instance ta
 pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen)
 ```
 
+### Searching the library
+
+The search box above the library (`Ctrl+F`) finds screenshots by their tags, category, app, window title and file name as you type. Words match from their beginning (`chro` finds "Chrome"), and `"in quotes"` they match as a phrase. The best matches come first, then the newest.
+
+Filters can be typed, or picked from the **Filter** and **Dates** menus, and combine with words and each other:
+
+| Filter | Finds |
+| --- | --- |
+| `app:chrome` | captures from an app; with several, from any of them |
+| `tag:bug`, `tag:"to do"` | screenshots with a tag; with several, with all of them |
+| `category:work` | screenshots in a category; with several, in any of them |
+| `is:favourite`, `is:edited` | starred or edited screenshots |
+| `after:2026-11-01` | taken on that day or later |
+| `before:2026-12` | taken before that day, month or year began |
+
+`app:`, `tag:` and `category:` take the one with exactly that name or, if there is none, those with a word starting with it.
+
 ### Wayland
 
 Wayland doesn't let apps read the screen or see other windows, so in a Wayland session (detected from `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`) PixelPouch goes through the [desktop portal](https://flatpak.github.io/xdg-desktop-portal/). This needs `xdg-desktop-portal` with a backend for your desktop (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, …), which GNOME and KDE Plasma install by default.

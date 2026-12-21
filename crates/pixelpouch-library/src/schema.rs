@@ -93,6 +93,96 @@ const MIGRATIONS: &[&str] = &[
         replaced_by TEXT
     ) STRICT;
     ",
+    // 4: full-text search (#16). `screenshot_search` indexes the row of
+    // `search_rows` for each screenshot, by its id; it keeps no copy of the
+    // text. The triggers index a screenshot again whenever something in its
+    // row changes. They delete and insert rather than INSERT OR REPLACE,
+    // because the conflict clause of the statement that fires a trigger
+    // overrides the ones inside it. `screenshot_texts` holds what is
+    // written on (#22) or recognised in (#17) a screenshot.
+    "
+    CREATE TABLE screenshot_texts (
+        screenshot_id INTEGER PRIMARY KEY REFERENCES screenshots (id) ON DELETE CASCADE,
+        annotations   TEXT,
+        ocr           TEXT
+    ) STRICT;
+    CREATE VIEW search_rows (
+        id, tag_names, category_name, app, title, file_name, annotation_text, ocr_text
+    ) AS
+        SELECT s.id,
+               (SELECT group_concat(t.name, ' | ') FROM screenshot_tags st
+                JOIN tags t ON t.id = st.tag_id WHERE st.screenshot_id = s.id),
+               (SELECT c.name FROM categories c WHERE c.id = s.category_id),
+               s.source_app, s.window_title, s.name, x.annotations, x.ocr
+        FROM screenshots s LEFT JOIN screenshot_texts x ON x.screenshot_id = s.id;
+    -- Changing the columns means changing the weights in `search::RELEVANCE`.
+    CREATE VIRTUAL TABLE screenshot_search USING fts5(
+        tag_names, category_name, app, title, file_name, annotation_text, ocr_text,
+        content = '', contentless_delete = 1, prefix = '1 2 3',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                   annotation_text, ocr_text)
+        SELECT * FROM search_rows;
+
+    CREATE TRIGGER search_screenshot_added AFTER INSERT ON screenshots BEGIN
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = new.id;
+    END;
+    CREATE TRIGGER search_screenshot_changed
+        AFTER UPDATE OF name, source_app, window_title, category_id ON screenshots BEGIN
+        DELETE FROM screenshot_search WHERE rowid = old.id;
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = new.id;
+    END;
+    CREATE TRIGGER search_screenshot_deleted AFTER DELETE ON screenshots BEGIN
+        DELETE FROM screenshot_search WHERE rowid = old.id;
+    END;
+    CREATE TRIGGER search_tag_added AFTER INSERT ON screenshot_tags BEGIN
+        DELETE FROM screenshot_search WHERE rowid = new.screenshot_id;
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = new.screenshot_id;
+    END;
+    -- Also when the tag itself is deleted, or the screenshot, which then
+    -- has no row to index.
+    CREATE TRIGGER search_tag_removed AFTER DELETE ON screenshot_tags BEGIN
+        DELETE FROM screenshot_search WHERE rowid = old.screenshot_id;
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = old.screenshot_id;
+    END;
+    CREATE TRIGGER search_tag_renamed AFTER UPDATE OF name ON tags BEGIN
+        DELETE FROM screenshot_search
+            WHERE rowid IN (SELECT screenshot_id FROM screenshot_tags WHERE tag_id = new.id);
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows
+            WHERE id IN (SELECT screenshot_id FROM screenshot_tags WHERE tag_id = new.id);
+    END;
+    CREATE TRIGGER search_category_renamed AFTER UPDATE OF name ON categories BEGIN
+        DELETE FROM screenshot_search
+            WHERE rowid IN (SELECT id FROM screenshots WHERE category_id = new.id);
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows
+            WHERE id IN (SELECT id FROM screenshots WHERE category_id = new.id);
+    END;
+    CREATE TRIGGER search_text_added AFTER INSERT ON screenshot_texts BEGIN
+        DELETE FROM screenshot_search WHERE rowid = new.screenshot_id;
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = new.screenshot_id;
+    END;
+    CREATE TRIGGER search_text_changed AFTER UPDATE ON screenshot_texts BEGIN
+        DELETE FROM screenshot_search WHERE rowid = new.screenshot_id;
+        INSERT INTO screenshot_search (rowid, tag_names, category_name, app, title, file_name,
+                                       annotation_text, ocr_text)
+            SELECT * FROM search_rows WHERE id = new.screenshot_id;
+    END;
+    ",
 ];
 
 /// The schema version this build creates and understands.

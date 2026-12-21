@@ -1,7 +1,8 @@
-//! Times the library against the acceptance criteria of #11, #14 and #15:
+//! Times the library against the acceptance criteria of #11, #14, #15
+//! and #16:
 //! saving a capture (encode, write, index), querying a page from 50,000
-//! items, reordering all of them by every sort and grouping, and tagging,
-//! categorising and renaming in bulk.
+//! items, reordering all of them by every sort and grouping, tagging,
+//! categorising and renaming in bulk, and searching a keystroke at a time.
 //!
 //! ```sh
 //! cargo run --release -p pixelpouch-library --example library_bench [WIDTH HEIGHT]
@@ -15,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
 use pixelpouch_library::{
-    CaptureMode, CategoryFilter, GroupBy, Kind, Library, NewCapture, PageQuery, Record, SortBy,
-    ViewQuery,
+    CaptureMode, CategoryFilter, GroupBy, Kind, Library, NewCapture, PageQuery, Record, Search,
+    SortBy, ViewQuery,
 };
 
 const APPS: [&str; 7] = [
@@ -90,7 +91,7 @@ fn main() -> pixelpouch_library::Result<()> {
                 height: 1080,
                 file_size: 20_000 + i.wrapping_mul(48_271) % 3_000_000,
                 source_app: app,
-                window_title: Some(format!("Window {i}")),
+                window_title: Some(window_title(i)),
                 mode: CaptureMode::Window,
                 content_hash: format!("{i:064x}"),
                 favourite: i % 13 == 0,
@@ -139,7 +140,90 @@ fn main() -> pixelpouch_library::Result<()> {
     println!("categorise 40,000 screenshots: {:?}", start.elapsed());
     time_bulk(&mut lib, &ids)?;
 
+    time_searches(&lib)?;
     time_orders(&lib, categories[0])
+}
+
+/// A title of a few words, some common and some rare, like real ones.
+fn window_title(i: u64) -> String {
+    const WORDS: [&str; 12] = [
+        "Inbox", "Report", "Issue", "Settings", "Pull", "Request", "Budget", "Holiday", "Photos",
+        "Meeting", "Draft", "Review",
+    ];
+    let word = |n: u64| WORDS[usize::try_from(i.wrapping_mul(n) / 7 % 12).unwrap_or_default()];
+    format!("{} {} {} - Window {i}", word(31), word(57), word(91))
+}
+
+/// One of 20,000 made-up words, whose beginnings are as varied as real ones'.
+fn made_up_word(n: usize) -> String {
+    const SYLLABLES: [&str; 28] = [
+        "an", "be", "co", "da", "el", "fo", "ga", "hi", "in", "jo", "ka", "le", "mi", "no", "or",
+        "pre", "qui", "re", "st", "ti", "un", "ver", "wo", "ex", "yo", "ze", "ch", "tr",
+    ];
+    let n = n % 20_000;
+    [n % 28, n / 28 % 28, n / 784]
+        .map(|s| SYLLABLES[s % 28])
+        .concat()
+}
+
+/// #16: each keystroke of a few searches, with the first screenful. OCR
+/// text on a tenth of the library stands in for #17.
+fn time_searches(lib: &Library) -> pixelpouch_library::Result<()> {
+    let ids = lib.order(&ViewQuery::default())?.ids;
+    let start = Instant::now();
+    for (n, id) in ids.iter().enumerate().step_by(10) {
+        let text = (0..60)
+            .map(|w| made_up_word(n * 7919 + w * w * 104_729) + " ")
+            .collect::<String>();
+        lib.set_ocr_text(*id, Some(&text))?;
+    }
+    println!("index the text of 5,000 screenshots: {:?}", start.elapsed());
+    let mut worst = (Duration::ZERO, String::new());
+    for search in [
+        "window",
+        "firefox report",
+        "png",
+        "report preco",
+        "stan",
+        "tag:bench inbox",
+        "app:fire category:renamed after:2024-01 before:2024-06 is:favourite review",
+        "is:edited 2024",
+        "nothing like this",
+    ] {
+        for (end, c) in search.char_indices() {
+            let text = &search[..end + c.len_utf8()];
+            for (by_relevance, group) in [
+                (true, GroupBy::None),
+                (true, GroupBy::Day),
+                (false, GroupBy::None),
+            ] {
+                let query = ViewQuery {
+                    search: Search::parse(text),
+                    by_relevance,
+                    group,
+                    ..ViewQuery::default()
+                };
+                // The best of three, so another program's work isn't counted.
+                let mut best = Duration::MAX;
+                let mut found = 0;
+                for _ in 0..3 {
+                    let start = Instant::now();
+                    let order = lib.order(&query)?;
+                    lib.get_many(&order.ids[..order.ids.len().min(200)])?;
+                    best = best.min(start.elapsed());
+                    found = order.ids.len();
+                }
+                let sort = if by_relevance { "relevance" } else { "date" };
+                let name = format!("{text:?} by {sort} / {group:?}: {found} found");
+                println!("search {name}: {best:?}");
+                if best > worst.0 {
+                    worst = (best, name);
+                }
+            }
+        }
+    }
+    println!("slowest search: {:?} ({})", worst.0, worst.1);
+    Ok(())
 }
 
 /// #15: bulk-tagging 1,000 selected screenshots, and changing a category
@@ -213,6 +297,7 @@ fn time_orders(lib: &Library, category: i64) -> pixelpouch_library::Result<()> {
                         favourites_only,
                         category,
                         tag: None,
+                        ..ViewQuery::default()
                     };
                     let start = Instant::now();
                     let order = lib.order(&query)?;

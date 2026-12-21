@@ -13,6 +13,9 @@
 //! ([`sidecar`]), which [`Library::restore_labels`] reads back after an
 //! index rebuild.
 //!
+//! [`search`] finds screenshots by words and filters, through a full-text
+//! index in the same database.
+//!
 //! [`Library`] is the synchronous API. [`Writer`] runs saves on a
 //! background thread so a capture never blocks the UI. [`thumbs`] keeps a
 //! cache of thumbnails under `.pixelpouch/thumbs`, made on capture and on
@@ -21,6 +24,7 @@
 pub mod labels;
 pub mod layout;
 mod schema;
+pub mod search;
 pub mod sidecar;
 pub mod thumbs;
 mod view;
@@ -38,6 +42,7 @@ pub use labels::{Kind, Label, PALETTE, RestoreReport, Rgb, Rule};
 pub use pixelpouch_core::settings::{GroupBy, SortBy};
 pub use pixelpouch_core::{Error, Result};
 pub use schema::SCHEMA_VERSION;
+pub use search::Search;
 pub use view::{CategoryFilter, Group, Order, ViewQuery};
 pub use writer::{SaveResult, Writer};
 

@@ -11,6 +11,7 @@ mod instance;
 mod library_actions;
 mod library_grid;
 mod library_labels;
+mod library_search;
 mod library_viewer;
 mod portal_shortcuts;
 mod region_overlay;
