@@ -26,6 +26,8 @@ tempfile = "3"
 tracing = "0.1"
 image = { version = "0.25", default-features = false }
 xcap = "0.9"
+x11rb = { version = "0.13", default-features = false }
+windows-version = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",

@@ -1,5 +1,10 @@
-//! The region capture overlay: one borderless fullscreen window per monitor
+//! The capture overlay: one borderless fullscreen window per monitor
 //! showing the frozen desktop, on which the user drags a selection.
+//!
+//! In window mode the overlay first follows the pointer, outlining the
+//! window under it (or the whole monitor over the bare desktop); a click
+//! captures that, while dragging falls back to selecting an area as in
+//! region mode.
 //!
 //! All windows share one [`RegionSelector`] in virtual-desktop units, so a
 //! selection can span monitors. Each window maps its own egui points to
@@ -15,7 +20,8 @@ use eframe::egui::{
 };
 use pixelpouch_capture::geometry::monitor_at;
 use pixelpouch_capture::{
-    Capture, FrozenDesktop, Handle, Hit, MonitorInfo, Point, Rect, RegionSelector,
+    Capture, FrozenDesktop, Handle, Hit, MonitorInfo, Point, Rect, RegionSelector, WindowPicker,
+    WindowTarget,
 };
 
 /// Grab distance for resize handles, in points.
@@ -26,6 +32,11 @@ const HANDLE_SIZE: f32 = 6.0;
 const DASH: f32 = 5.0;
 /// How fast the ants march, in points per second.
 const ANTS_SPEED: f32 = 12.0;
+/// How far the pointer must move while pressed, in points, before a click
+/// on a window becomes a drag to select an area.
+const DRAG_THRESHOLD: f32 = 4.0;
+/// Longest window title shown in the overlay's label, in characters.
+const MAX_TITLE_CHARS: usize = 60;
 
 /// What the overlay wants after a frame.
 #[derive(Debug)]
@@ -34,7 +45,7 @@ pub enum Outcome {
     Pending,
     /// The user cancelled (Esc, right-click or closing the window).
     Cancelled,
-    /// The user confirmed a selection.
+    /// The user confirmed a selection or clicked a window.
     Captured(Capture),
 }
 
@@ -42,7 +53,19 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Cancel,
+    /// Capture the selection.
     Confirm,
+    /// Capture `State::chosen`.
+    CaptureWindow,
+}
+
+/// A primary press in window mode that has not yet become a drag.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    /// The window (by monitor index) that got the press.
+    owner: usize,
+    pos: Pos2,
+    at: Point,
 }
 
 /// The overlay windows. Cheap to keep around; the frozen images are freed
@@ -67,6 +90,13 @@ struct State {
     misplaced_warned: Vec<bool>,
     /// What a window asked for, waiting for [`RegionOverlay::show`].
     action: Option<Action>,
+    /// The windows on screen; `Some` in window mode.
+    picker: Option<WindowPicker>,
+    /// What a click would capture now (window mode).
+    hover: Option<WindowTarget>,
+    press: Option<Press>,
+    /// What the user clicked, for [`Action::CaptureWindow`].
+    chosen: Option<WindowTarget>,
 }
 
 impl std::fmt::Debug for State {
@@ -75,6 +105,7 @@ impl std::fmt::Debug for State {
             .field("selector", &self.selector)
             .field("drag_owner", &self.drag_owner)
             .field("action", &self.action)
+            .field("hover", &self.hover)
             .finish_non_exhaustive()
     }
 }
@@ -84,7 +115,12 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl RegionOverlay {
-    pub fn new(frozen: FrozenDesktop, confirm_on_release: bool) -> Self {
+    /// With a `picker` the overlay starts in window mode.
+    pub fn new(
+        frozen: FrozenDesktop,
+        picker: Option<WindowPicker>,
+        confirm_on_release: bool,
+    ) -> Self {
         let n = frozen.monitors().len();
         let state = State {
             selector: RegionSelector::new(frozen.bounds()),
@@ -95,6 +131,10 @@ impl RegionOverlay {
             focused: None,
             misplaced_warned: vec![false; n],
             action: None,
+            picker,
+            hover: None,
+            press: None,
+            chosen: None,
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -117,7 +157,7 @@ impl RegionOverlay {
         for (index, info) in infos.into_iter().enumerate() {
             let id = ViewportId::from_hash_of(("pixelpouch-region-overlay", info.id.0));
             let builder = ViewportBuilder::default()
-                .with_title("PixelPouch region capture")
+                .with_title("PixelPouch capture")
                 .with_decorations(false)
                 // Not `with_resizable(false)`: on X11 that pins the size
                 // hints to the default size and the window manager then
@@ -157,6 +197,16 @@ impl RegionOverlay {
                     Some(Ok(capture)) => Outcome::Captured(capture),
                     Some(Err(e)) => {
                         tracing::warn!(error = %e, "could not crop the selection");
+                        Outcome::Cancelled
+                    }
+                    None => Outcome::Pending,
+                }
+            }
+            Some(Action::CaptureWindow) => {
+                match state.chosen.take().map(|t| state.frozen.crop_window(&t)) {
+                    Some(Ok(capture)) => Outcome::Captured(capture),
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "could not crop the window");
                         Outcome::Cancelled
                     }
                     None => Outcome::Pending,
@@ -238,12 +288,13 @@ impl State {
         map: &Mapping,
     ) -> Option<Action> {
         let tolerance = map.units(HANDLE_GRAB);
-        let (events, close, double_click, hover) = ctx.input(|i| {
+        let (events, close, double_click, hover, inside) = ctx.input(|i| {
             (
                 i.events.clone(),
                 i.viewport().close_requested(),
                 i.pointer.button_double_clicked(PointerButton::Primary),
                 i.pointer.latest_pos(),
+                i.pointer.hover_pos(),
             )
         });
         if close {
@@ -255,6 +306,9 @@ impl State {
         // confirmations use `or` and cancellations overwrite.
         let mut action = None;
         for event in &events {
+            if self.window_pointer_event(event, index, map, tolerance, &mut action) {
+                continue;
+            }
             match event {
                 Event::PointerMoved(pos) if self.drag_owner == Some(index) => {
                     self.selector.pointer_move(map.to_desktop(*pos));
@@ -293,31 +347,17 @@ impl State {
                     pressed: true,
                     modifiers,
                     ..
-                } => {
-                    let step = |neg: bool| if neg { -1 } else { 1 };
-                    let (dx, dy) = match key {
-                        Key::Escape => {
-                            action = Some(Action::Cancel);
-                            continue;
-                        }
-                        Key::Enter => {
-                            if self.selector.selection().is_some() {
-                                action = action.or(Some(Action::Confirm));
-                            }
-                            continue;
-                        }
-                        Key::ArrowLeft | Key::ArrowRight => (step(*key == Key::ArrowLeft), 0),
-                        Key::ArrowUp | Key::ArrowDown => (0, step(*key == Key::ArrowUp)),
-                        _ => continue,
-                    };
-                    if modifiers.shift {
-                        self.selector.resize_by(dx, dy);
-                    } else {
-                        self.selector.nudge(dx, dy);
-                    }
-                }
+                } => self.key_event(*key, *modifiers, &mut action),
                 _ => {}
             }
+        }
+
+        // Follow the pointer in the window it is on.
+        if let Some(pos) = inside
+            && self.picking_window()
+            && self.press.is_none()
+        {
+            self.hover = self.target_at(map.to_desktop(pos));
         }
 
         if let Some(pos) = hover {
@@ -335,6 +375,97 @@ impl State {
             ctx.set_cursor_icon(self.cursor_for(p, tolerance));
         }
         action
+    }
+
+    fn key_event(&mut self, key: Key, modifiers: egui::Modifiers, action: &mut Option<Action>) {
+        let step = |neg: bool| if neg { -1 } else { 1 };
+        let (dx, dy) = match key {
+            Key::Escape => {
+                *action = Some(Action::Cancel);
+                return;
+            }
+            Key::Enter => {
+                if self.selector.selection().is_some() {
+                    *action = action.or(Some(Action::Confirm));
+                } else if self.picking_window() && self.hover.is_some() {
+                    self.chosen.clone_from(&self.hover);
+                    *action = action.or(Some(Action::CaptureWindow));
+                }
+                return;
+            }
+            Key::ArrowLeft | Key::ArrowRight => (step(key == Key::ArrowLeft), 0),
+            Key::ArrowUp | Key::ArrowDown => (0, step(key == Key::ArrowUp)),
+            _ => return,
+        };
+        if modifiers.shift {
+            self.selector.resize_by(dx, dy);
+        } else {
+            self.selector.nudge(dx, dy);
+        }
+    }
+
+    /// Window mode's clicks: a press on a window waits to see whether it
+    /// becomes a drag (an area selection) or a click (capture the window).
+    /// Returns whether the event was used.
+    fn window_pointer_event(
+        &mut self,
+        event: &Event,
+        index: usize,
+        map: &Mapping,
+        tolerance: i64,
+        action: &mut Option<Action>,
+    ) -> bool {
+        match event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } if self.picking_window() => {
+                self.press = Some(Press {
+                    owner: index,
+                    pos: *pos,
+                    at: map.to_desktop(*pos),
+                });
+                true
+            }
+            Event::PointerMoved(pos) => {
+                let Some(press) = self.press.filter(|p| p.owner == index) else {
+                    return false;
+                };
+                if press.pos.distance(*pos) > DRAG_THRESHOLD {
+                    // Not a click after all: select an area instead.
+                    self.press = None;
+                    self.hover = None;
+                    self.selector.pointer_down(press.at, tolerance);
+                    self.selector.pointer_move(map.to_desktop(*pos));
+                    self.drag_owner = Some(index);
+                }
+                true
+            }
+            Event::PointerButton {
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } if self.press.is_some_and(|p| p.owner == index) => {
+                let target = self.press.take().and_then(|p| self.target_at(p.at));
+                if target.is_some() {
+                    self.chosen = target;
+                    *action = action.or(Some(Action::CaptureWindow));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True in window mode until the user starts selecting an area.
+    fn picking_window(&self) -> bool {
+        self.picker.is_some() && self.selector.selection().is_none() && !self.selector.is_dragging()
+    }
+
+    fn target_at(&self, p: Point) -> Option<WindowTarget> {
+        self.picker.as_ref().and_then(|picker| picker.target_at(p))
     }
 
     fn cursor_for(&self, p: Point, tolerance: i64) -> CursorIcon {
@@ -379,14 +510,15 @@ impl State {
         );
 
         let dim = Color32::from_black_alpha(110);
-        let Some(sel) = self.selector.selection() else {
+        let Some((target, label)) = self.highlight() else {
             painter.rect_filled(screen, 0.0, dim);
             self.paint_hint(painter, screen);
             return;
         };
+        let picking = self.picking_window();
 
         // Dim everything outside the selection.
-        let s = map.to_local(sel);
+        let s = map.to_local(target);
         let outside = [
             egui::Rect::from_min_max(screen.min, pos2(screen.max.x, s.min.y)),
             egui::Rect::from_min_max(pos2(screen.min.x, s.max.y), screen.max),
@@ -401,9 +533,15 @@ impl State {
         }
 
         // Marching ants just outside the selection, so the outline never
-        // covers a pixel that will be captured.
+        // covers a pixel that will be captured. Windows often fill the
+        // screen, so their outline is pulled inside it to stay visible.
         let width = 1.0;
-        let outline = s.expand(width / 2.0);
+        let mut outline = s.expand(width / 2.0);
+        if picking {
+            let inner = screen.shrink(width / 2.0);
+            outline =
+                egui::Rect::from_min_max(outline.min.max(inner.min), outline.max.min(inner.max));
+        }
         let path = [
             outline.left_top(),
             outline.right_top(),
@@ -425,7 +563,7 @@ impl State {
             offset,
         ));
 
-        if !self.selector.is_creating() && !self.confirm_on_release {
+        if !picking && !self.selector.is_creating() && !self.confirm_on_release {
             for h in Handle::ALL {
                 let (fx, fy) = h.anchor();
                 let c = pos2(
@@ -443,18 +581,44 @@ impl State {
             }
         }
 
-        self.paint_size(painter, screen, info, sel, outline);
+        self.paint_label(painter, screen, info, target, outline, label);
     }
 
-    /// The "W × H px" readout, shown once, on the monitor holding the
-    /// selection's bottom-left corner.
-    fn paint_size(
+    /// The outlined area and the text of its label: the selection, or in
+    /// window mode the window under the pointer.
+    fn highlight(&self) -> Option<(Rect, String)> {
+        if self.picking_window() {
+            let t = self.hover.as_ref()?;
+            let size = self.frozen.output_size(t.rect);
+            let size = format!("{} × {} px", size.width, size.height);
+            let text = match &t.window {
+                Some(w) => {
+                    let title = truncate(w.title.trim(), MAX_TITLE_CHARS);
+                    match (w.app_name.trim(), title.as_str()) {
+                        ("", "") => format!("Window  ·  {size}"),
+                        (app, "") | ("", app) => format!("{app}  ·  {size}"),
+                        (app, title) => format!("{app} — {title}  ·  {size}"),
+                    }
+                }
+                None => format!("Whole screen  ·  {size}"),
+            };
+            return Some((t.rect, text));
+        }
+        let sel = self.selector.selection()?;
+        let size = self.frozen.output_size(sel);
+        Some((sel, format!("{} × {} px", size.width, size.height)))
+    }
+
+    /// The label (size, and the window's name in window mode), shown once,
+    /// on the monitor holding the outlined area's bottom-left corner.
+    fn paint_label(
         &self,
         painter: &egui::Painter,
         screen: egui::Rect,
         info: &MonitorInfo,
         sel: Rect,
         outline: egui::Rect,
+        text: String,
     ) {
         let infos: Vec<MonitorInfo> = self
             .frozen
@@ -476,8 +640,6 @@ impl State {
             return;
         }
 
-        let size = self.frozen.output_size(sel);
-        let text = format!("{} × {} px", size.width, size.height);
         let font = egui::FontId::proportional(13.0);
         let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
         let pad = vec2(6.0, 3.0);
@@ -499,7 +661,9 @@ impl State {
     }
 
     fn paint_hint(&self, painter: &egui::Painter, screen: egui::Rect) {
-        let text = if self.confirm_on_release {
+        let text = if self.picker.is_some() {
+            "Click a window to capture it  ·  Drag to select an area  ·  Esc to cancel"
+        } else if self.confirm_on_release {
             "Drag to capture an area  ·  Esc to cancel"
         } else {
             "Drag to select an area  ·  Enter to capture  ·  Esc to cancel"
@@ -519,6 +683,16 @@ impl State {
         );
         painter.galley(min + pad, galley, Color32::WHITE);
     }
+}
+
+/// `text` cut to at most `max` characters, with an ellipsis if it was cut.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// Maps between a monitor window's egui points and desktop units.
@@ -617,6 +791,13 @@ mod tests {
             egui::Rect::from_min_max(pos2(100.0, 50.0), pos2(110.0, 60.0))
         );
         assert_eq!(map.units(6.0), 6);
+    }
+
+    #[test]
+    fn long_titles_are_truncated() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdefghijkl", 5), "abcd…");
+        assert_eq!(truncate("äöüäöü", 6), "äöüäöü");
     }
 
     #[test]

@@ -93,6 +93,16 @@ impl Rect {
         Size::new(self.width, self.height)
     }
 
+    /// The point in the middle (rounded towards the top-left).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // the middle lies within i32
+    pub fn center(&self) -> Point {
+        Point::new(
+            i64::midpoint(i64::from(self.x), self.right()) as i32,
+            i64::midpoint(i64::from(self.y), self.bottom()) as i32,
+        )
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
@@ -146,7 +156,7 @@ impl Rect {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn from_edges(x0: i64, y0: i64, x1: i64, y1: i64) -> Self {
+    pub(crate) fn from_edges(x0: i64, y0: i64, x1: i64, y1: i64) -> Self {
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let len = |a: i64, b: i64| (b - a).clamp(0, i64::from(u32::MAX)) as u32;
         Self::new(clamp(x0), clamp(y0), len(x0, x1), len(y0, y1))
@@ -248,11 +258,17 @@ pub struct WindowInfo {
     /// Name of the owning application.
     pub app_name: String,
     pub pid: u32,
-    /// Bounds in virtual-desktop units.
+    /// The visible frame in virtual-desktop units: title bar and borders
+    /// included, invisible resize borders and drop shadows excluded.
     pub bounds: Rect,
     /// Stacking order; higher values are closer to the viewer.
     pub z_order: i32,
     pub is_minimized: bool,
+    /// Maximized or fullscreen.
+    pub is_maximized: bool,
+    /// Radius in desktop units of the rounded corners the window manager
+    /// draws on this window when it is floating (Windows 11), or 0.
+    pub corner_radius: u32,
 }
 
 #[cfg(test)]
