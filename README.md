@@ -25,6 +25,8 @@ cargo run -p pixelpouch-app --release
 
 PixelPouch lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
 
+The captured area flashes briefly when a screenshot is taken; turn that off under Settings if you'd rather not have it.
+
 ```sh
 pixelpouch                      # open the window (or focus the running one)
 pixelpouch --hidden             # start in the tray (used for start at login)
@@ -42,7 +44,7 @@ Wayland doesn't let apps read the screen or see other windows, so in a Wayland s
 - **Permission:** GNOME asks once whether PixelPouch may take screenshots.
 - **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`) to a shortcut in your desktop settings instead.
 - **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.
-- The mouse cursor setting has no effect, since the portal doesn't offer it.
+- The mouse cursor setting has no effect, since the portal doesn't offer it. The flash after a capture only appears when PixelPouch's own overlay was used; otherwise it is up to your desktop.
 
 ### Windows dependencies
 

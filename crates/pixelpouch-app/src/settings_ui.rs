@@ -112,6 +112,10 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
     .on_hover_text(
         "When off, the selection can still be moved and resized; press Enter or double-click to capture.",
     );
+    ui.checkbox(
+        &mut capture.flash,
+        "Flash the captured area when a screenshot is taken",
+    );
 }
 
 fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {

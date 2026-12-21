@@ -10,9 +10,12 @@
 //! selection can span monitors. Each window maps its own egui points to
 //! desktop units with its own scale factor, which keeps mixed-DPI setups
 //! exact.
+//!
+//! Once the capture is taken the same windows flash the captured area, as
+//! the sign that it worked, and then close.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, CursorIcon, Event, Key, PointerButton, Pos2, Stroke, ViewportBuilder,
@@ -35,6 +38,22 @@ const ANTS_SPEED: f32 = 12.0;
 /// How far the pointer must move while pressed, in points, before a click
 /// on a window becomes a drag to select an area.
 const DRAG_THRESHOLD: f32 = 4.0;
+/// How dark everything outside the selection gets (alpha).
+const DIM: u8 = 110;
+/// How long the flash after a capture takes to fade.
+const FLASH_TIME: Duration = Duration::from_millis(350);
+/// When to give up on a flash whose windows are not being painted.
+const FLASH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a new window may take to cover its monitor before the flash
+/// starts regardless. X11 window managers first show it at some other size.
+const FLASH_SETTLE: Duration = Duration::from_millis(150);
+/// How strongly the flash whitens the captured area at first (0 to 1).
+const FLASH_FILL: f32 = 0.6;
+/// The frame around the captured area during the flash. Coloured, so it
+/// also shows on white content, where the whitening doesn't.
+const FLASH_FRAME: Color32 = Color32::from_rgb(64, 156, 255);
+/// Width of that frame, in points.
+const FLASH_FRAME_WIDTH: f32 = 4.0;
 /// Longest window title shown in the overlay's label, in characters.
 const MAX_TITLE_CHARS: usize = 60;
 
@@ -46,6 +65,15 @@ const MAX_TITLE_CHARS: usize = 60;
 /// it is topmost (`DXGI_ERROR_INVALID_CALL`), which wgpu treats as fatal
 /// (#46). Making the window topmost once it has its swap chain is fine.
 const RAISE_AFTER_CREATION: bool = cfg!(windows);
+
+/// Whether windows that only flash stay hidden until they have something to
+/// show.
+///
+/// A new fullscreen window is blank on Windows until its first frame, and
+/// setting up its swap chain takes long enough to notice. Shown afterwards, it
+/// is blank for one frame at most. X11 window managers may ignore fullscreen
+/// for a window that is shown later.
+const FLASH_HIDDEN_AT_FIRST: bool = cfg!(windows);
 
 /// What the overlay wants after a frame.
 #[derive(Debug)]
@@ -77,6 +105,55 @@ struct Press {
     at: Point,
 }
 
+/// The flash that shows what was captured.
+#[derive(Debug)]
+struct Flash {
+    /// The captured area.
+    area: Rect,
+    /// How dark the rest of the screen was when the flash began (alpha).
+    dim: u8,
+    requested: Instant,
+    /// When each monitor's window was first painted.
+    painted: Vec<Option<Instant>>,
+    /// When the flash began on each monitor. A new window can take a while
+    /// to appear, and should still show all of it.
+    started: Vec<Option<Instant>>,
+}
+
+impl Flash {
+    fn new(area: Rect, dim: u8, monitors: usize, now: Instant) -> Self {
+        Self {
+            area,
+            dim,
+            requested: now,
+            painted: vec![None; monitors],
+            started: vec![None; monitors],
+        }
+    }
+
+    /// How much of the flash is left on a monitor whose window is painted
+    /// now, from 1 down to 0. `None` until the window `covers` the monitor,
+    /// which is when the flash starts there.
+    fn remaining(&mut self, monitor: usize, covers: bool, now: Instant) -> Option<f32> {
+        let painted = *self.painted[monitor].get_or_insert(now);
+        let started = &mut self.started[monitor];
+        if started.is_none() && !covers && now.saturating_duration_since(painted) < FLASH_SETTLE {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(*started.get_or_insert(now));
+        Some(1.0 - (elapsed.as_secs_f32() / FLASH_TIME.as_secs_f32()).min(1.0))
+    }
+
+    /// Whether it has faded on every monitor, or is taking too long.
+    fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.requested) >= FLASH_TIMEOUT
+            || self
+                .started
+                .iter()
+                .all(|s| s.is_some_and(|s| now.saturating_duration_since(s) >= FLASH_TIME))
+    }
+}
+
 /// The overlay windows. Cheap to keep around; the frozen images are freed
 /// when it is dropped.
 #[derive(Debug)]
@@ -99,8 +176,15 @@ struct State {
     misplaced_warned: Vec<bool>,
     /// Monitors whose window was put on top (see [`RAISE_AFTER_CREATION`]).
     raised: Vec<bool>,
+    /// Monitors whose window is hidden until its first frame (see
+    /// [`FLASH_HIDDEN_AT_FIRST`]).
+    hidden: Vec<bool>,
+    /// Those windows were created hidden.
+    start_hidden: bool,
     /// The selection is over; the windows are about to close.
     done: bool,
+    /// Set once the capture is taken, if it is to be flashed.
+    flash: Option<Flash>,
     /// What a window asked for, waiting for [`RegionOverlay::show`].
     action: Option<Action>,
     /// The windows on screen; `Some` in window mode.
@@ -144,7 +228,10 @@ impl RegionOverlay {
             focused: None,
             misplaced_warned: vec![false; n],
             raised: vec![!RAISE_AFTER_CREATION; n],
+            hidden: vec![false; n],
+            start_hidden: false,
             done: false,
+            flash: None,
             action: None,
             picker,
             hover: None,
@@ -156,19 +243,59 @@ impl RegionOverlay {
         }
     }
 
+    /// An overlay that only flashes `area`, for captures taken without
+    /// selecting anything.
+    pub fn flash_only(frozen: FrozenDesktop, area: Rect) -> Self {
+        let overlay = Self::new(frozen, None, true);
+        overlay.begin_flash(area, 0);
+        if FLASH_HIDDEN_AT_FIRST {
+            let mut state = lock(&overlay.state);
+            state.start_hidden = true;
+            state.hidden.fill(true);
+        }
+        overlay
+    }
+
+    /// Ends the selection and flashes `area`, the part that was captured.
+    /// Continue with [`Self::show_flash`] instead of [`Self::show`].
+    pub fn start_flash(&self, area: Rect) {
+        self.begin_flash(area, DIM);
+    }
+
+    fn begin_flash(&self, area: Rect, dim: u8) {
+        let mut state = lock(&self.state);
+        let monitors = state.frozen.monitors().len();
+        state.done = true;
+        state.flash = Some(Flash::new(area, dim, monitors, Instant::now()));
+    }
+
+    /// Shows the flash; call like [`Self::show`]. Returns whether it is
+    /// still going.
+    pub fn show_flash(&self, ctx: &egui::Context) -> bool {
+        self.show_windows(ctx);
+        lock(&self.state)
+            .flash
+            .as_ref()
+            .is_some_and(|f| !f.finished(Instant::now()))
+    }
+
     /// Shows (or keeps showing) the overlay windows. Call every frame of the
     /// main window while [`Outcome::Pending`]; stop calling it to close them.
-    ///
+    pub fn show(&self, ctx: &egui::Context) -> Outcome {
+        self.show_windows(ctx);
+        self.take_outcome()
+    }
+
     /// The windows are deferred viewports: they repaint on their own, and
     /// eframe can create them while the main window is hidden, which it
     /// cannot do for immediate viewports.
-    pub fn show(&self, ctx: &egui::Context) -> Outcome {
-        let infos: Vec<MonitorInfo> = lock(&self.state)
-            .frozen
-            .monitors()
-            .iter()
-            .map(|m| m.info.clone())
-            .collect();
+    fn show_windows(&self, ctx: &egui::Context) {
+        let (infos, start_hidden, hidden) = {
+            let state = lock(&self.state);
+            let monitors = state.frozen.monitors().iter();
+            let infos: Vec<MonitorInfo> = monitors.map(|m| m.info.clone()).collect();
+            (infos, state.start_hidden, state.hidden.clone())
+        };
         for (index, info) in infos.into_iter().enumerate() {
             let id = ViewportId::from_hash_of(("pixelpouch-region-overlay", info.id.0));
             let mut builder = ViewportBuilder::default()
@@ -185,6 +312,9 @@ impl RegionOverlay {
                 .with_monitor(index);
             if !RAISE_AFTER_CREATION {
                 builder = builder.with_always_on_top();
+            }
+            if start_hidden {
+                builder = builder.with_visible(false);
             }
             let state = Arc::clone(&self.state);
             ctx.show_viewport_deferred(id, builder, move |ui, class| {
@@ -203,8 +333,15 @@ impl RegionOverlay {
                     ui.ctx().request_repaint_of(ViewportId::ROOT);
                 }
             });
+            if hidden[index] {
+                ctx.send_viewport_cmd_to(id, ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint_of(id);
+            }
         }
+    }
 
+    /// Acts on what the windows asked for.
+    fn take_outcome(&self) -> Outcome {
         let mut state = lock(&self.state);
         let outcome = match state.action.take() {
             None => Outcome::Pending,
@@ -256,6 +393,22 @@ impl State {
             ctx.send_viewport_cmd_to(id, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
 
+        if std::mem::take(&mut self.hidden[index]) {
+            // Show the window with the desktop as it was; the flash starts
+            // with the next frame.
+            self.paint_frozen(ui, index, info, &map);
+            ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
+            ctx.request_repaint();
+            return None;
+        }
+
+        if self.flash.is_some() {
+            if self.paint_flash(ui, index, info, &map) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            return None;
+        }
+
         if self.focused.is_none() && (info.is_primary || index == 0) {
             self.focus(&ctx, index, id);
         }
@@ -297,15 +450,11 @@ impl State {
             return;
         };
         let px = inner.size() * map.ppp;
-        let expected = info.pixel_size;
-        #[allow(clippy::cast_precision_loss)]
-        let off = (px.x - expected.width as f32).abs() > 1.0
-            || (px.y - expected.height as f32).abs() > 1.0;
-        if off {
+        if !covers_monitor(px, info) {
             tracing::warn!(
                 monitor = %info.name,
                 window_px = ?(px.x, px.y),
-                monitor_px = ?(expected.width, expected.height),
+                monitor_px = ?(info.pixel_size.width, info.pixel_size.height),
                 "region overlay does not cover its monitor exactly"
             );
             self.misplaced_warned[index] = true;
@@ -516,32 +665,80 @@ impl State {
         }
     }
 
-    fn paint(&mut self, ui: &egui::Ui, index: usize, info: &MonitorInfo, map: &Mapping) {
-        let ctx = ui.ctx();
-        let painter = ui.painter();
-        let screen = ctx.viewport_rect();
-
-        // The frozen desktop, one image pixel per screen pixel.
+    /// The frozen desktop, one image pixel per screen pixel.
+    fn paint_frozen(&mut self, ui: &egui::Ui, index: usize, info: &MonitorInfo, map: &Mapping) {
         let texture = self.textures[index].get_or_insert_with(|| {
             let image = &self.frozen.monitors()[index].image;
             let size = [image.width() as usize, image.height() as usize];
             // Screens are opaque, so premultiplied and straight alpha agree.
             let color = egui::ColorImage::from_rgba_premultiplied(size, image.as_raw());
-            ctx.load_texture(
+            ui.ctx().load_texture(
                 format!("region-overlay-{}", info.id.0),
                 color,
                 egui::TextureOptions::NEAREST,
             )
         });
         let image_rect = egui::Rect::from_min_size(Pos2::ZERO, texture.size_vec2() / map.ppp);
-        painter.image(
+        ui.painter().image(
             texture.id(),
             image_rect,
             egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+    }
 
-        let dim = Color32::from_black_alpha(110);
+    /// The flash after a capture: the captured area lights up inside a
+    /// coloured frame, and both fade along with the dimming around it.
+    /// Returns whether there is more to paint.
+    fn paint_flash(
+        &mut self,
+        ui: &egui::Ui,
+        index: usize,
+        info: &MonitorInfo,
+        map: &Mapping,
+    ) -> bool {
+        self.paint_frozen(ui, index, info, map);
+        let Some(flash) = &mut self.flash else {
+            return false;
+        };
+        let screen = ui.ctx().viewport_rect();
+        let covers = covers_monitor(screen.size() * map.ppp, info);
+        let Some(left) = flash.remaining(index, covers, Instant::now()) else {
+            return true;
+        };
+        if left <= 0.0 {
+            return false;
+        }
+        let painter = ui.painter();
+        let area = map.to_local(flash.area);
+        let dim = Color32::from_black_alpha(flash.dim).gamma_multiply(left);
+        paint_around(painter, screen, area, dim);
+
+        let visible = area.intersect(screen);
+        if visible.is_positive() {
+            // Squared, so it starts bright and quickly gets out of the way.
+            let white = Color32::WHITE.gamma_multiply(FLASH_FILL * left * left);
+            painter.rect_filled(visible, 0.0, white);
+            // Around the area, but pulled inside the screen like the outline.
+            painter.rect_stroke(
+                area.expand(FLASH_FRAME_WIDTH)
+                    .intersect(screen)
+                    .shrink(FLASH_FRAME_WIDTH / 2.0),
+                0.0,
+                Stroke::new(FLASH_FRAME_WIDTH, FLASH_FRAME.gamma_multiply(left)),
+                egui::StrokeKind::Middle,
+            );
+        }
+        true
+    }
+
+    fn paint(&mut self, ui: &egui::Ui, index: usize, info: &MonitorInfo, map: &Mapping) {
+        self.paint_frozen(ui, index, info, map);
+        let ctx = ui.ctx();
+        let painter = ui.painter();
+        let screen = ctx.viewport_rect();
+
+        let dim = Color32::from_black_alpha(DIM);
         let Some((target, label)) = self.highlight() else {
             painter.rect_filled(screen, 0.0, dim);
             self.paint_hint(painter, screen);
@@ -549,20 +746,8 @@ impl State {
         };
         let picking = self.picking_window();
 
-        // Dim everything outside the selection.
         let s = map.to_local(target);
-        let outside = [
-            egui::Rect::from_min_max(screen.min, pos2(screen.max.x, s.min.y)),
-            egui::Rect::from_min_max(pos2(screen.min.x, s.max.y), screen.max),
-            egui::Rect::from_min_max(pos2(screen.min.x, s.min.y), pos2(s.min.x, s.max.y)),
-            egui::Rect::from_min_max(pos2(s.max.x, s.min.y), pos2(screen.max.x, s.max.y)),
-        ];
-        for r in outside {
-            let r = r.intersect(screen);
-            if r.is_positive() {
-                painter.rect_filled(r, 0.0, dim);
-            }
-        }
+        paint_around(painter, screen, s, dim);
 
         // Marching ants just outside the selection, so the outline never
         // covers a pixel that will be captured. Windows often fill the
@@ -717,6 +902,29 @@ impl State {
     }
 }
 
+/// Whether a window of `size` physical pixels is as large as its monitor.
+#[allow(clippy::cast_precision_loss)]
+fn covers_monitor(size: egui::Vec2, info: &MonitorInfo) -> bool {
+    let expected = info.pixel_size;
+    (size.x - expected.width as f32).abs() <= 1.0 && (size.y - expected.height as f32).abs() <= 1.0
+}
+
+/// Fills everything on `screen` outside `area`.
+fn paint_around(painter: &egui::Painter, screen: egui::Rect, area: egui::Rect, color: Color32) {
+    let outside = [
+        egui::Rect::from_min_max(screen.min, pos2(screen.max.x, area.min.y)),
+        egui::Rect::from_min_max(pos2(screen.min.x, area.max.y), screen.max),
+        egui::Rect::from_min_max(pos2(screen.min.x, area.min.y), pos2(area.min.x, area.max.y)),
+        egui::Rect::from_min_max(pos2(area.max.x, area.min.y), pos2(screen.max.x, area.max.y)),
+    ];
+    for r in outside {
+        let r = r.intersect(screen);
+        if r.is_positive() {
+            painter.rect_filled(r, 0.0, color);
+        }
+    }
+}
+
 /// `text` cut to at most `max` characters, with an ellipsis if it was cut.
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -838,5 +1046,44 @@ mod tests {
         let m = info(Rect::new(0, 0, 2560, 1440), Size::new(2560, 1440));
         let map = Mapping::new(&m, 2.0);
         assert_eq!(map.to_desktop(pos2(-10.0, 800.0)), Point::new(-20, 1600));
+    }
+
+    fn assert_left(left: Option<f32>, expected: f32) {
+        let left = left.expect("the flash has started");
+        assert!((left - expected).abs() < 1e-3, "{left} is not {expected}");
+    }
+
+    #[test]
+    fn flash_fades_on_each_monitor_from_its_first_frame() {
+        let t0 = Instant::now();
+        let mut flash = Flash::new(Rect::new(0, 0, 10, 10), DIM, 2, t0);
+        assert_left(flash.remaining(0, true, t0), 1.0);
+        assert_left(flash.remaining(0, true, t0 + FLASH_TIME / 2), 0.5);
+        // The second monitor's window shows up late and still gets it all.
+        let late = t0 + FLASH_TIME;
+        assert_left(flash.remaining(1, true, late), 1.0);
+        assert_left(flash.remaining(0, true, late), 0.0);
+        assert!(!flash.finished(late));
+        assert!(flash.finished(late + FLASH_TIME));
+    }
+
+    #[test]
+    fn flash_waits_for_the_window_to_cover_the_monitor() {
+        let t0 = Instant::now();
+        let mut flash = Flash::new(Rect::new(0, 0, 10, 10), 0, 2, t0);
+        assert_eq!(flash.remaining(0, false, t0), None);
+        let ms = Duration::from_millis;
+        assert_left(flash.remaining(0, true, t0 + ms(20)), 1.0);
+        // One that never does flashes anyway.
+        assert_eq!(flash.remaining(1, false, t0), None);
+        assert_left(flash.remaining(1, false, t0 + FLASH_SETTLE), 1.0);
+    }
+
+    #[test]
+    fn flash_gives_up_on_windows_that_never_paint() {
+        let t0 = Instant::now();
+        let flash = Flash::new(Rect::new(0, 0, 10, 10), DIM, 1, t0);
+        assert!(!flash.finished(t0 + FLASH_TIME));
+        assert!(flash.finished(t0 + FLASH_TIMEOUT));
     }
 }
