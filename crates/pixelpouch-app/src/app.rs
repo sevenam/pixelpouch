@@ -83,8 +83,11 @@ enum RegionCapture {
     Portal(mpsc::Receiver<pixelpouch_core::Result<PortalOutcome>>),
     /// The overlay is up.
     Selecting(Box<RegionOverlay>),
-    /// A full-screen capture is ready to be handed over.
-    Done(Option<Capture>),
+    /// A full-screen capture is ready to be handed over, with the overlay
+    /// to flash it on.
+    Done(Option<Capture>, Option<Box<RegionOverlay>>),
+    /// The capture is taken and handed over; the overlay is flashing it.
+    Flashing(Box<RegionOverlay>),
 }
 
 /// What a capture through the desktop portal produced.
@@ -666,13 +669,21 @@ impl PixelPouchApp {
         kind: CaptureKind,
         hide_main_window: bool,
     ) {
-        if !matches!(self.region, RegionCapture::Idle) {
+        // The last capture's flash would be in the picture, so it is cut
+        // short and given time to disappear.
+        let flashing = matches!(self.region, RegionCapture::Flashing(_));
+        if !flashing && !matches!(self.region, RegionCapture::Idle) {
             return;
         }
         self.capture_error = None;
-        self.window.restore_after_capture = hide_main_window;
+        // A window still waiting for the flash to end comes back after this
+        // capture instead.
+        self.window.restore_after_capture =
+            hide_main_window || (flashing && self.window.restore_after_capture);
         if hide_main_window {
             self.hide_main_window(ctx);
+        }
+        if hide_main_window || flashing {
             self.region = RegionCapture::Hiding {
                 since: Instant::now(),
                 kind,
@@ -698,7 +709,7 @@ impl PixelPouchApp {
                 Ok(_) => RegionCapture::Portal(rx),
                 Err(e) => {
                     self.capture_error = Some(format!("could not start the capture: {e}"));
-                    RegionCapture::Done(None)
+                    RegionCapture::Done(None, None)
                 }
             };
             return;
@@ -712,11 +723,17 @@ impl PixelPouchApp {
             Ok(frozen) if kind == CaptureKind::FullScreen => {
                 let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
                 match frozen.crop(geometry::virtual_desktop(&monitors)) {
-                    Ok(capture) => self.region = RegionCapture::Done(Some(capture)),
+                    Ok(capture) => {
+                        let flash =
+                            self.settings.capture.flash.then(|| {
+                                Box::new(RegionOverlay::flash_only(frozen, capture.bounds))
+                            });
+                        self.region = RegionCapture::Done(Some(capture), flash);
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "could not capture the screen");
                         self.capture_error = Some(e.to_string());
-                        self.region = RegionCapture::Done(None);
+                        self.region = RegionCapture::Done(None, None);
                     }
                 }
             }
@@ -732,7 +749,7 @@ impl PixelPouchApp {
             Err(e) => {
                 tracing::warn!(error = %e, "could not freeze the desktop");
                 self.capture_error = Some(e.to_string());
-                self.region = RegionCapture::Done(None);
+                self.region = RegionCapture::Done(None, None);
             }
         }
     }
@@ -760,10 +777,10 @@ impl PixelPouchApp {
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(PORTAL_POLL),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.capture_error = Some("the capture stopped unexpectedly".to_owned());
-                    self.finish_region_capture(ctx, None);
+                    self.finish_region_capture(ctx, None, None);
                 }
                 Ok(Ok(PortalOutcome::Captured(capture))) => {
-                    self.finish_region_capture(ctx, Some(capture));
+                    self.finish_region_capture(ctx, Some(capture), None);
                 }
                 Ok(Ok(PortalOutcome::Frozen(frozen))) => {
                     self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
@@ -773,12 +790,12 @@ impl PixelPouchApp {
                     )));
                 }
                 Ok(Err(pixelpouch_core::Error::Cancelled)) => {
-                    self.finish_region_capture(ctx, None);
+                    self.finish_region_capture(ctx, None, None);
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(error = %e, "portal capture failed");
                     self.capture_error = Some(e.to_string());
-                    self.finish_region_capture(ctx, None);
+                    self.finish_region_capture(ctx, None, None);
                 }
             },
             RegionCapture::Selecting(overlay) => {
@@ -788,12 +805,30 @@ impl PixelPouchApp {
                     Outcome::Captured(c) => Some(Some(c)),
                 };
                 if let Some(capture) = result {
-                    self.finish_region_capture(ctx, capture);
+                    let region = std::mem::take(&mut self.region);
+                    let flash = match (&capture, region) {
+                        (Some(c), RegionCapture::Selecting(overlay))
+                            if self.settings.capture.flash =>
+                        {
+                            overlay.start_flash(c.bounds);
+                            Some(overlay)
+                        }
+                        _ => None,
+                    };
+                    self.finish_region_capture(ctx, capture, flash);
                 }
             }
-            RegionCapture::Done(capture) => {
-                let capture = capture.take();
-                self.finish_region_capture(ctx, capture);
+            RegionCapture::Done(capture, flash) => {
+                let (capture, flash) = (capture.take(), flash.take());
+                self.finish_region_capture(ctx, capture, flash);
+            }
+            RegionCapture::Flashing(overlay) => {
+                if !overlay.show_flash(ctx) {
+                    self.region = RegionCapture::Idle;
+                    if std::mem::take(&mut self.window.restore_after_capture) {
+                        self.show_main_window(ctx);
+                    }
+                }
             }
         }
         // The overlay windows hang off the main window, whose UI must keep
@@ -804,12 +839,18 @@ impl PixelPouchApp {
         }
     }
 
-    /// Closes the overlay (by no longer showing it), drops the frozen
-    /// desktop, does what the settings ask for after a capture, and brings
-    /// back whatever had focus before.
-    fn finish_region_capture(&mut self, ctx: &egui::Context, capture: Option<Capture>) {
-        self.region = RegionCapture::Idle;
+    /// Closes the overlay (by no longer showing it) and drops the frozen
+    /// desktop, unless the overlay is still to `flash` the capture. Does what
+    /// the settings ask for after a capture, and brings back whatever had
+    /// focus before; the main window waits for the flash to end.
+    fn finish_region_capture(
+        &mut self,
+        ctx: &egui::Context,
+        capture: Option<Capture>,
+        flash: Option<Box<RegionOverlay>>,
+    ) {
         let mut show_window = std::mem::take(&mut self.window.restore_after_capture);
+        self.region = flash.map_or(RegionCapture::Idle, RegionCapture::Flashing);
         if let Some(capture) = capture {
             tracing::info!(
                 bounds = ?capture.bounds,

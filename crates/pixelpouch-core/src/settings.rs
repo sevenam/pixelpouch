@@ -96,6 +96,8 @@ pub struct CaptureOptions {
     /// Region capture: capture as soon as the mouse button is released
     /// (default), instead of keeping the selection adjustable until Enter is pressed.
     pub confirm_on_release: bool,
+    /// Briefly flash the captured area to show that the capture was taken.
+    pub flash: bool,
 }
 
 impl Default for CaptureOptions {
@@ -105,6 +107,7 @@ impl Default for CaptureOptions {
             copy_to_clipboard: true,
             open_editor: false,
             confirm_on_release: true,
+            flash: true,
         }
     }
 }
@@ -448,6 +451,7 @@ mod tests {
                 copy_to_clipboard: false,
                 open_editor: true,
                 confirm_on_release: false,
+                flash: false,
             },
             library: LibraryView {
                 thumbnail_size: 240,
