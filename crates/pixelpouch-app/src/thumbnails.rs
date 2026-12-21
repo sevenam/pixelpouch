@@ -220,6 +220,7 @@ mod tests {
             content_hash: format!("{i:08x}"),
             favourite: false,
             edited_at: None,
+            category: None,
         }
     }
 

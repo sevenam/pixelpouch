@@ -9,15 +9,17 @@ use pixelpouch_capture::{
 };
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_library::{
-    CaptureMode, GroupBy, Library, NewCapture, SaveResult, Screenshot, SortBy, ViewQuery, Writer,
+    CaptureMode, GroupBy, Kind, Library, NewCapture, SaveResult, Screenshot, SortBy, ViewQuery,
+    Writer,
 };
 
 use crate::clipboard::Clipboard;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
-use crate::library_actions::{self, Command};
+use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
+use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_viewer::{Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
@@ -146,6 +148,10 @@ struct LibraryState {
     /// The grid shows favourites only. Not kept between sessions, so the
     /// library never opens looking emptier than it is.
     favourites_only: bool,
+    /// The category and tag picked in the sidebar; not kept either.
+    filter: Filter,
+    labels: Labels,
+    label_ui: LabelUi,
     thumbs: Thumbnails,
     /// Open on a screenshot instead of the grid.
     viewer: Option<Viewer>,
@@ -211,6 +217,9 @@ impl LibraryState {
             count: None,
             grid: Grid::default(),
             favourites_only: false,
+            filter: Filter::default(),
+            labels: Labels::default(),
+            label_ui: LabelUi::default(),
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
             viewer: None,
             loader: Loader::new(ctx),
@@ -221,6 +230,8 @@ impl LibraryState {
         state
     }
 
+    /// Reads the library again after it changed: the grid, the count and
+    /// the categories and tags.
     fn refresh(&mut self) {
         self.grid.reset();
         self.count = self.reader.as_ref().and_then(|r| {
@@ -228,6 +239,15 @@ impl LibraryState {
                 .inspect_err(|e| tracing::warn!(error = %e, "could not count the library"))
                 .ok()
         });
+        if let Some(reader) = &self.reader {
+            self.labels.reload(reader);
+        }
+    }
+
+    /// Reports a failed change to the library.
+    fn failed(&mut self, what: &str, e: &pixelpouch_library::Error) {
+        tracing::warn!(error = %e, "{what}");
+        self.notice = Some(Notice::new(format!("{what}: {e}"), true));
     }
 }
 
@@ -238,8 +258,8 @@ fn direction_label(sort: SortBy, descending: bool) -> &'static str {
         (SortBy::Captured | SortBy::Edited, false) => "Oldest first",
         (SortBy::FileSize, true) => "Largest first",
         (SortBy::FileSize, false) => "Smallest first",
-        (SortBy::SourceApp | SortBy::Name, false) => "A to Z",
-        (SortBy::SourceApp | SortBy::Name, true) => "Z to A",
+        (SortBy::SourceApp | SortBy::Name | SortBy::Category, false) => "A to Z",
+        (SortBy::SourceApp | SortBy::Name | SortBy::Category, true) => "Z to A",
     }
 }
 
@@ -942,26 +962,42 @@ impl PixelPouchApp {
                 format!("The library could not be opened: {err}"),
             );
         }
-        let keys = self.library.pending_delete.is_none();
+        let keys = self.library.pending_delete.is_none() && !self.library.label_ui.is_open();
         let view = &mut self.settings.library;
         let LibraryState {
             reader: Some(reader),
             grid,
             favourites_only,
+            filter,
+            labels,
+            label_ui,
             thumbs,
             viewer,
             loader,
             notice,
+            count,
             ..
         } = &mut self.library
         else {
             return;
         };
+        let mut command = None;
+        if viewer.is_none() {
+            egui::Panel::left("library-sidebar")
+                .resizable(true)
+                .default_size(190.0)
+                .size_range(140.0..=360.0)
+                .show(ui, |ui| {
+                    command = label_ui.sidebar(ui, labels, count.unwrap_or_default(), filter);
+                });
+        }
         grid.set_view(ViewQuery {
             sort: view.sort,
             descending: view.descending,
             group: view.group,
             favourites_only: *favourites_only,
+            category: filter.category,
+            tag: filter.tag,
         });
         thumbs.begin_frame();
         let command = if let Some(open) = viewer {
@@ -973,6 +1009,7 @@ impl PixelPouchApp {
                 library: reader,
                 thumbs,
                 loader,
+                labels,
             };
             match open.show(ui, browse, &mut view.show_details, keys) {
                 Some(ViewerAction::Close) => {
@@ -988,7 +1025,7 @@ impl PixelPouchApp {
             ui.add_space(4.0);
             #[allow(clippy::cast_precision_loss)]
             let cell = view.thumbnail_size() as f32;
-            let command = grid.show(ui, reader, cell, thumbs, keys);
+            let command = grid.show(ui, reader, cell, thumbs, labels, keys);
             // Decode the focused screenshot ahead, so the viewer opens on it
             // at once.
             if let Some(focused) = grid.focused() {
@@ -996,7 +1033,9 @@ impl PixelPouchApp {
                 loader.receive();
             }
             command
-        };
+        }
+        .or(command)
+        .or_else(|| label_ui.dialogs(ui.ctx(), labels, reader));
         thumbs.end_frame();
         if let Some(command) = command {
             self.run_library_command(ui.ctx(), command);
@@ -1108,8 +1147,136 @@ impl PixelPouchApp {
                     }
                 }
             }
+            Command::NewCategory(ids) => self.library.label_ui.ask_new(Kind::Category, ids),
+            Command::EditTags(ids) => self.library.label_ui.edit_tags(ids),
+            Command::SetCategory(ids, category) => self.set_category(&ids, category),
+            Command::AddTag(ids, name) => self.add_tag(&ids, &name),
+            Command::RemoveTag(ids, tag) => {
+                let result = self
+                    .library
+                    .reader
+                    .as_mut()
+                    .map(|r| r.remove_tags(&ids, &[tag]));
+                self.library.refresh();
+                if let Some(Err(e)) = result {
+                    self.library.failed("Could not remove the tag", &e);
+                }
+            }
+            Command::Label(action) => self.label_action(action),
         }
         ctx.request_repaint();
+    }
+
+    /// Puts screenshots in a category, or none.
+    fn set_category(&mut self, ids: &[i64], category: Option<i64>) {
+        let Some(reader) = &mut self.library.reader else {
+            return;
+        };
+        let result = reader.set_category(ids, category);
+        self.library.refresh();
+        match result {
+            Ok(()) if ids.len() > 1 => {
+                let name = category
+                    .and_then(|c| self.library.labels.get(Kind::Category, c))
+                    .map(|c| c.name.clone());
+                self.library.notice = Some(Notice::new(
+                    match name {
+                        Some(name) => format!("Put {} in {name}.", screenshots(ids.len())),
+                        None => format!("Took {} out of their categories.", screenshots(ids.len())),
+                    },
+                    false,
+                ));
+            }
+            Ok(()) => {}
+            Err(e) => self.library.failed("Could not change the category", &e),
+        }
+    }
+
+    /// Tags screenshots, making the tag first if none has this name.
+    fn add_tag(&mut self, ids: &[i64], name: &str) {
+        let Some(reader) = &mut self.library.reader else {
+            return;
+        };
+        let tag = match self.library.labels.tag_named(name) {
+            Some(t) => Ok(t.id),
+            None => reader.create_label(Kind::Tag, name, None),
+        };
+        let start = Instant::now();
+        let result = tag.and_then(|t| reader.add_tags(ids, &[t]));
+        tracing::debug!(items = ids.len(), elapsed = ?start.elapsed(), "tagged");
+        self.library.refresh();
+        match result {
+            Ok(()) if ids.len() > 1 => {
+                self.library.notice = Some(Notice::new(
+                    format!("Tagged {} \"{}\".", screenshots(ids.len()), name.trim()),
+                    false,
+                ));
+            }
+            Ok(()) => {}
+            Err(e) => self.library.failed("Could not add the tag", &e),
+        }
+    }
+
+    /// Changes a category or tag itself, or the rules.
+    fn label_action(&mut self, action: LabelAction) {
+        let state = &mut self.library;
+        let Some(reader) = &mut state.reader else {
+            return;
+        };
+        match action {
+            LabelAction::Create { kind, name, assign } => {
+                let result = reader.create_label(kind, &name, None).and_then(|id| {
+                    if assign.is_empty() {
+                        Ok(())
+                    } else if kind == Kind::Category {
+                        reader.set_category(&assign, Some(id))
+                    } else {
+                        reader.add_tags(&assign, &[id])
+                    }
+                });
+                state.label_ui.named(result.map_err(|e| e.to_string()));
+            }
+            LabelAction::Rename(kind, id, name) => {
+                let result = reader.rename_label(kind, id, &name);
+                state.label_ui.named(result.map_err(|e| e.to_string()));
+            }
+            LabelAction::Recolor(kind, id, color) => {
+                if let Err(e) = reader.recolor_label(kind, id, color) {
+                    state.failed("Could not change the colour", &e);
+                }
+            }
+            LabelAction::Merge(kind, from, into) => {
+                let names = (state.labels.get(kind, from), state.labels.get(kind, into));
+                let note = if let (Some(a), Some(b)) = names {
+                    format!("Merged \"{}\" into \"{}\".", a.name, b.name)
+                } else {
+                    "Merged.".to_owned()
+                };
+                match reader.merge_labels(kind, from, into) {
+                    Ok(()) => {
+                        state.filter.replace(kind, from, Some(into));
+                        state.notice = Some(Notice::new(note, false));
+                    }
+                    Err(e) => state.failed("Could not merge", &e),
+                }
+            }
+            LabelAction::AskDelete(kind, id) => state.label_ui.ask_delete(kind, id),
+            LabelAction::Delete(kind, id) => match reader.delete_label(kind, id) {
+                Ok(()) => state.filter.replace(kind, id, None),
+                Err(e) => state.failed(&format!("Could not delete the {}", kind.noun()), &e),
+            },
+            LabelAction::SetRule(app, category) => {
+                if let Err(e) = reader.set_rule(&app, category) {
+                    state.failed("Could not add the rule", &e);
+                }
+            }
+            LabelAction::RemoveRule(app) => {
+                if let Err(e) = reader.remove_rule(&app) {
+                    state.failed("Could not remove the rule", &e);
+                }
+            }
+        }
+        state.refresh();
     }
 
     /// Asks before deleting, and deletes.

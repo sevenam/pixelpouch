@@ -6,7 +6,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use eframe::egui;
-use pixelpouch_library::Screenshot;
+use pixelpouch_library::{Kind, Rgb, Screenshot};
+
+use crate::library_labels::{self, CategoryPick, Labels};
 
 /// Something the user asked of one or more screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,39 @@ pub enum Command {
     Delete(Vec<Screenshot>),
     /// Star (`true`) or unstar them.
     Favourite(Vec<Screenshot>, bool),
+    /// Put the screenshots with these ids in a category, or in none.
+    SetCategory(Vec<i64>, Option<i64>),
+    /// Ask for a new category's name, then put them in it.
+    NewCategory(Vec<i64>),
+    /// Open the tag editor on them.
+    EditTags(Vec<i64>),
+    /// Tag them, making the tag if none has this name.
+    AddTag(Vec<i64>, String),
+    /// Take a tag off them.
+    RemoveTag(Vec<i64>, i64),
+    /// Change a category or tag itself, or the rules.
+    Label(LabelAction),
+}
+
+/// A change to the categories, tags or rules themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelAction {
+    /// Make one, and put these screenshots in it (category) or give them
+    /// it (tag).
+    Create {
+        kind: Kind,
+        name: String,
+        assign: Vec<i64>,
+    },
+    Rename(Kind, i64, String),
+    Recolor(Kind, i64, Rgb),
+    /// Merge the first into the second.
+    Merge(Kind, i64, i64),
+    /// Asks for confirmation first.
+    AskDelete(Kind, i64),
+    Delete(Kind, i64),
+    SetRule(String, i64),
+    RemoveRule(String),
 }
 
 /// An entry of the context menu.
@@ -30,6 +65,10 @@ pub enum MenuItem {
     Copy,
     Reveal,
     Favourite,
+    /// Put them in this category, or none.
+    Category(Option<i64>),
+    NewCategory,
+    Tags,
     Delete,
 }
 
@@ -45,39 +84,61 @@ impl MenuItem {
             Self::Delete => Command::Delete(selected),
             // As the entry says, which goes by the one clicked.
             Self::Favourite => Command::Favourite(selected, !clicked.favourite),
+            Self::Category(c) => Command::SetCategory(ids(&selected), c),
+            Self::NewCategory => Command::NewCategory(ids(&selected)),
+            Self::Tags => Command::EditTags(ids(&selected)),
         }
     }
 }
 
-/// The context menu's entries, for a screenshot that is a favourite or
-/// not; returns the one picked.
-pub fn menu(ui: &mut egui::Ui, favourite: bool) -> Option<MenuItem> {
-    let mut picked = None;
-    let mut entry = |ui: &mut egui::Ui, item, label: &str, shortcut: &str| {
-        let button = egui::Button::new(label).shortcut_text(shortcut);
-        if ui.add(button).clicked() {
-            picked = Some(item);
-        }
+fn ids(items: &[Screenshot]) -> Vec<i64> {
+    items.iter().map(|s| s.id).collect()
+}
+
+/// The context menu's entries, for the screenshot it was opened on;
+/// returns the one picked.
+pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<MenuItem> {
+    let entry = |ui: &mut egui::Ui, label: &str, shortcut: &str| {
+        ui.add(egui::Button::new(label).shortcut_text(shortcut))
+            .clicked()
     };
-    entry(ui, MenuItem::View, "Open", "Enter");
-    entry(ui, MenuItem::Editor, "Open in editor", "");
+    let mut picked = None;
+    if entry(ui, "Open", "Enter") {
+        picked = Some(MenuItem::View);
+    }
+    if entry(ui, "Open in editor", "") {
+        picked = Some(MenuItem::Editor);
+    }
     ui.separator();
-    entry(ui, MenuItem::Copy, "Copy", "Ctrl+C");
-    entry(ui, MenuItem::Reveal, reveal_label(), "");
-    entry(
-        ui,
-        MenuItem::Favourite,
-        if favourite {
-            "Remove from favourites"
-        } else {
-            "Add to favourites"
-        },
-        "F",
-    );
-    ui.add_enabled(false, egui::Button::new("Tag…"))
-        .on_disabled_hover_text("Tags are coming with categories and tags (#15).");
+    if entry(ui, "Copy", "Ctrl+C") {
+        picked = Some(MenuItem::Copy);
+    }
+    if entry(ui, reveal_label(), "") {
+        picked = Some(MenuItem::Reveal);
+    }
+    let favourite = if clicked.favourite {
+        "Remove from favourites"
+    } else {
+        "Add to favourites"
+    };
+    if entry(ui, favourite, "F") {
+        picked = Some(MenuItem::Favourite);
+    }
     ui.separator();
-    entry(ui, MenuItem::Delete, "Delete…", "Del");
+    ui.menu_button("Category", |ui| {
+        match library_labels::category_menu(ui, labels, clicked.category) {
+            Some(CategoryPick::Set(c)) => picked = Some(MenuItem::Category(c)),
+            Some(CategoryPick::New) => picked = Some(MenuItem::NewCategory),
+            None => {}
+        }
+    });
+    if entry(ui, "Tags…", "T") {
+        picked = Some(MenuItem::Tags);
+    }
+    ui.separator();
+    if entry(ui, "Delete…", "Del") {
+        picked = Some(MenuItem::Delete);
+    }
     picked
 }
 

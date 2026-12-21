@@ -1,5 +1,6 @@
 //! The single-image viewer: one screenshot at a time, with zoom and pan,
-//! next and previous by arrow keys, and a panel with its details.
+//! next and previous by arrow keys, and a panel with its details, where
+//! its category and tags are changed.
 //!
 //! Images are decoded on a worker thread and arrive as textures; until then
 //! the grid's thumbnail is shown stretched, so the viewer opens at once.
@@ -14,10 +15,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use pixelpouch_library::{Library, Screenshot, thumbs};
+use pixelpouch_library::{Kind, Library, Screenshot, thumbs};
 
 use crate::library_actions::{self, Command};
 use crate::library_grid::{self, Grid};
+use crate::library_labels::{self, CategoryPick, Labels, TagEntry};
 use crate::thumbnails::Thumbnails;
 
 /// Zoom limits, as a multiple of the image's own size.
@@ -310,6 +312,7 @@ pub struct Browse<'a> {
     pub library: &'a Library,
     pub thumbs: &'a mut Thumbnails,
     pub loader: &'a mut Loader,
+    pub labels: &'a Labels,
 }
 
 /// What the viewer asks of the app.
@@ -327,6 +330,10 @@ pub struct Viewer {
     zoom: Zoom,
     /// When the screenshot shown was asked for, until it is on screen.
     asked: Option<Instant>,
+    /// The tags of the screenshot shown: whose, as of which reading of
+    /// the labels, and which.
+    tags: Option<(i64, u64, Vec<i64>)>,
+    tag_entry: TagEntry,
 }
 
 impl std::fmt::Debug for Viewer {
@@ -348,6 +355,8 @@ impl Viewer {
             index,
             zoom: Zoom::Fit,
             asked: Some(Instant::now()),
+            tags: None,
+            tag_entry: TagEntry::default(),
         })
     }
 
@@ -407,6 +416,7 @@ impl Viewer {
             library,
             thumbs,
             loader,
+            labels,
         } = library;
         let count = grid.len(library);
         if !self.sync(grid, library, count) {
@@ -432,13 +442,28 @@ impl Viewer {
             self.go(grid, library, index);
         }
         if *show_details {
+            let fresh =
+                |t: &(i64, u64, Vec<i64>)| t.0 == self.current.id && t.1 == labels.generation;
+            if !self.tags.as_ref().is_some_and(fresh) {
+                let tags = library
+                    .tags_of(&[self.current.id])
+                    .inspect_err(|e| tracing::warn!(error = %e, "could not read tags"))
+                    .unwrap_or_default()
+                    .remove(&self.current.id)
+                    .unwrap_or_default();
+                self.tags = Some((self.current.id, labels.generation, tags));
+            }
+            let tags = self.tags.as_ref().map_or(&[][..], |t| &t.2[..]);
+            let entry = &mut self.tag_entry;
             egui::Panel::right("viewer-details")
                 .resizable(true)
                 .default_size(240.0)
                 .show(ui, |ui| {
-                    if let Some(a) = details(ui, &self.current) {
-                        input.action = Some(a);
-                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if let Some(a) = details(ui, &self.current, labels, tags, entry) {
+                            input.action = Some(a);
+                        }
+                    });
                 });
         }
         self.canvas(ui, thumbs, loader, input.zoom_by);
@@ -502,7 +527,8 @@ impl Viewer {
     }
 
     /// Esc closes; arrows, Page Up/Down, Space, Home and End move; + - 0 1
-    /// zoom; I toggles the details; Ctrl+C and Delete act on the image.
+    /// zoom; I toggles the details; Ctrl+C, Delete, F and T act on the
+    /// image.
     fn keyboard(
         &mut self,
         ui: &egui::Ui,
@@ -555,6 +581,11 @@ impl Viewer {
                 current(),
                 !self.current.favourite,
             )));
+        }
+        if pressed(Key::T) {
+            input.action = Some(ViewerAction::Command(Command::EditTags(vec![
+                self.current.id,
+            ])));
         }
     }
 
@@ -759,8 +790,15 @@ fn star_button(ui: &mut egui::Ui, favourite: bool) -> egui::Response {
     })
 }
 
-/// The details panel: when, where from, how big.
-fn details(ui: &mut egui::Ui, s: &Screenshot) -> Option<ViewerAction> {
+/// The details panel: when, where from, how big, and its category and
+/// tags, which can be changed here.
+fn details(
+    ui: &mut egui::Ui,
+    s: &Screenshot,
+    labels: &Labels,
+    tags: &[i64],
+    entry: &mut TagEntry,
+) -> Option<ViewerAction> {
     let mut action = None;
     ui.add_space(4.0);
     ui.strong("Details");
@@ -793,10 +831,43 @@ fn details(ui: &mut egui::Ui, s: &Screenshot) -> Option<ViewerAction> {
             if let Some(edited) = s.edited_at {
                 row(ui, "Edited", &format_time(edited));
             }
-            // Tags come with #15.
-            row(ui, "Tags", "None");
             row(ui, "File", &s.path);
         });
+    ui.add_space(10.0);
+    ui.strong("Category");
+    let category = s.category.and_then(|c| labels.get(Kind::Category, c));
+    let response = egui::ComboBox::from_id_salt("viewer-category")
+        .width(ui.available_width() - 8.0)
+        .selected_text(category.map_or("None", |c| c.name.as_str()))
+        .show_ui(ui, |ui| {
+            library_labels::category_menu(ui, labels, s.category)
+        });
+    if let Some(c) = category {
+        let r = response.response.rect;
+        library_labels::paint_dot(
+            ui.painter(),
+            egui::pos2(r.right() - 30.0, r.center().y),
+            5.0,
+            c.color,
+        );
+    }
+    match response.inner.flatten() {
+        Some(CategoryPick::Set(c)) => action = Some(Command::SetCategory(vec![s.id], c)),
+        Some(CategoryPick::New) => action = Some(Command::NewCategory(vec![s.id])),
+        None => {}
+    }
+    ui.add_space(10.0);
+    ui.strong("Tags");
+    ui.horizontal_wrapped(|ui| {
+        for t in tags.iter().filter_map(|t| labels.get(Kind::Tag, *t)) {
+            if library_labels::chip(ui, t, None, true) {
+                action = Some(Command::RemoveTag(vec![s.id], t.id));
+            }
+        }
+    });
+    if let Some(name) = entry.show(ui, egui::Id::unique("viewer-tag-entry"), &labels.tags, tags) {
+        action = Some(Command::AddTag(vec![s.id], name));
+    }
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if ui.button("Copy").clicked() {

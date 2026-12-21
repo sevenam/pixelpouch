@@ -5,15 +5,23 @@
 //! [`layout`]) and are never modified once written. The index lives in
 //! `.pixelpouch/index.sqlite` inside the library folder, so the library can
 //! be moved as one folder. It holds nothing that can't be recovered from
-//! the files (and, once #18 lands, their sidecars), so it can be rebuilt.
+//! the files and their sidecars, so it can be rebuilt.
+//!
+//! Screenshots have an optional category and any number of tags
+//! ([`labels`]). Those are kept in the index for browsing, and also in a
+//! JSON sidecar next to each file and in `.pixelpouch/labels.json`
+//! ([`sidecar`]), which [`Library::restore_labels`] reads back after an
+//! index rebuild.
 //!
 //! [`Library`] is the synchronous API. [`Writer`] runs saves on a
 //! background thread so a capture never blocks the UI. [`thumbs`] keeps a
 //! cache of thumbnails under `.pixelpouch/thumbs`, made on capture and on
 //! demand.
 
+pub mod labels;
 pub mod layout;
 mod schema;
+pub mod sidecar;
 pub mod thumbs;
 mod view;
 mod writer;
@@ -26,10 +34,11 @@ use pixelpouch_core::settings::ImageFormat;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub use image;
+pub use labels::{Kind, Label, PALETTE, RestoreReport, Rgb, Rule};
 pub use pixelpouch_core::settings::{GroupBy, SortBy};
 pub use pixelpouch_core::{Error, Result};
 pub use schema::SCHEMA_VERSION;
-pub use view::{Group, Order, ViewQuery};
+pub use view::{CategoryFilter, Group, Order, ViewQuery};
 pub use writer::{SaveResult, Writer};
 
 /// Folder inside the library root that holds the index.
@@ -121,6 +130,8 @@ pub struct Record {
     pub content_hash: String,
     pub favourite: bool,
     pub edited_at: Option<SystemTime>,
+    /// Id of its category, if it has one.
+    pub category: Option<i64>,
 }
 
 /// A screenshot in the library.
@@ -177,7 +188,8 @@ fn from_millis(ms: i64) -> SystemTime {
 }
 
 const COLUMNS: &str = "id, path, captured_at, width, height, file_size, source_app, \
-                       window_title, capture_mode, content_hash, favourite, edited_at";
+                       window_title, capture_mode, content_hash, favourite, edited_at, \
+                       category_id";
 
 fn screenshot_from_row(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
     let mode: String = row.get(8)?;
@@ -202,6 +214,7 @@ fn screenshot_from_row(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
             content_hash: row.get(9)?,
             favourite: row.get(10)?,
             edited_at: row.get::<_, Option<i64>>(11)?.map(from_millis),
+            category: row.get(12)?,
         },
     })
 }
@@ -266,6 +279,7 @@ impl Library {
     }
 
     /// Encodes a capture, writes it into the library folder and indexes it.
+    /// A [`Rule`] for its source app puts it in that category.
     ///
     /// This does the slow work (encoding); call it through a [`Writer`]
     /// from UI code.
@@ -277,6 +291,10 @@ impl Library {
             .filter(|app| !layout::sanitize_label(app).is_empty())
             .unwrap_or(capture.mode.as_str());
         let path = self.write_unique(capture.captured_at, label, format, &bytes)?;
+        let category = match capture.source_app.as_deref() {
+            Some(app) => self.rule_for(app)?,
+            None => None,
+        };
         let record = Record {
             path,
             captured_at: capture.captured_at,
@@ -289,10 +307,16 @@ impl Library {
             content_hash: blake3::hash(&bytes).to_hex().to_string(),
             favourite: false,
             edited_at: None,
+            category,
         };
         // The file is safely on disk even if indexing fails; a rescan (#18)
         // picks it up.
         let id = self.insert(&record)?;
+        if category.is_some()
+            && let Err(e) = self.write_sidecars(&[id])
+        {
+            tracing::warn!(error = %e, id, "could not write the sidecar of a new capture");
+        }
         Ok(Screenshot { id, record })
     }
 
@@ -347,8 +371,8 @@ impl Library {
             .prepare_cached(
                 "INSERT INTO screenshots (path, captured_at, width, height, file_size, \
                  source_app, window_title, capture_mode, content_hash, favourite, edited_at, \
-                 name) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 name, category_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )
             .map_err(db_err)?;
         stmt.execute(params![
@@ -364,6 +388,7 @@ impl Library {
             r.favourite,
             r.edited_at.map(to_millis),
             r.path.rsplit('/').next().unwrap_or_default(),
+            r.category,
         ])
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())
@@ -463,9 +488,13 @@ impl Library {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        // Its tags go with it (ON DELETE CASCADE).
         self.conn
             .execute("DELETE FROM screenshots WHERE id = ?1", [id])
             .map_err(db_err)?;
+        if let Err(e) = sidecar::remove(&self.file_path(&screenshot)) {
+            tracing::warn!(error = %e, id, "could not remove the sidecar");
+        }
         // Identical files share a thumbnail, so it goes with the last one.
         let shared: bool = self
             .conn

@@ -71,6 +71,38 @@ pub enum Error {
     /// No screenshot with this id is in the library.
     #[error("screenshot {0} not found")]
     ScreenshotNotFound(i64),
+
+    /// No category or tag with this id is in the library.
+    #[error("{kind} {id} not found")]
+    LabelNotFound {
+        /// "category" or "tag".
+        kind: &'static str,
+        /// Its id in the index.
+        id: i64,
+    },
+
+    /// A category or tag needs a name that isn't blank.
+    #[error("the name can't be empty")]
+    EmptyName,
+
+    /// Another category or tag already has this name (ignoring case).
+    #[error("there is already a {kind} called \"{name}\"")]
+    NameTaken {
+        /// "category" or "tag".
+        kind: &'static str,
+        /// The name asked for.
+        name: String,
+    },
+
+    /// The index was changed, but some sidecar files, which keep the
+    /// change for an index rebuild, could not be written.
+    #[error("{failed} sidecar file(s) could not be written: {first}")]
+    Sidecar {
+        /// How many could not be written.
+        failed: usize,
+        /// Why the first one failed.
+        first: String,
+    },
 }
 
 /// Convenience result alias using [`Error`].

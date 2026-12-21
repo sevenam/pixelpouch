@@ -19,6 +19,19 @@ pub struct ViewQuery {
     pub group: GroupBy,
     /// Only favourites.
     pub favourites_only: bool,
+    /// Only those in a category, or in none.
+    pub category: Option<CategoryFilter>,
+    /// Only those with this tag.
+    pub tag: Option<i64>,
+}
+
+/// Which category a view shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CategoryFilter {
+    /// Screenshots with no category.
+    Uncategorised,
+    /// Screenshots in the category with this id.
+    Only(i64),
 }
 
 impl Default for ViewQuery {
@@ -28,6 +41,8 @@ impl Default for ViewQuery {
             descending: true,
             group: GroupBy::None,
             favourites_only: false,
+            category: None,
+            tag: None,
         }
     }
 }
@@ -35,8 +50,9 @@ impl Default for ViewQuery {
 /// A run of screenshots in an [`Order`] that share a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    /// What they share: `YYYY-MM-DD` or `YYYY-MM` in local time, or the
-    /// source app. `None` for screenshots with no source app.
+    /// What they share: `YYYY-MM-DD` or `YYYY-MM` in local time, the
+    /// category's name or the source app. `None` for screenshots with no
+    /// category or source app.
     pub key: Option<String>,
     /// Index of the first one in [`Order::ids`].
     pub start: usize,
@@ -55,6 +71,9 @@ pub struct Order {
 /// The local date of a capture, to the day or the month.
 const DAY: &str = "strftime('%Y-%m-%d', captured_at / 1000, 'unixepoch', 'localtime')";
 const MONTH: &str = "strftime('%Y-%m', captured_at / 1000, 'unixepoch', 'localtime')";
+/// The name of a screenshot's category.
+const CATEGORY: &str =
+    "(SELECT categories.name FROM categories WHERE categories.id = screenshots.category_id)";
 
 fn direction(descending: bool) -> &'static str {
     if descending { "DESC" } else { "ASC" }
@@ -73,6 +92,9 @@ fn order_sql(q: ViewQuery) -> String {
         SortBy::Edited => format!("coalesce(edited_at, captured_at) {dir}, id {dir}"),
         SortBy::Name => format!("name COLLATE NOCASE {dir}, id {dir}"),
         SortBy::FileSize => format!("file_size {dir}, id {dir}"),
+        SortBy::Category => {
+            format!("{CATEGORY} COLLATE NOCASE {dir}, captured_at {dir}, id {dir}")
+        }
     };
     // Groups come first in the order, unless the sort already keeps them
     // together. They follow the sort's direction when they are on the same
@@ -88,11 +110,30 @@ fn order_sql(q: ViewQuery) -> String {
             "source_app",
             (q.sort != SortBy::SourceApp).then(|| "source_app COLLATE NOCASE ASC".to_owned()),
         ),
+        GroupBy::Category => (
+            CATEGORY,
+            (q.sort != SortBy::Category).then(|| format!("{CATEGORY} COLLATE NOCASE ASC")),
+        ),
     };
-    let filter = if q.favourites_only {
-        "WHERE favourite = 1"
+    // Ids are numbers, so they can go in the SQL as they are.
+    let mut conditions = Vec::new();
+    if q.favourites_only {
+        conditions.push("favourite = 1".to_owned());
+    }
+    match q.category {
+        Some(CategoryFilter::Uncategorised) => conditions.push("category_id IS NULL".to_owned()),
+        Some(CategoryFilter::Only(c)) => conditions.push(format!("category_id = {c}")),
+        None => {}
+    }
+    if let Some(t) = q.tag {
+        conditions.push(format!(
+            "id IN (SELECT screenshot_id FROM screenshot_tags WHERE tag_id = {t})"
+        ));
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
     } else {
-        ""
+        format!("WHERE {}", conditions.join(" AND "))
     };
     let order = match group_order {
         Some(group) => format!("{group}, {sort}"),
@@ -120,8 +161,8 @@ impl Library {
                     ValueRef::Text(t) => Some(String::from_utf8_lossy(t)),
                     _ => None,
                 };
-                // Apps are sorted ignoring (ASCII) case, so they are
-                // grouped that way too.
+                // Apps and categories are sorted ignoring (ASCII) case, so
+                // they are grouped that way too.
                 let same = |g: &Group| match (g.key.as_deref(), key.as_deref()) {
                     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                     (a, b) => a == b,
@@ -223,6 +264,7 @@ mod tests {
             content_hash: path.to_owned(),
             favourite: false,
             edited_at: None,
+            category: None,
         }
     }
 
@@ -309,7 +351,7 @@ mod tests {
                 sort: SortBy::FileSize,
                 descending: false,
                 group: GroupBy::Month,
-                favourites_only: false,
+                ..ViewQuery::default()
             })
             .expect("order");
         assert_eq!(
@@ -372,7 +414,8 @@ mod tests {
     #[test]
     fn plain_sorts_use_an_index() {
         let (_dir, lib) = library();
-        for sort in SortBy::ALL {
+        // Category names are in another table, so that order is sorted.
+        for sort in SortBy::ALL.into_iter().filter(|s| *s != SortBy::Category) {
             for descending in [true, false] {
                 let plan = lib
                     .explain_order_query(&ViewQuery {

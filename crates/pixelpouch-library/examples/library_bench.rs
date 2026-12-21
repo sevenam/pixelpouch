@@ -1,6 +1,7 @@
-//! Times the library against the acceptance criteria of #11 and #14:
+//! Times the library against the acceptance criteria of #11, #14 and #15:
 //! saving a capture (encode, write, index), querying a page from 50,000
-//! items, and reordering all of them by every sort and grouping.
+//! items, reordering all of them by every sort and grouping, and tagging,
+//! categorising and renaming in bulk.
 //!
 //! ```sh
 //! cargo run --release -p pixelpouch-library --example library_bench [WIDTH HEIGHT]
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
 use pixelpouch_library::{
-    CaptureMode, GroupBy, Library, NewCapture, PageQuery, Record, SortBy, ViewQuery,
+    CaptureMode, CategoryFilter, GroupBy, Kind, Library, NewCapture, PageQuery, Record, SortBy,
+    ViewQuery,
 };
 
 const APPS: [&str; 7] = [
@@ -93,6 +95,7 @@ fn main() -> pixelpouch_library::Result<()> {
                 content_hash: format!("{i:064x}"),
                 favourite: i % 13 == 0,
                 edited_at: (i % 5 == 0).then(|| captured_at + Duration::from_secs(i % 100_000)),
+                category: None,
             }
         })
         .collect();
@@ -118,13 +121,88 @@ fn main() -> pixelpouch_library::Result<()> {
     }
     println!("{pages} pages of 100: slowest {worst:?}");
 
-    time_orders(&lib)
+    // Sidecars go next to the (here imaginary) files.
+    std::fs::create_dir_all(dir.path().join("bulk"))?;
+    let ids = lib.order(&ViewQuery::default())?.ids;
+    let categories = [
+        "Web", "Code", "Chat", "Design", "Docs", "Games", "Meetings", "Misc",
+    ]
+    .iter()
+    .map(|name| lib.create_label(Kind::Category, name, None))
+    .collect::<pixelpouch_library::Result<Vec<_>>>()?;
+    let start = Instant::now();
+    // Four in five screenshots get a category.
+    for (n, chunk) in ids.chunks(1000).enumerate() {
+        let keep = chunk.len() * 4 / 5;
+        lib.set_category(&chunk[..keep], Some(categories[n % categories.len()]))?;
+    }
+    println!("categorise 40,000 screenshots: {:?}", start.elapsed());
+    time_bulk(&mut lib, &ids)?;
+
+    time_orders(&lib, categories[0])
+}
+
+/// #15: bulk-tagging 1,000 selected screenshots, and changing a category
+/// that 5,000 screenshots are in.
+fn time_bulk(lib: &mut Library, ids: &[i64]) -> pixelpouch_library::Result<()> {
+    let tag = lib.create_label(Kind::Tag, "bench", None)?;
+    let selected: Vec<i64> = ids.iter().step_by(37).take(1000).copied().collect();
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        lib.add_tags(&selected, &[tag])?;
+        let added = start.elapsed();
+        let start = Instant::now();
+        lib.remove_tags(&selected, &[tag])?;
+        times.push((added, start.elapsed()));
+    }
+    times.sort();
+    let (add, remove) = times[times.len() / 2];
+    println!("tag 1,000 screenshots: median {add:?}; untag them: {remove:?}");
+    lib.add_tags(&selected, &[tag])?;
+
+    let category = lib.labels(Kind::Category)?[0].clone();
+    let start = Instant::now();
+    lib.rename_label(Kind::Category, category.id, "Renamed")?;
+    println!(
+        "rename a category of {} screenshots: {:?}",
+        category.count,
+        start.elapsed()
+    );
+    let start = Instant::now();
+    lib.recolor_label(Kind::Category, category.id, [1, 2, 3])?;
+    println!("recolour it: {:?}", start.elapsed());
+    let other = lib.labels(Kind::Category)?[1].clone();
+    let start = Instant::now();
+    lib.merge_labels(Kind::Category, other.id, category.id)?;
+    println!(
+        "merge a category of {} screenshots into it (sidecars included): {:?}",
+        other.count,
+        start.elapsed()
+    );
+    let start = Instant::now();
+    let labels = lib.labels(Kind::Category)?;
+    let tags = lib.labels(Kind::Tag)?;
+    let none = lib.uncategorised_count()?;
+    println!(
+        "sidebar counts ({} categories, {} tags, {none} uncategorised): {:?}",
+        labels.len(),
+        tags.len(),
+        start.elapsed()
+    );
+    Ok(())
 }
 
 /// #14: the whole order of every view, then its first screenful.
-fn time_orders(lib: &Library) -> pixelpouch_library::Result<()> {
+fn time_orders(lib: &Library, category: i64) -> pixelpouch_library::Result<()> {
     let mut worst = (Duration::ZERO, String::new());
-    for favourites_only in [false, true] {
+    let filters = [
+        (false, None),
+        (true, None),
+        (false, Some(CategoryFilter::Only(category))),
+        (false, Some(CategoryFilter::Uncategorised)),
+    ];
+    for (favourites_only, category) in filters {
         for group in GroupBy::ALL {
             for sort in SortBy::ALL {
                 for descending in [true, false] {
@@ -133,6 +211,8 @@ fn time_orders(lib: &Library) -> pixelpouch_library::Result<()> {
                         descending,
                         group,
                         favourites_only,
+                        category,
+                        tag: None,
                     };
                     let start = Instant::now();
                     let order = lib.order(&query)?;
@@ -140,9 +220,10 @@ fn time_orders(lib: &Library) -> pixelpouch_library::Result<()> {
                     let elapsed = start.elapsed();
                     assert!(!first.is_empty());
                     let name = format!(
-                        "{sort:?} {} / {group:?}{}: {} items, {} groups",
+                        "{sort:?} {} / {group:?}{}{}: {} items, {} groups",
                         if descending { "desc" } else { "asc" },
                         if favourites_only { " / favourites" } else { "" },
+                        category.map_or(String::new(), |c| format!(" / {c:?}")),
                         order.ids.len(),
                         order.groups.len()
                     );
