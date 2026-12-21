@@ -40,6 +40,7 @@ fn record(i: u64) -> Record {
         content_hash: format!("{i:064x}"),
         favourite: false,
         edited_at: None,
+        category: None,
     }
 }
 

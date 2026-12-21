@@ -8,7 +8,8 @@
 //! never waits on a file. Groups have headers that fold them away.
 //! Screenshots are selected with clicks (Ctrl to toggle, Shift for a range)
 //! or the keyboard, and what the user asks of them comes back from
-//! [`Grid::show`] as a [`Command`].
+//! [`Grid::show`] as a [`Command`]. They can be dragged onto a category or
+//! tag in the sidebar.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +17,7 @@ use eframe::egui;
 use pixelpouch_library::{GroupBy, Library, Order, Screenshot, ViewQuery};
 
 use crate::library_actions::{self, Command};
+use crate::library_labels::{self, Dragged, Labels};
 use crate::thumbnails::Thumbnails;
 
 const GAP: f32 = 8.0;
@@ -398,19 +400,27 @@ impl Grid {
         self.reveal_focus = true;
     }
 
-    /// The selected screenshots, in view order.
-    fn selected(&mut self, library: &Library) -> Vec<Screenshot> {
+    /// The ids of the selected screenshots, in view order.
+    fn selected_ids(&mut self, library: &Library) -> Vec<i64> {
         if self.selection.ids.is_empty() {
             return Vec::new();
         }
         self.load(library);
-        let ids: Vec<i64> = self.order.as_ref().map_or_else(Vec::new, |o| {
+        self.order.as_ref().map_or_else(Vec::new, |o| {
             o.ids
                 .iter()
                 .filter(|id| self.selection.ids.contains(id))
                 .copied()
                 .collect()
-        });
+        })
+    }
+
+    /// The selected screenshots, in view order.
+    fn selected(&mut self, library: &Library) -> Vec<Screenshot> {
+        let ids = self.selected_ids(library);
+        if ids.is_empty() {
+            return Vec::new();
+        }
         library.get_many(&ids).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read the selection");
             Vec::new()
@@ -515,8 +525,8 @@ impl Grid {
     }
 
     /// Grid keys: arrows, Page Up/Down, Home/End move the focus; Space
-    /// toggles it; Enter opens it; F stars it; Ctrl+A, Ctrl+C, Delete and
-    /// Escape act on the selection.
+    /// toggles it; Enter opens it; F stars it; T tags it; Ctrl+A, Ctrl+C,
+    /// Delete and Escape act on the selection.
     fn keyboard(&mut self, ui: &egui::Ui, library: &Library, page_rows: usize) -> Option<Command> {
         use egui::Key;
         let count = self.len(library);
@@ -540,6 +550,10 @@ impl Grid {
         }
         if pressed(Key::F) {
             return self.favourite_command(library);
+        }
+        if pressed(Key::T) {
+            let ids = self.selected_ids(library);
+            return (!ids.is_empty()).then_some(Command::EditTags(ids));
         }
         if pressed(Key::Escape) {
             self.selection.ids.clear();
@@ -637,6 +651,7 @@ impl Grid {
         library: &Library,
         cell_width: f32,
         thumbs: &mut Thumbnails,
+        labels: &Labels,
         keys: bool,
     ) -> Option<Command> {
         let cell = egui::vec2(cell_width, (cell_width * ASPECT).round());
@@ -666,7 +681,12 @@ impl Grid {
         if self.len(library) == 0 {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.weak(if self.query.favourites_only {
+                let filtered = self.query.category.is_some() || self.query.tag.is_some();
+                ui.weak(if filtered && self.query.favourites_only {
+                    "No favourites here."
+                } else if filtered {
+                    "Nothing here yet. Drag screenshots onto the sidebar to put them here."
+                } else if self.query.favourites_only {
                     "No favourites yet. Star a screenshot (F) to find it here."
                 } else {
                     "No screenshots yet. Take one and it shows up here."
@@ -681,7 +701,7 @@ impl Grid {
         }
 
         let output = area.show_viewport(ui, |ui, viewport| {
-            self.rows_ui(ui, viewport, library, cell, thumbs)
+            self.rows_ui(ui, viewport, library, cell, thumbs, labels)
         });
         self.offset = output.state.clamped_offset().y;
         self.view_height = output.inner_rect.height();
@@ -694,6 +714,17 @@ impl Grid {
                     command = self
                         .get(library, index)
                         .map(|s| Command::Favourite(vec![s.clone()], !s.favourite));
+                }
+                CellAction::Drag => {
+                    // The selection, if this is in it; else just this.
+                    let ids = match self.id_at(index) {
+                        Some(id) if self.selection.ids.contains(&id) => self.selected_ids(library),
+                        Some(id) => vec![id],
+                        None => Vec::new(),
+                    };
+                    if !ids.is_empty() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), Dragged(ids));
+                    }
                 }
                 CellAction::Menu(item) => {
                     // A right-click outside the selection selects just that.
@@ -710,6 +741,7 @@ impl Grid {
             Some(GridAction::Header(group)) => self.toggle_group(group),
             None => {}
         }
+        drag_preview(ui.ctx());
         command
     }
 
@@ -721,6 +753,7 @@ impl Grid {
         library: &Library,
         cell: egui::Vec2,
         thumbs: &mut Thumbnails,
+        labels: &Labels,
     ) -> Option<GridAction> {
         let layout = self.layout.take()?;
         ui.set_height(layout.height);
@@ -771,7 +804,7 @@ impl Grid {
                                 selected: self.selection.ids.contains(&item.id),
                                 focused: self.selection.focus == Some(item.id),
                             };
-                            if let Some(c) = cell_ui(ui, item, cell, state, thumbs) {
+                            if let Some(c) = cell_ui(ui, item, cell, state, thumbs, labels) {
                                 action = Some(GridAction::Cell(index, c));
                             }
                         }
@@ -857,6 +890,7 @@ pub fn group_label(group: GroupBy, key: Option<&str>, today: jiff::civil::Date) 
     let Some(key) = key else {
         return match group {
             GroupBy::SourceApp => "Unknown app".to_owned(),
+            GroupBy::Category => "No category".to_owned(),
             _ => "Unknown date".to_owned(),
         };
     };
@@ -871,7 +905,7 @@ pub fn group_label(group: GroupBy, key: Option<&str>, today: jiff::civil::Date) 
             Ok(date) => date.strftime("%B %Y").to_string(),
             Err(_) => key.to_owned(),
         },
-        GroupBy::SourceApp | GroupBy::None => key.to_owned(),
+        GroupBy::SourceApp | GroupBy::Category | GroupBy::None => key.to_owned(),
     }
 }
 
@@ -890,7 +924,34 @@ enum CellAction {
     Click(egui::Modifiers),
     Open,
     Star,
+    /// Dragging started on the cell.
+    Drag,
     Menu(library_actions::MenuItem),
+}
+
+/// Says how many screenshots are being dragged, next to the pointer.
+fn drag_preview(ctx: &egui::Context) {
+    let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ctx) else {
+        return;
+    };
+    let Some(pointer) = ctx.pointer_interact_pos() else {
+        return;
+    };
+    let n = dragged.0.len();
+    egui::Area::new(egui::Id::unique("grid-drag-preview"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pointer + egui::vec2(14.0, 10.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(if n == 1 {
+                    "1 screenshot".to_owned()
+                } else {
+                    format!("{n} screenshots")
+                });
+                ui.weak("Drop on a category or tag");
+            });
+        });
 }
 
 /// A five-pointed star centred in `rect`, filled or as an outline.
@@ -936,15 +997,73 @@ pub fn paint_star(
 /// Gold, for favourites.
 pub const STAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xb8, 0x22);
 
+/// A selected cell's border, and the focus ring.
+fn paint_outline(
+    painter: &egui::Painter,
+    visuals: &egui::Visuals,
+    rect: egui::Rect,
+    state: CellState,
+) {
+    if state.selected {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(2.0, visuals.selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if state.focused {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            5.0,
+            visuals.widgets.active.fg_stroke,
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// The favourite star in a cell's corner: always shown on a favourite,
+/// only offered on hover otherwise.
+fn paint_cell_star(
+    painter: &egui::Painter,
+    star_rect: egui::Rect,
+    favourite: bool,
+    cell_hovered: bool,
+    star_hovered: bool,
+) {
+    let dark = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(160));
+    if favourite {
+        paint_star(painter, star_rect, Some(STAR_COLOR), dark);
+    } else if cell_hovered || star_hovered {
+        let fill = star_hovered.then_some(STAR_COLOR.gamma_multiply(0.6));
+        paint_star(
+            painter,
+            star_rect,
+            fill,
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+        paint_star(painter, star_rect.shrink(1.5), None, dark);
+    }
+}
+
+/// A screenshot's category, as a dot in its cell's corner.
+fn paint_category(painter: &egui::Painter, cell: egui::Rect, category: &pixelpouch_library::Label) {
+    let centre = egui::pos2(cell.left() + 12.0, cell.bottom() - 12.0);
+    painter.circle_filled(centre, 7.0, egui::Color32::from_black_alpha(90));
+    library_labels::paint_dot(painter, centre, 5.5, category.color);
+}
+
 fn cell_ui(
     ui: &mut egui::Ui,
     item: &Screenshot,
     size: egui::Vec2,
     state: CellState,
     thumbs: &mut Thumbnails,
+    labels: &Labels,
 ) -> Option<CellAction> {
-    // Not focusable: the grid handles the keyboard itself.
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    // Not focusable: the grid handles the keyboard itself. Dragged onto
+    // the sidebar.
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK | egui::Sense::DRAG);
     let star_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - STAR - 6.0, rect.top() + 6.0),
         egui::vec2(STAR, STAR),
@@ -993,39 +1112,25 @@ fn cell_ui(
             );
         }
     }
-    if state.selected {
-        painter.rect_stroke(
-            rect,
-            4.0,
-            egui::Stroke::new(2.0, visuals.selection.stroke.color),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if state.focused {
-        painter.rect_stroke(
-            rect.expand(2.0),
-            5.0,
-            visuals.widgets.active.fg_stroke,
-            egui::StrokeKind::Outside,
-        );
-    }
-    // A favourite always shows its star; others only offer one on hover.
-    let dark = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(160));
-    if item.favourite {
-        paint_star(painter, star_rect, Some(STAR_COLOR), dark);
-    } else if response.hovered() || star.hovered() {
-        let fill = star.hovered().then_some(STAR_COLOR.gamma_multiply(0.6));
-        paint_star(
-            painter,
-            star_rect,
-            fill,
-            egui::Stroke::new(1.5, egui::Color32::WHITE),
-        );
-        paint_star(painter, star_rect.shrink(1.5), None, dark);
+    paint_outline(painter, visuals, rect, state);
+    paint_cell_star(
+        painter,
+        star_rect,
+        item.favourite,
+        response.hovered(),
+        star.hovered(),
+    );
+    let category = item
+        .category
+        .and_then(|c| labels.get(pixelpouch_library::Kind::Category, c));
+    if let Some(c) = category {
+        paint_category(painter, rect, c);
     }
 
     let mut action = None;
-    if star.clicked() {
+    if response.drag_started() {
+        action = Some(CellAction::Drag);
+    } else if star.clicked() {
         action = Some(CellAction::Star);
     } else if response.double_clicked() {
         action = Some(CellAction::Open);
@@ -1033,7 +1138,7 @@ fn cell_ui(
         action = Some(CellAction::Click(ui.input(|i| i.modifiers)));
     }
     response.context_menu(|ui| {
-        if let Some(item) = library_actions::menu(ui, item.favourite) {
+        if let Some(item) = library_actions::menu(ui, item, labels) {
             action = Some(CellAction::Menu(item));
         }
     });
@@ -1042,10 +1147,13 @@ fn cell_ui(
     } else {
         "Add to favourites (F)"
     });
-    response.on_hover_text_at_pointer(format!(
-        "{}\n{} × {} px",
-        item.path, item.width, item.height
-    ));
+    if egui::DragAndDrop::payload::<Dragged>(ui.ctx()).is_none() {
+        let category = category.map_or(String::new(), |c| format!("\nCategory: {}", c.name));
+        response.on_hover_text_at_pointer(format!(
+            "{}\n{} × {} px{category}",
+            item.path, item.width, item.height
+        ));
+    }
     action
 }
 
@@ -1072,6 +1180,7 @@ mod tests {
             content_hash: format!("{i:08x}"),
             favourite: false,
             edited_at: None,
+            category: None,
         }
     }
 

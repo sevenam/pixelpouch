@@ -125,13 +125,15 @@ pub enum SortBy {
     Name,
     /// The size of its file.
     FileSize,
-    // Category comes with categories and tags (#15).
+    /// The name of its category.
+    Category,
 }
 
 impl SortBy {
     /// All orders, in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Captured,
+        Self::Category,
         Self::SourceApp,
         Self::Edited,
         Self::Name,
@@ -147,6 +149,7 @@ impl SortBy {
             Self::Edited => "Last edited",
             Self::Name => "Name",
             Self::FileSize => "File size",
+            Self::Category => "Category",
         }
     }
 
@@ -171,12 +174,19 @@ pub enum GroupBy {
     Month,
     /// The application it was taken from.
     SourceApp,
-    // Category comes with categories and tags (#15).
+    /// Its category.
+    Category,
 }
 
 impl GroupBy {
     /// All groupings, in display order.
-    pub const ALL: [Self; 4] = [Self::None, Self::Day, Self::Month, Self::SourceApp];
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Day,
+        Self::Month,
+        Self::Category,
+        Self::SourceApp,
+    ];
 
     /// Human-readable label.
     #[must_use]
@@ -186,6 +196,7 @@ impl GroupBy {
             Self::Day => "Day",
             Self::Month => "Month",
             Self::SourceApp => "Source app",
+            Self::Category => "Category",
         }
     }
 }
@@ -496,7 +507,7 @@ mod tests {
     #[test]
     fn unknown_sort_and_group_fall_back_to_defaults() {
         let settings = Settings::from_toml(
-            "start_with_os = true\n[library]\nsort = \"category\"\ngroup = 7\ndescending = false\n",
+            "start_with_os = true\n[library]\nsort = \"colour\"\ngroup = 7\ndescending = false\n",
         )
         .expect("parse");
         assert!(settings.start_with_os, "the rest of the file is kept");
@@ -507,6 +518,11 @@ mod tests {
             .expect("parse");
         assert_eq!(settings.library.sort, SortBy::SourceApp);
         assert_eq!(settings.library.group, GroupBy::Day);
+        let settings =
+            Settings::from_toml("[library]\nsort = \"category\"\ngroup = \"category\"\n")
+                .expect("parse");
+        assert_eq!(settings.library.sort, SortBy::Category);
+        assert_eq!(settings.library.group, GroupBy::Category);
     }
 
     #[test]

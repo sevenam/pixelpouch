@@ -502,6 +502,7 @@ mod tests {
             content_hash: hash.to_owned(),
             favourite: false,
             edited_at: None,
+            category: None,
         }
     }
 

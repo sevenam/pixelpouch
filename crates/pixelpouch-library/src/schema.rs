@@ -54,6 +54,45 @@ const MIGRATIONS: &[&str] = &[
     -- Favourites are few, so the filter reads them alone and sorts them.
     CREATE INDEX screenshots_favourites ON screenshots (favourite);
     ",
+    // 3: categories and tags (#15). A screenshot has at most one category
+    // and any number of tags. `uid` is the stable name sidecars and
+    // `labels.json` use, so renaming one rewrites nothing but that file.
+    // `label_replacements` remembers categories and tags that were merged
+    // into another (`replaced_by`) or deleted (NULL), so a sidecar that
+    // still names one is read correctly after an index rebuild.
+    "
+    CREATE TABLE categories (
+        id    INTEGER PRIMARY KEY,
+        uid   TEXT    NOT NULL UNIQUE,
+        name  TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+        -- 0xRRGGBB.
+        color INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE tags (
+        id    INTEGER PRIMARY KEY,
+        uid   TEXT    NOT NULL UNIQUE,
+        name  TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+        color INTEGER NOT NULL
+    ) STRICT;
+    ALTER TABLE screenshots ADD COLUMN category_id INTEGER
+        REFERENCES categories (id) ON DELETE SET NULL;
+    CREATE INDEX screenshots_by_category ON screenshots (category_id, captured_at, id);
+    CREATE TABLE screenshot_tags (
+        tag_id        INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+        screenshot_id INTEGER NOT NULL REFERENCES screenshots (id) ON DELETE CASCADE,
+        PRIMARY KEY (tag_id, screenshot_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX screenshot_tags_by_screenshot ON screenshot_tags (screenshot_id, tag_id);
+    -- Captures from this app go into this category.
+    CREATE TABLE category_rules (
+        source_app  TEXT    NOT NULL PRIMARY KEY COLLATE NOCASE,
+        category_id INTEGER NOT NULL REFERENCES categories (id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE TABLE label_replacements (
+        uid         TEXT NOT NULL PRIMARY KEY,
+        replaced_by TEXT
+    ) STRICT;
+    ",
 ];
 
 /// The schema version this build creates and understands.
