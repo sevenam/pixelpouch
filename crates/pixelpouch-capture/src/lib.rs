@@ -9,11 +9,16 @@
 //! capture, and [`window`] finds the window under the cursor for window
 //! capture.
 //!
+//! On Wayland, where apps can't read the screen, [`session`] tells the app
+//! so and [`portal`] captures through the desktop portal instead.
+//!
 //! Coordinates are explained in [`geometry`].
 
 pub mod backend;
 pub mod geometry;
+pub mod portal;
 pub mod region;
+pub mod session;
 pub mod window;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -24,6 +29,7 @@ pub use geometry::{MonitorId, MonitorInfo, Point, Rect, Size, WindowId, WindowIn
 pub use image::RgbaImage;
 pub use pixelpouch_core::{Error, Result};
 pub use region::{FrozenDesktop, FrozenMonitor, Handle, Hit, RegionSelector};
+pub use session::DisplayServer;
 pub use window::{WindowPicker, WindowTarget};
 pub use xcap_backend::XcapBackend;
 

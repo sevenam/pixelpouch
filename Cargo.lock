@@ -3080,9 +3080,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "ashpd",
  "auto-launch",
  "directories",
  "eframe",
+ "futures-util",
  "global-hotkey",
  "image",
  "interprocess",
@@ -3090,6 +3092,7 @@ dependencies = [
  "pixelpouch-core",
  "pixelpouch-editor",
  "pixelpouch-library",
+ "pollster",
  "rfd",
  "tracing",
  "tracing-subscriber",
@@ -3100,8 +3103,10 @@ dependencies = [
 name = "pixelpouch-capture"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "image",
  "pixelpouch-core",
+ "pollster",
  "thiserror 2.0.21",
  "tracing",
  "windows-version",

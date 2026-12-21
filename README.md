@@ -29,9 +29,20 @@ PixelPouch lives in the system tray (menu bar on macOS): closing the window keep
 pixelpouch                      # open the window (or focus the running one)
 pixelpouch --hidden             # start in the tray (used for start at login)
 pixelpouch --capture region     # or window, fullscreen; the running instance takes it
+pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen)
 ```
 
-Global hotkeys use X11 key grabs on Linux. On Wayland, bind `pixelpouch --capture region` to a shortcut in your desktop settings instead.
+### Wayland
+
+Wayland doesn't let apps read the screen or see other windows, so in a Wayland session (detected from `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`) PixelPouch goes through the [desktop portal](https://flatpak.github.io/xdg-desktop-portal/). This needs `xdg-desktop-portal` with a backend for your desktop (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, …), which GNOME and KDE Plasma install by default.
+
+- **Region:** with one monitor, PixelPouch takes a screenshot through the portal and shows its own selection overlay on it, as on X11. With several monitors it can't tell how they are laid out in the portal's image, so it opens your desktop's screenshot UI to pick the area instead.
+- **Window:** always uses the desktop's screenshot UI (its window picker where it has one). Hover-to-pick isn't possible, and the capture doesn't record the window's title or app.
+- **Full screen:** one screenshot of every monitor, without any UI.
+- **Permission:** GNOME asks once whether PixelPouch may take screenshots.
+- **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`) to a shortcut in your desktop settings instead.
+- **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.
+- The mouse cursor setting has no effect, since the portal doesn't offer it.
 
 ### Linux dependencies
 

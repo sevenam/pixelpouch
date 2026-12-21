@@ -8,6 +8,7 @@ mod clipboard;
 mod events;
 mod hotkeys;
 mod instance;
+mod portal_shortcuts;
 mod region_overlay;
 mod settings_ui;
 mod tray;
@@ -23,6 +24,9 @@ Usage: pixelpouch [--hidden | --capture region|window|fullscreen]
 
   --hidden     start in the tray without opening the window
   --capture    take a capture; if PixelPouch is already running, it takes it
+  --capture-region, --capture-window, --capture-fullscreen
+               the same as --capture region, window or fullscreen, for
+               binding to a desktop keyboard shortcut (e.g. on Wayland)
 
 With no options the window opens, or the running PixelPouch comes to the front.";
 
@@ -50,7 +54,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                         .ok_or_else(|| format!("unknown capture kind {kind:?}"))?,
                 );
             }
-            other => return Err(format!("unknown option {other:?}")),
+            other => {
+                let kind = other
+                    .strip_prefix("--capture-")
+                    .and_then(CaptureKind::from_name)
+                    .ok_or_else(|| format!("unknown option {other:?}"))?;
+                capture = Some(kind);
+            }
         }
     }
     Ok(Args::Run { hidden, capture })
@@ -182,6 +192,24 @@ mod tests {
                 capture: Some(CaptureKind::FullScreen)
             })
         );
+    }
+
+    #[test]
+    fn capture_shortcut_flags_are_understood() {
+        for (flag, kind) in [
+            ("--capture-region", CaptureKind::Region),
+            ("--capture-window", CaptureKind::Window),
+            ("--capture-fullscreen", CaptureKind::FullScreen),
+        ] {
+            assert_eq!(
+                parse(&[flag]),
+                Ok(Args::Run {
+                    hidden: false,
+                    capture: Some(kind)
+                })
+            );
+        }
+        assert!(parse(&["--capture-everything"]).is_err());
     }
 
     #[test]

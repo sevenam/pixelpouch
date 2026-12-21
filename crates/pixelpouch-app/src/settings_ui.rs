@@ -3,7 +3,7 @@
 use eframe::egui;
 use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
 
-use crate::hotkeys::{HotkeyService, Slot, Status};
+use crate::hotkeys::{HotkeyService, Note, Slot, Status};
 
 /// How the parts of the app that talk to the OS are doing.
 #[derive(Debug)]
@@ -115,10 +115,18 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
 }
 
 fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
-    if let Some(note) = service.unavailable() {
-        ui.colored_label(ui.visuals().warn_fg_color, note);
-        ui.add_space(4.0);
+    match service.note() {
+        Some(Note::Warning(note)) => {
+            ui.colored_label(ui.visuals().warn_fg_color, note);
+            ui.add_space(4.0);
+        }
+        Some(Note::Info(note)) => {
+            ui.label(note);
+            ui.add_space(4.0);
+        }
+        None => {}
     }
+    let editable = !service.managed_by_desktop();
     egui::Grid::new("hotkeys")
         .num_columns(3)
         .spacing([12.0, 6.0])
@@ -129,12 +137,14 @@ fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
                 (Slot::FullScreen, &mut keys.capture_fullscreen),
             ] {
                 ui.label(slot.label());
-                binding_field(ui, slot, value);
+                ui.add_enabled_ui(editable, |ui| binding_field(ui, slot, value));
                 status_cell(ui, service.status(slot));
                 ui.end_row();
             }
         });
-    ui.weak("Use a combination like Ctrl+Shift+4, then press Enter. Leave empty to disable.");
+    if editable {
+        ui.weak("Use a combination like Ctrl+Shift+4, then press Enter. Leave empty to disable.");
+    }
     if cfg!(windows) {
         ui.horizontal(|ui| {
             ui.checkbox(
@@ -175,11 +185,19 @@ fn binding_field(ui: &mut egui::Ui, slot: Slot, value: &mut String) {
 fn status_cell(ui: &mut egui::Ui, status: &Status) {
     match status.problem() {
         Some(problem) => error(ui, &problem),
-        None if *status == Status::Active => {
-            ui.weak("Active");
-        }
-        None => {
-            ui.label("");
-        }
+        None => match status {
+            Status::Active => {
+                ui.weak("Active");
+            }
+            Status::Pending => {
+                ui.weak("Waiting for the desktop…");
+            }
+            Status::Desktop(trigger) => {
+                ui.weak(format!("Active: {trigger}"));
+            }
+            _ => {
+                ui.label("");
+            }
+        },
     }
 }

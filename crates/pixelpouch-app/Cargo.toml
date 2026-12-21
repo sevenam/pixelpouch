@@ -29,5 +29,10 @@ arboard.workspace = true
 directories.workspace = true
 image.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, features = ["global_shortcuts"] }
+pollster.workspace = true
+futures-util.workspace = true
+
 [lints]
 workspace = true
