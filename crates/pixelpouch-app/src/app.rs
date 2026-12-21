@@ -945,6 +945,33 @@ impl PixelPouchApp {
         }
     }
 
+    /// The bar along the top that switches between sections.
+    fn nav_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        // The row starts as tall as its buttons, so the name is centred too.
+        ui.spacing_mut().interact_size.y = 32.0;
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+        ui.horizontal(|ui| {
+            ui.heading(pixelpouch_core::APP_NAME);
+            ui.separator();
+            let problems = self.hotkeys.has_problems();
+            for section in Section::ALL {
+                let flagged = problems && section == Section::Settings;
+                let label = if flagged {
+                    egui::RichText::new(format!("{} (!)", section.label()))
+                        .color(ui.visuals().warn_fg_color)
+                } else {
+                    egui::RichText::new(section.label())
+                };
+                let response = ui.selectable_value(&mut self.section, section, label.size(15.0));
+                if flagged {
+                    response.on_hover_text("Some hotkeys are not working");
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     fn library_ui(&mut self, ui: &mut egui::Ui) {
         // The viewer gets the whole page; the rest is the grid's header.
         if self.library.viewer.is_none() {
@@ -1420,31 +1447,12 @@ impl eframe::App for PixelPouchApp {
         self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());
 
-        egui::Panel::left("nav")
+        egui::Panel::top("nav")
             .resizable(false)
-            .exact_size(140.0)
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.heading(pixelpouch_core::APP_NAME);
-                ui.separator();
-                let problems = self.hotkeys.has_problems();
-                for section in Section::ALL {
-                    let flagged = problems && section == Section::Settings;
-                    let label = if flagged {
-                        egui::RichText::new(format!("{} (!)", section.label()))
-                            .color(ui.visuals().warn_fg_color)
-                    } else {
-                        egui::RichText::new(section.label())
-                    };
-                    let response = ui.selectable_value(&mut self.section, section, label);
-                    if flagged {
-                        response.on_hover_text("Some hotkeys are not working");
-                    }
-                }
-            });
+            .show(ui, |ui| self.nav_bar(ui));
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(self.section.label());
+            ui.add_space(4.0);
             match self.section {
                 Section::Library => self.library_ui(ui),
                 Section::Editor => self.editor_ui(ui),
