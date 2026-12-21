@@ -14,7 +14,9 @@ use crate::clipboard::Clipboard;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
+use crate::library_actions::{self, Command};
 use crate::library_grid::Grid;
+use crate::library_viewer::{Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
 use crate::thumbnails::{self, Thumbnails};
@@ -140,6 +142,43 @@ struct LibraryState {
     count: Option<u64>,
     grid: Grid,
     thumbs: Thumbnails,
+    /// Open on a screenshot instead of the grid.
+    viewer: Option<Viewer>,
+    /// Full-size images for the viewer.
+    loader: Loader,
+    /// Screenshots waiting for the user to confirm deleting them.
+    pending_delete: Option<Vec<Screenshot>>,
+    /// The outcome of the last copy or delete, for a few seconds.
+    notice: Option<Notice>,
+}
+
+/// How long a notice stays up.
+const NOTICE_TIME: Duration = Duration::from_secs(4);
+
+#[derive(Debug)]
+struct Notice {
+    text: String,
+    error: bool,
+    since: Instant,
+}
+
+impl Notice {
+    fn new(text: impl Into<String>, error: bool) -> Self {
+        Self {
+            text: text.into(),
+            error,
+            since: Instant::now(),
+        }
+    }
+}
+
+/// "1 screenshot", "3 screenshots".
+fn screenshots(n: usize) -> String {
+    if n == 1 {
+        "1 screenshot".to_owned()
+    } else {
+        format!("{n} screenshots")
+    }
 }
 
 impl LibraryState {
@@ -167,6 +206,10 @@ impl LibraryState {
             count: None,
             grid: Grid::default(),
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
+            viewer: None,
+            loader: Loader::new(ctx),
+            pending_delete: None,
+            notice: None,
         };
         state.refresh();
         state
@@ -180,6 +223,24 @@ impl LibraryState {
                 .ok()
         });
     }
+}
+
+/// Shows a recent notice, and forgets it after a few seconds.
+fn show_notice(ui: &mut egui::Ui, notice: &mut Option<Notice>) {
+    let Some(n) = notice else {
+        return;
+    };
+    let left = NOTICE_TIME.saturating_sub(n.since.elapsed());
+    if left.is_zero() {
+        *notice = None;
+        return;
+    }
+    if n.error {
+        ui.colored_label(ui.visuals().error_fg_color, &n.text);
+    } else {
+        ui.weak(&n.text);
+    }
+    ui.ctx().request_repaint_after(left);
 }
 
 /// How a finished capture was taken, as the library records it.
@@ -252,6 +313,8 @@ pub struct PixelPouchApp {
     captured_at: SystemTime,
     window: MainWindow,
     library: LibraryState,
+    /// The screenshot "Open in editor" was last used on.
+    editor_target: Option<Screenshot>,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
     /// Hotkeys, the tray, other instances and the library writer report here.
@@ -357,6 +420,7 @@ impl PixelPouchApp {
                 ..MainWindow::default()
             },
             library,
+            editor_target: None,
             last_capture: None,
             capture_error: None,
             events,
@@ -761,20 +825,10 @@ impl PixelPouchApp {
     }
 
     fn library_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Library folder:");
-        ui.monospace(self.settings.library_dir.display().to_string());
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Capture region").clicked() {
-                self.start_capture(ui.ctx(), CaptureKind::Region, true);
-            }
-            if ui.button("Capture window").clicked() {
-                self.start_capture(ui.ctx(), CaptureKind::Window, true);
-            }
-            if ui.button("Capture full screen").clicked() {
-                self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
-            }
-        });
+        // The viewer gets the whole page; the rest is the grid's header.
+        if self.library.viewer.is_none() {
+            self.library_header(ui);
+        }
         if let Some(err) = &self.capture_error {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -787,12 +841,119 @@ impl PixelPouchApp {
                 format!("The library could not be opened: {err}"),
             );
         }
-        if let Some(count) = self.library.count {
-            ui.label(match count {
-                1 => "1 screenshot in the library.".to_owned(),
-                n => format!("{n} screenshots in the library."),
+        let keys = self.library.pending_delete.is_none();
+        let view = &mut self.settings.library;
+        let LibraryState {
+            reader: Some(reader),
+            count: Some(count),
+            grid,
+            thumbs,
+            viewer,
+            loader,
+            notice,
+            ..
+        } = &mut self.library
+        else {
+            return;
+        };
+        thumbs.begin_frame();
+        let command = if let Some(open) = viewer {
+            if notice.is_some() {
+                ui.horizontal(|ui| show_notice(ui, notice));
+            }
+            let browse = Browse {
+                grid,
+                library: reader,
+                count: *count,
+                thumbs,
+                loader,
+            };
+            match open.show(ui, browse, &mut view.show_details, keys) {
+                Some(ViewerAction::Close) => {
+                    *viewer = None;
+                    None
+                }
+                Some(ViewerAction::Command(c)) => Some(c),
+                None => None,
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let mut size = view.thumbnail_size();
+                ui.label("Thumbnail size");
+                ui.add(
+                    egui::Slider::new(
+                        &mut size,
+                        pixelpouch_core::settings::LibraryView::THUMBNAIL_SIZES,
+                    )
+                    .show_value(false),
+                )
+                .on_hover_text("Ctrl + mouse wheel also changes it");
+                // Ctrl + wheel (or a pinch) over the grid.
+                let zoom = ui.input(egui::InputState::zoom_delta);
+                if (zoom - 1.0).abs() > f32::EPSILON {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::cast_precision_loss
+                    )]
+                    let zoomed = (size as f32 * zoom).round() as u32;
+                    size = zoomed;
+                }
+                view.thumbnail_size = size;
+                view.thumbnail_size = view.thumbnail_size();
+                let selected = grid.selected_count();
+                if selected > 0 {
+                    ui.separator();
+                    ui.label(format!("{selected} selected"));
+                }
+                if notice.is_some() {
+                    ui.separator();
+                    show_notice(ui, notice);
+                }
             });
+            ui.add_space(4.0);
+            #[allow(clippy::cast_precision_loss)]
+            let cell = view.thumbnail_size() as f32;
+            let command = grid.show(ui, reader, *count, cell, thumbs, keys);
+            // Decode the focused screenshot ahead, so the viewer opens on it
+            // at once.
+            if let Some(focused) = grid.focused() {
+                loader.want(reader, &[focused]);
+                loader.receive();
+            }
+            command
+        };
+        thumbs.end_frame();
+        if let Some(command) = command {
+            self.run_library_command(ui.ctx(), command);
         }
+        self.delete_dialog(ui.ctx());
+    }
+
+    /// The folder, the capture buttons and the last capture, above the grid.
+    fn library_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Library folder:");
+            ui.monospace(self.settings.library_dir.display().to_string());
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Capture region").clicked() {
+                self.start_capture(ui.ctx(), CaptureKind::Region, true);
+            }
+            if ui.button("Capture window").clicked() {
+                self.start_capture(ui.ctx(), CaptureKind::Window, true);
+            }
+            if ui.button("Capture full screen").clicked() {
+                self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
+            }
+            if let Some(count) = self.library.count {
+                ui.separator();
+                ui.label(format!(
+                    "{} in the library.",
+                    screenshots(usize::try_from(count).unwrap_or(usize::MAX))
+                ));
+            }
+        });
         if let Some(last) = &self.last_capture {
             let (w, h) = last.capture.image.dimensions();
             let source = match (
@@ -815,20 +976,146 @@ impl PixelPouchApp {
                 }
             });
         }
-        ui.add_space(8.0);
-        let LibraryState {
-            reader: Some(reader),
-            count: Some(count),
-            grid,
-            thumbs,
-            ..
-        } = &mut self.library
-        else {
+        ui.add_space(4.0);
+    }
+
+    /// Carries out what was asked of screenshots in the grid or viewer.
+    fn run_library_command(&mut self, ctx: &egui::Context, command: Command) {
+        let Some(reader) = &self.library.reader else {
             return;
         };
-        thumbs.begin_frame();
-        grid.show(ui, reader, *count, thumbs);
-        thumbs.end_frame();
+        match command {
+            Command::View(id) => {
+                self.library.grid.select_only(id);
+                self.library.viewer = Viewer::open(&self.library.grid, id);
+            }
+            Command::OpenInEditor(screenshot) => {
+                self.editor_target = Some(screenshot);
+                self.section = Section::Editor;
+            }
+            Command::Copy(items) => {
+                let result = if let [one] = items.as_slice() {
+                    // The image as it looks, annotations and all (#24).
+                    pixelpouch_library::thumbs::render_source(&reader.file_path(one))
+                        .map_err(|e| e.to_string())
+                        .and_then(|image| self.clipboard.copy_image(&image))
+                } else {
+                    let files: Vec<_> = items.iter().map(|s| reader.file_path(s)).collect();
+                    self.clipboard.copy_files(&files)
+                };
+                self.library.notice = Some(match result {
+                    Ok(()) if items.len() == 1 => Notice::new("Copied the image.", false),
+                    Ok(()) => Notice::new(
+                        format!("Copied {} as files.", screenshots(items.len())),
+                        false,
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not copy");
+                        Notice::new(format!("Could not copy: {e}"), true)
+                    }
+                });
+            }
+            Command::Reveal(items) => {
+                library_actions::reveal(items.iter().map(|s| reader.file_path(s)).collect());
+            }
+            Command::Delete(items) => self.library.pending_delete = Some(items),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Asks before deleting, and deletes.
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(items) = &self.library.pending_delete else {
+            return;
+        };
+        let n = items.len();
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(egui::Id::unique("delete-screenshots")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading(if n == 1 {
+                "Delete this screenshot?".to_owned()
+            } else {
+                format!("Delete {n} screenshots?")
+            });
+            ui.add_space(4.0);
+            ui.label("The files are deleted from the library folder. This can't be undone.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    confirmed = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                confirmed = true;
+            }
+        });
+        if modal.should_close() {
+            cancelled = true;
+        }
+        if confirmed {
+            let items = self.library.pending_delete.take().unwrap_or_default();
+            self.delete_screenshots(&items);
+        } else if cancelled {
+            self.library.pending_delete = None;
+        }
+    }
+
+    fn delete_screenshots(&mut self, items: &[Screenshot]) {
+        let Some(reader) = &self.library.reader else {
+            return;
+        };
+        // The selection moves to what takes the first one's place.
+        let first = items
+            .iter()
+            .filter_map(|s| self.library.grid.index_of(s.id))
+            .min();
+        let mut gone = Vec::new();
+        let mut errors = Vec::new();
+        for s in items {
+            match reader.delete(s.id) {
+                Ok(()) => gone.push(s.id),
+                Err(e) => {
+                    tracing::warn!(error = %e, id = s.id, "could not delete");
+                    errors.push(e.to_string());
+                }
+            }
+        }
+        self.library.grid.forget(&gone);
+        self.library.refresh();
+        if let (Some(index), Some(count), Some(reader)) =
+            (first, self.library.count, &self.library.reader)
+        {
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            let grid = &mut self.library.grid;
+            if let Some(id) = grid
+                .get(reader, index.min(count.saturating_sub(1)))
+                .map(|s| s.id)
+            {
+                grid.select_only(id);
+            }
+        }
+        self.library.notice = Some(if let Some(first) = errors.first() {
+            Notice::new(
+                format!("Could not delete {}: {first}", screenshots(errors.len())),
+                true,
+            )
+        } else {
+            Notice::new(format!("Deleted {}.", screenshots(gone.len())), false)
+        });
+    }
+
+    fn editor_ui(&self, ui: &mut egui::Ui) {
+        ui.label("Coming soon.");
+        if let Some(target) = &self.editor_target {
+            ui.weak(format!(
+                "{} will open here once the editor is built.",
+                target.path
+            ));
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -906,9 +1193,7 @@ impl eframe::App for PixelPouchApp {
             ui.heading(self.section.label());
             match self.section {
                 Section::Library => self.library_ui(ui),
-                Section::Editor => {
-                    ui.label("Coming soon.");
-                }
+                Section::Editor => self.editor_ui(ui),
                 Section::Settings => self.settings_ui(ui),
             }
         });

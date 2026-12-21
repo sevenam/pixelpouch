@@ -3228,6 +3228,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "interprocess",
+ "jiff",
  "pixelpouch-capture",
  "pixelpouch-core",
  "pixelpouch-editor",

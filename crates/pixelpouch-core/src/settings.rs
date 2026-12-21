@@ -109,6 +109,37 @@ impl Default for CaptureOptions {
     }
 }
 
+/// How the library is browsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryView {
+    /// Width of a grid thumbnail, in points; see [`LibraryView::THUMBNAIL_SIZES`].
+    pub thumbnail_size: u32,
+    /// The image viewer shows its details panel.
+    pub show_details: bool,
+}
+
+impl LibraryView {
+    /// The range the thumbnail size can be set in.
+    pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<u32> = 96..=384;
+
+    /// The thumbnail size, brought into [`LibraryView::THUMBNAIL_SIZES`].
+    #[must_use]
+    pub fn thumbnail_size(&self) -> u32 {
+        self.thumbnail_size
+            .clamp(*Self::THUMBNAIL_SIZES.start(), *Self::THUMBNAIL_SIZES.end())
+    }
+}
+
+impl Default for LibraryView {
+    fn default() -> Self {
+        Self {
+            thumbnail_size: 176,
+            show_details: true,
+        }
+    }
+}
+
 /// All user settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -125,6 +156,8 @@ pub struct Settings {
     pub start_with_os: bool,
     /// Capture behaviour.
     pub capture: CaptureOptions,
+    /// Library browsing.
+    pub library: LibraryView,
 }
 
 impl Default for Settings {
@@ -136,6 +169,7 @@ impl Default for Settings {
             hotkeys: Hotkeys::default(),
             start_with_os: false,
             capture: CaptureOptions::default(),
+            library: LibraryView::default(),
         }
     }
 }
@@ -296,6 +330,10 @@ mod tests {
                 open_editor: true,
                 confirm_on_release: true,
             },
+            library: LibraryView {
+                thumbnail_size: 240,
+                show_details: false,
+            },
             ..Settings::default()
         };
         store.save(&settings).expect("save");
@@ -339,6 +377,13 @@ mod tests {
     fn newer_version_is_tolerated() {
         let settings = Settings::from_toml("version = 99\nfuture_option = 1\n").expect("parse");
         assert_eq!(settings.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn thumbnail_size_is_kept_in_range() {
+        let settings = Settings::from_toml("[library]\nthumbnail_size = 5000\n").expect("parse");
+        assert_eq!(settings.library.thumbnail_size(), 384);
+        assert!(settings.library.show_details);
     }
 
     #[test]
