@@ -109,6 +109,99 @@ impl Default for CaptureOptions {
     }
 }
 
+/// What the library grid is ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    /// When the screenshot was taken (default).
+    #[default]
+    Captured,
+    /// The application it was taken from.
+    SourceApp,
+    /// When it was last edited; one never edited counts as edited when it
+    /// was taken.
+    Edited,
+    /// Its file name.
+    Name,
+    /// The size of its file.
+    FileSize,
+    // Category comes with categories and tags (#15).
+}
+
+impl SortBy {
+    /// All orders, in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Captured,
+        Self::SourceApp,
+        Self::Edited,
+        Self::Name,
+        Self::FileSize,
+    ];
+
+    /// Human-readable label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Captured => "Date taken",
+            Self::SourceApp => "Source app",
+            Self::Edited => "Last edited",
+            Self::Name => "Name",
+            Self::FileSize => "File size",
+        }
+    }
+
+    /// The direction this order is usually wanted in: newest and largest
+    /// first, names A to Z.
+    #[must_use]
+    pub fn descending_by_default(self) -> bool {
+        matches!(self, Self::Captured | Self::Edited | Self::FileSize)
+    }
+}
+
+/// How the library grid is split into groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    /// One run of screenshots, no headers (default).
+    #[default]
+    None,
+    /// The day it was taken, in the local time zone.
+    Day,
+    /// The month it was taken, in the local time zone.
+    Month,
+    /// The application it was taken from.
+    SourceApp,
+    // Category comes with categories and tags (#15).
+}
+
+impl GroupBy {
+    /// All groupings, in display order.
+    pub const ALL: [Self; 4] = [Self::None, Self::Day, Self::Month, Self::SourceApp];
+
+    /// Human-readable label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Day => "Day",
+            Self::Month => "Month",
+            Self::SourceApp => "Source app",
+        }
+    }
+}
+
+/// Reads a value, or its default if it isn't one this build knows (an
+/// order added by a newer PixelPouch), rather than calling the whole file
+/// corrupt.
+fn known_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
 /// How the library is browsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -117,6 +210,14 @@ pub struct LibraryView {
     pub thumbnail_size: u32,
     /// The image viewer shows its details panel.
     pub show_details: bool,
+    /// What the grid is ordered by.
+    #[serde(deserialize_with = "known_or_default")]
+    pub sort: SortBy,
+    /// Largest, newest or Z first.
+    pub descending: bool,
+    /// How the grid is grouped.
+    #[serde(deserialize_with = "known_or_default")]
+    pub group: GroupBy,
 }
 
 impl LibraryView {
@@ -136,6 +237,9 @@ impl Default for LibraryView {
         Self {
             thumbnail_size: 176,
             show_details: true,
+            sort: SortBy::default(),
+            descending: true,
+            group: GroupBy::default(),
         }
     }
 }
@@ -333,6 +437,9 @@ mod tests {
             library: LibraryView {
                 thumbnail_size: 240,
                 show_details: false,
+                sort: SortBy::FileSize,
+                descending: false,
+                group: GroupBy::Month,
             },
             ..Settings::default()
         };
@@ -384,6 +491,22 @@ mod tests {
         let settings = Settings::from_toml("[library]\nthumbnail_size = 5000\n").expect("parse");
         assert_eq!(settings.library.thumbnail_size(), 384);
         assert!(settings.library.show_details);
+    }
+
+    #[test]
+    fn unknown_sort_and_group_fall_back_to_defaults() {
+        let settings = Settings::from_toml(
+            "start_with_os = true\n[library]\nsort = \"category\"\ngroup = 7\ndescending = false\n",
+        )
+        .expect("parse");
+        assert!(settings.start_with_os, "the rest of the file is kept");
+        assert_eq!(settings.library.sort, SortBy::Captured);
+        assert_eq!(settings.library.group, GroupBy::None);
+        assert!(!settings.library.descending);
+        let settings = Settings::from_toml("[library]\nsort = \"source_app\"\ngroup = \"day\"\n")
+            .expect("parse");
+        assert_eq!(settings.library.sort, SortBy::SourceApp);
+        assert_eq!(settings.library.group, GroupBy::Day);
     }
 
     #[test]

@@ -37,6 +37,23 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX screenshots_by_time ON screenshots (captured_at DESC, id DESC);
     CREATE INDEX screenshots_by_hash ON screenshots (content_hash);
     ",
+    // 2: the other orders the library can be browsed in (#14). Each index
+    // ends in the columns that break ties, so an order and its reverse are
+    // both one index scan. `name` is the file name, the part of the path
+    // after the last '/'; it is stored because working it out in SQL is
+    // slow, and grouped orders need it for every row.
+    "
+    ALTER TABLE screenshots ADD COLUMN name TEXT NOT NULL DEFAULT '';
+    UPDATE screenshots SET name = substr(path, length(rtrim(path, replace(path, '/', ''))) + 1);
+    CREATE INDEX screenshots_by_app
+        ON screenshots (source_app COLLATE NOCASE, captured_at, id);
+    CREATE INDEX screenshots_by_edit
+        ON screenshots (coalesce(edited_at, captured_at), id);
+    CREATE INDEX screenshots_by_name ON screenshots (name COLLATE NOCASE, id);
+    CREATE INDEX screenshots_by_size ON screenshots (file_size, id);
+    -- Favourites are few, so the filter reads them alone and sorts them.
+    CREATE INDEX screenshots_favourites ON screenshots (favourite);
+    ",
 ];
 
 /// The schema version this build creates and understands.
@@ -132,6 +149,30 @@ mod tests {
             .query_row("SELECT x FROM a", [], |r| r.get(0))
             .expect("kept data");
         assert_eq!(x, 7);
+    }
+
+    #[test]
+    fn file_names_are_filled_in_for_an_older_library() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_to(&mut conn, &MIGRATIONS[..1]).expect("v1");
+        for path in ["2026/01/2026-01-02_10-00-00_Code.png", "loose.png"] {
+            conn.execute(
+                "INSERT INTO screenshots (path, captured_at, width, height, file_size, \
+                 capture_mode, content_hash) VALUES (?1, 0, 1, 1, 1, 'region', ?1)",
+                [path],
+            )
+            .expect("insert");
+        }
+        migrate(&mut conn).expect("migrate");
+        let mut stmt = conn
+            .prepare("SELECT name FROM screenshots ORDER BY id")
+            .expect("prepare");
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(names, ["2026-01-02_10-00-00_Code.png", "loose.png"]);
     }
 
     #[test]

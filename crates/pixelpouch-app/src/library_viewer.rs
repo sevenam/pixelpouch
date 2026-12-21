@@ -17,7 +17,7 @@ use eframe::egui;
 use pixelpouch_library::{Library, Screenshot, thumbs};
 
 use crate::library_actions::{self, Command};
-use crate::library_grid::Grid;
+use crate::library_grid::{self, Grid};
 use crate::thumbnails::Thumbnails;
 
 /// Zoom limits, as a multiple of the image's own size.
@@ -308,7 +308,6 @@ struct Input {
 pub struct Browse<'a> {
     pub grid: &'a mut Grid,
     pub library: &'a Library,
-    pub count: u64,
     pub thumbs: &'a mut Thumbnails,
     pub loader: &'a mut Loader,
 }
@@ -323,7 +322,7 @@ pub enum ViewerAction {
 /// The viewer, open on one screenshot.
 pub struct Viewer {
     current: Screenshot,
-    /// Where `current` is in the grid, newest first.
+    /// Where `current` is in the grid's order.
     index: usize,
     zoom: Zoom,
     /// When the screenshot shown was asked for, until it is on screen.
@@ -359,14 +358,14 @@ impl Viewer {
         if count == 0 {
             return false;
         }
-        let id = self.current.id;
-        if grid.get(library, self.index).is_some_and(|s| s.id == id) {
-            return true;
-        }
-        // A few new captures push it down.
-        grid.ensure(library, self.index + 8);
-        if let Some(index) = grid.index_of(id) {
+        if let Some(index) = grid.index_of(self.current.id) {
             self.index = index;
+            // Changes such as a star come with the reread grid.
+            if let Some(s) = grid.get(library, index)
+                && *s != self.current
+            {
+                self.current = s.clone();
+            }
             return true;
         }
         // Deleted: show what is now in its place.
@@ -406,11 +405,10 @@ impl Viewer {
         let Browse {
             grid,
             library,
-            count,
             thumbs,
             loader,
         } = library;
-        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let count = grid.len(library);
         if !self.sync(grid, library, count) {
             return Some(ViewerAction::Close);
         }
@@ -460,7 +458,7 @@ impl Viewer {
             ui.separator();
             if ui
                 .add_enabled(self.index > 0, egui::Button::new("‹"))
-                .on_hover_text("Newer (Left arrow)")
+                .on_hover_text("Previous (Left arrow)")
                 .clicked()
             {
                 input.target = Some(self.index - 1);
@@ -468,7 +466,7 @@ impl Viewer {
             ui.label(format!("{} of {count}", self.index + 1));
             if ui
                 .add_enabled(self.index + 1 < count, egui::Button::new("›"))
-                .on_hover_text("Older (Right arrow)")
+                .on_hover_text("Next (Right arrow)")
                 .clicked()
             {
                 input.target = Some(self.index + 1);
@@ -491,6 +489,12 @@ impl Viewer {
                 self.zoom = Zoom::ACTUAL;
             }
             ui.separator();
+            if star_button(ui, self.current.favourite).clicked() {
+                input.action = Some(ViewerAction::Command(Command::Favourite(
+                    vec![self.current.clone()],
+                    !self.current.favourite,
+                )));
+            }
             ui.toggle_value(show_details, "Details")
                 .on_hover_text("Show the details panel (I)");
         });
@@ -545,6 +549,12 @@ impl Viewer {
         }
         if pressed(Key::Delete) {
             input.action = Some(ViewerAction::Command(Command::Delete(current())));
+        }
+        if pressed(Key::F) {
+            input.action = Some(ViewerAction::Command(Command::Favourite(
+                current(),
+                !self.current.favourite,
+            )));
         }
     }
 
@@ -722,6 +732,33 @@ impl Viewer {
     }
 }
 
+/// A button with a star, gold when `favourite`.
+fn star_button(ui: &mut egui::Ui, favourite: bool) -> egui::Response {
+    let size = egui::vec2(ui.spacing().interact_size.y, ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact(&response);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    let star = rect.shrink(3.0);
+    if favourite {
+        library_grid::paint_star(
+            ui.painter(),
+            star,
+            Some(library_grid::STAR_COLOR),
+            egui::Stroke::NONE,
+        );
+    } else {
+        library_grid::paint_star(ui.painter(), star, None, visuals.fg_stroke);
+    }
+    response.on_hover_text(if favourite {
+        "Remove from favourites (F)"
+    } else {
+        "Add to favourites (F)"
+    })
+}
+
 /// The details panel: when, where from, how big.
 fn details(ui: &mut egui::Ui, s: &Screenshot) -> Option<ViewerAction> {
     let mut action = None;
@@ -752,6 +789,7 @@ fn details(ui: &mut egui::Ui, s: &Screenshot) -> Option<ViewerAction> {
                     pixelpouch_library::CaptureMode::FullScreen => "Full screen",
                 },
             );
+            row(ui, "Favourite", if s.favourite { "Yes" } else { "No" });
             if let Some(edited) = s.edited_at {
                 row(ui, "Edited", &format_time(edited));
             }
