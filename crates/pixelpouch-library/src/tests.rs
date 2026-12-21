@@ -227,6 +227,21 @@ fn delete_removes_file_and_entry() {
 }
 
 #[test]
+fn delete_removes_the_thumbnail_with_the_last_copy() {
+    let (_dir, lib) = library();
+    let c = capture(1_790_000_000, None);
+    let a = lib.save(&c, ImageFormat::Png).expect("a");
+    let b = lib.save(&c, ImageFormat::Png).expect("b");
+    assert_eq!(a.content_hash, b.content_hash, "identical files");
+    let key = thumbs::ThumbKey::of(&a);
+    lib.thumbs().store(&key, &c.image).expect("thumb");
+    lib.delete(a.id).expect("delete a");
+    assert!(lib.thumbs().load(&key).is_some(), "still used by b");
+    lib.delete(b.id).expect("delete b");
+    assert!(lib.thumbs().load(&key).is_none());
+}
+
+#[test]
 fn delete_tolerates_a_missing_file() {
     let (_dir, lib) = library();
     let s = lib
@@ -336,6 +351,17 @@ fn writer_saves_in_the_background_in_order() {
     );
     let lib = Library::open(dir.path()).expect("open");
     assert_eq!(lib.count().expect("count"), 3);
+    for r in results.iter() {
+        let thumb = r.thumbnail.as_ref().expect("thumbnail");
+        assert_eq!(thumb.dimensions(), (8, 5), "small captures keep their size");
+        let saved = r.result.as_ref().expect("saved");
+        let cached = lib.thumbs().load(&thumbs::ThumbKey::of(saved));
+        assert_eq!(
+            cached.map(|t| t.dimensions()),
+            Some((8, 5)),
+            "thumbnail cached on capture"
+        );
+    }
 }
 
 #[test]

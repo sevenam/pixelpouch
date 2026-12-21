@@ -8,10 +8,13 @@
 //! the files (and, once #18 lands, their sidecars), so it can be rebuilt.
 //!
 //! [`Library`] is the synchronous API. [`Writer`] runs saves on a
-//! background thread so a capture never blocks the UI.
+//! background thread so a capture never blocks the UI. [`thumbs`] keeps a
+//! cache of thumbnails under `.pixelpouch/thumbs`, made on capture and on
+//! demand.
 
 pub mod layout;
 mod schema;
+pub mod thumbs;
 mod writer;
 
 use std::path::{Path, PathBuf};
@@ -247,6 +250,12 @@ impl Library {
         &self.root
     }
 
+    /// The library's thumbnail cache.
+    #[must_use]
+    pub fn thumbs(&self) -> thumbs::ThumbCache {
+        thumbs::ThumbCache::new(&self.root)
+    }
+
     /// Absolute path of a screenshot's file.
     #[must_use]
     pub fn file_path(&self, screenshot: &Record) -> PathBuf {
@@ -452,6 +461,19 @@ impl Library {
         self.conn
             .execute("DELETE FROM screenshots WHERE id = ?1", [id])
             .map_err(db_err)?;
+        // Identical files share a thumbnail, so it goes with the last one.
+        let shared: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM screenshots WHERE content_hash = ?1)",
+                [&screenshot.content_hash],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !shared && let Err(e) = self.thumbs().remove(&screenshot.content_hash) {
+            // Only space is lost; the thumbnail is never shown again.
+            tracing::warn!(error = %e, id, "could not remove thumbnail");
+        }
         Ok(())
     }
 

@@ -34,5 +34,8 @@ ashpd = { workspace = true, features = ["global_shortcuts"] }
 pollster.workspace = true
 futures-util.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

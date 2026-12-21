@@ -14,8 +14,10 @@ use crate::clipboard::Clipboard;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
+use crate::library_grid::Grid;
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
+use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
 use crate::{autostart, settings_ui::SystemStatus};
 
@@ -121,23 +123,14 @@ fn portal_capture(kind: CaptureKind) -> pixelpouch_core::Result<PortalOutcome> {
 }
 
 /// The most recent capture, and whether it made it into the library.
+#[derive(Debug)]
 struct LastCapture {
     capture: NewCapture,
     saved: Result<Screenshot, String>,
-    texture: Option<egui::TextureHandle>,
 }
 
-impl std::fmt::Debug for LastCapture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LastCapture")
-            .field("capture", &self.capture)
-            .field("saved", &self.saved)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The open library: a background writer for new captures, and a
-/// connection of its own on the UI thread for reading.
+/// The open library: a background writer for new captures, a connection
+/// of its own on the UI thread for reading, and the grid's thumbnails.
 #[derive(Debug)]
 struct LibraryState {
     writer: Option<Writer>,
@@ -145,10 +138,12 @@ struct LibraryState {
     /// Why the library could not be opened.
     error: Option<String>,
     count: Option<u64>,
+    grid: Grid,
+    thumbs: Thumbnails,
 }
 
 impl LibraryState {
-    fn open(root: &Path, sender: &EventSender) -> Self {
+    fn open(ctx: &egui::Context, root: &Path, sender: &EventSender) -> Self {
         let mut errors = Vec::new();
         let reader = Library::open(root)
             .inspect_err(|e| {
@@ -170,12 +165,15 @@ impl LibraryState {
             reader,
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             count: None,
+            grid: Grid::default(),
+            thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
         };
         state.refresh();
         state
     }
 
     fn refresh(&mut self) {
+        self.grid.reset();
         self.count = self.reader.as_ref().and_then(|r| {
             r.count()
                 .inspect_err(|e| tracing::warn!(error = %e, "could not count the library"))
@@ -342,7 +340,7 @@ impl PixelPouchApp {
             }
         }
 
-        let library = LibraryState::open(&settings.library_dir, &sender);
+        let library = LibraryState::open(ctx, &settings.library_dir, &sender);
 
         Self {
             section: Section::default(),
@@ -700,6 +698,9 @@ impl PixelPouchApp {
     /// The writer finished a save.
     fn capture_saved(&mut self, ctx: &egui::Context, saved: SaveResult) {
         tracing::debug!(elapsed = ?saved.elapsed, "save reported");
+        if let (Ok(screenshot), Some(thumbnail)) = (&saved.result, &saved.thumbnail) {
+            self.library.thumbs.insert_image(ctx, screenshot, thumbnail);
+        }
         let failed =
             self.capture_saved_result(saved.capture, saved.result.map_err(|e| e.to_string()));
         if failed {
@@ -723,23 +724,19 @@ impl PixelPouchApp {
             self.library.refresh();
             false
         };
-        self.last_capture = Some(LastCapture {
-            capture,
-            saved,
-            texture: None,
-        });
+        self.last_capture = Some(LastCapture { capture, saved });
         failed
     }
 
     /// Persists settings if they changed and applies side effects of the change.
-    fn apply_changes(&mut self) {
+    fn apply_changes(&mut self, ctx: &egui::Context) {
         if self.settings == self.saved {
             return;
         }
         if self.settings.library_dir != self.saved.library_dir {
             tracing::info!(library = %self.settings.library_dir.display(), "library location changed");
             // Saves still queued for the old library finish first.
-            self.library = LibraryState::open(&self.settings.library_dir, &self.sender);
+            self.library = LibraryState::open(ctx, &self.settings.library_dir, &self.sender);
         }
         self.hotkeys.apply(&self.settings.hotkeys);
         if self.settings.start_with_os != self.saved.start_with_os {
@@ -796,43 +793,42 @@ impl PixelPouchApp {
                 n => format!("{n} screenshots in the library."),
             });
         }
+        if let Some(last) = &self.last_capture {
+            let (w, h) = last.capture.image.dimensions();
+            let source = match (
+                last.capture.source_app.as_deref(),
+                last.capture.window_title.as_deref(),
+            ) {
+                (Some(app), Some(title)) => format!("{app} — {title}, "),
+                (Some(one), None) | (None, Some(one)) => format!("{one}, "),
+                (None, None) => String::new(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(format!("Last capture: {source}{w} × {h} px."));
+                match &last.saved {
+                    Ok(saved) => {
+                        ui.weak(format!("Saved as {}", saved.path));
+                    }
+                    Err(_) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Not saved.");
+                    }
+                }
+            });
+        }
         ui.add_space(8.0);
-        let Some(last) = &mut self.last_capture else {
+        let LibraryState {
+            reader: Some(reader),
+            count: Some(count),
+            grid,
+            thumbs,
+            ..
+        } = &mut self.library
+        else {
             return;
         };
-        let (w, h) = last.capture.image.dimensions();
-        let source = match (
-            last.capture.source_app.as_deref(),
-            last.capture.window_title.as_deref(),
-        ) {
-            (Some(app), Some(title)) => format!("{app} — {title}, "),
-            (Some(one), None) | (None, Some(one)) => format!("{one}, "),
-            (None, None) => String::new(),
-        };
-        ui.label(format!("Last capture: {source}{w} × {h} px"));
-        match &last.saved {
-            Ok(saved) => {
-                ui.weak(format!("Saved as {}", saved.path));
-            }
-            Err(_) => {
-                ui.colored_label(ui.visuals().warn_fg_color, "Not saved.");
-            }
-        }
-        let texture = last.texture.get_or_insert_with(|| {
-            let image = &last.capture.image;
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            );
-            ui.ctx()
-                .load_texture("last-capture", color, egui::TextureOptions::NEAREST)
-        });
-        egui::ScrollArea::both().show(ui, |ui| {
-            ui.add(egui::Image::new((
-                texture.id(),
-                texture.size_vec2() / ui.ctx().pixels_per_point(),
-            )));
-        });
+        thumbs.begin_frame();
+        grid.show(ui, reader, *count, thumbs);
+        thumbs.end_frame();
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -917,6 +913,6 @@ impl eframe::App for PixelPouchApp {
             }
         });
 
-        self.apply_changes();
+        self.apply_changes(ui.ctx());
     }
 }

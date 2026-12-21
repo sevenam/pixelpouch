@@ -27,6 +27,7 @@ tracing = "0.1"
 image = { version = "0.25", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1"
+fast_image_resize = { version = "6", default-features = false, features = ["std", "image"] }
 jiff = "1"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
