@@ -6,12 +6,15 @@
 //! reordered at once. The screenshots themselves are read a screenful at a
 //! time with [`Library::get_many`].
 
-use rusqlite::types::ValueRef;
+use rusqlite::types::{Value, ValueRef};
 
-use crate::{COLUMNS, GroupBy, Library, Result, Screenshot, SortBy, db_err, screenshot_from_row};
+use crate::search::RELEVANCE;
+use crate::{
+    COLUMNS, GroupBy, Library, Result, Screenshot, Search, SortBy, db_err, screenshot_from_row,
+};
 
 /// Which screenshots to show, and in what order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewQuery {
     pub sort: SortBy,
     /// Newest, largest or Z first; this reverses the whole order, ties too.
@@ -23,6 +26,11 @@ pub struct ViewQuery {
     pub category: Option<CategoryFilter>,
     /// Only those with this tag.
     pub tag: Option<i64>,
+    /// Only those this finds.
+    pub search: Search,
+    /// When searching for words, best match first, then newest, instead of
+    /// by `sort`.
+    pub by_relevance: bool,
 }
 
 /// Which category a view shows.
@@ -43,6 +51,8 @@ impl Default for ViewQuery {
             favourites_only: false,
             category: None,
             tag: None,
+            search: Search::default(),
+            by_relevance: false,
         }
     }
 }
@@ -80,11 +90,22 @@ fn direction(descending: bool) -> &'static str {
 }
 
 /// The `SELECT` for a view: the id and the group key of each screenshot.
-fn order_sql(q: ViewQuery) -> String {
-    let dir = direction(q.descending);
+/// Its parameters come with it.
+fn order_sql(library: &Library, q: &ViewQuery) -> Result<(String, Vec<Value>)> {
+    let words = q.search.fts_query();
+    let (by_relevance, sort, descending) = match &words {
+        // Every match is as good, so they are newest first; not ranking
+        // them keeps a search that finds nearly everything fast.
+        Some(w) if q.by_relevance && library.is_common(w)? => (false, SortBy::Captured, true),
+        Some(_) if q.by_relevance => (true, q.sort, q.descending),
+        _ => (false, q.sort, q.descending),
+    };
+    let sorted_by = |by| !by_relevance && sort == by;
+    let dir = direction(descending);
     // Every term of the sort, ties included, goes the same way, so an
     // index on those terms serves both directions.
-    let sort = match q.sort {
+    let sort = match sort {
+        _ if by_relevance => format!("{RELEVANCE}, captured_at DESC, id DESC"),
         SortBy::Captured => format!("captured_at {dir}, id {dir}"),
         SortBy::SourceApp => {
             format!("source_app COLLATE NOCASE {dir}, captured_at {dir}, id {dir}")
@@ -103,20 +124,36 @@ fn order_sql(q: ViewQuery) -> String {
         GroupBy::None => ("NULL", None),
         GroupBy::Day | GroupBy::Month => {
             let key = if q.group == GroupBy::Day { DAY } else { MONTH };
-            let order = (q.sort != SortBy::Captured).then(|| format!("{key} DESC"));
+            let order = (!sorted_by(SortBy::Captured)).then(|| format!("{key} DESC"));
             (key, order)
         }
         GroupBy::SourceApp => (
             "source_app",
-            (q.sort != SortBy::SourceApp).then(|| "source_app COLLATE NOCASE ASC".to_owned()),
+            (!sorted_by(SortBy::SourceApp)).then(|| "source_app COLLATE NOCASE ASC".to_owned()),
         ),
         GroupBy::Category => (
             CATEGORY,
-            (q.sort != SortBy::Category).then(|| format!("{CATEGORY} COLLATE NOCASE ASC")),
+            (!sorted_by(SortBy::Category)).then(|| format!("{CATEGORY} COLLATE NOCASE ASC")),
         ),
     };
-    // Ids are numbers, so they can go in the SQL as they are.
+    let mut params = Vec::new();
     let mut conditions = Vec::new();
+    let mut from = "screenshots";
+    if let Some(words) = words {
+        params.push(Value::Text(words));
+        if by_relevance {
+            // CROSS JOIN: read the matches, then look each one up.
+            from = "screenshot_search CROSS JOIN screenshots ON id = screenshot_search.rowid";
+            conditions.push("screenshot_search MATCH ?".to_owned());
+        } else {
+            conditions.push(
+                "id IN (SELECT rowid FROM screenshot_search WHERE screenshot_search MATCH ?)"
+                    .to_owned(),
+            );
+        }
+    }
+    conditions.extend(q.search.conditions(library, &mut params)?);
+    // Ids are numbers, so they can go in the SQL as they are.
     if q.favourites_only {
         conditions.push("favourite = 1".to_owned());
     }
@@ -139,17 +176,18 @@ fn order_sql(q: ViewQuery) -> String {
         Some(group) => format!("{group}, {sort}"),
         None => sort,
     };
-    format!("SELECT id, {key} FROM screenshots {filter} ORDER BY {order}")
+    let sql = format!("SELECT id, {key} FROM {from} {filter} ORDER BY {order}");
+    Ok((sql, params))
 }
 
 impl Library {
     /// Every screenshot in the view, in order, with its groups.
     pub fn order(&self, query: &ViewQuery) -> Result<Order> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(&order_sql(*query))
+        let (sql, params) = order_sql(self, query)?;
+        let mut stmt = self.conn.prepare_cached(&sql).map_err(db_err)?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(params))
             .map_err(db_err)?;
-        let mut rows = stmt.query([]).map_err(db_err)?;
         let grouped = query.group != GroupBy::None;
         let mut order = Order::default();
         while let Some(row) = rows.next().map_err(db_err)? {
@@ -225,12 +263,15 @@ impl Library {
     /// SQLite's plan for a view's query, for tests and benchmarks.
     #[doc(hidden)]
     pub fn explain_order_query(&self, query: &ViewQuery) -> Result<String> {
+        let (sql, params) = order_sql(self, query)?;
         let mut stmt = self
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", order_sql(*query)))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(3))
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                r.get::<_, String>(3)
+            })
             .map_err(db_err)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_err)?;

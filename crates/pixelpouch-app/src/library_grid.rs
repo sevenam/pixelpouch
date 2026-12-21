@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
-use pixelpouch_library::{GroupBy, Library, Order, Screenshot, ViewQuery};
+use pixelpouch_library::{GroupBy, Library, Order, Screenshot, Search, ViewQuery};
 
 use crate::library_actions::{self, Command};
 use crate::library_labels::{self, Dragged, Labels};
@@ -234,7 +234,7 @@ struct Anchor {
 /// Where to scroll once a new order is laid out.
 #[derive(Debug, Clone, Copy)]
 enum Reanchor {
-    /// Nothing had the focus: start from the top.
+    /// Nothing had the focus, or it is a new search: start from the top.
     Top,
     /// Put the focused screenshot back where it was.
     Focus(Anchor),
@@ -269,7 +269,7 @@ pub struct Grid {
 impl Grid {
     /// Shows the library as `query` says. Changing it rereads the order,
     /// keeping the selection and the focused screenshot where it was on
-    /// screen.
+    /// screen; except for a new search, which starts from the top.
     pub fn set_view(&mut self, query: ViewQuery) {
         if query == self.query {
             return;
@@ -283,7 +283,9 @@ impl Grid {
             let y = layout.tops[row] - self.offset;
             (y + layout.cell_height > 0.0 && y < self.view_height).then_some(y)
         };
-        self.reanchor = Some(self.selection.focus.map_or(Reanchor::Top, |id| {
+        let focus = self.selection.focus;
+        let kept = focus.filter(|_| query.search == self.query.search);
+        self.reanchor = Some(kept.map_or(Reanchor::Top, |id| {
             Reanchor::Focus(Anchor {
                 id,
                 screen_y: screen_y(id),
@@ -291,6 +293,11 @@ impl Grid {
         }));
         self.query = query;
         self.reset();
+    }
+
+    /// The search the view is filtered by.
+    pub fn search(&self) -> &Search {
+        &self.query.search
     }
 
     /// Forgets what was read, for when the library changed. The selection
@@ -682,7 +689,9 @@ impl Grid {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 let filtered = self.query.category.is_some() || self.query.tag.is_some();
-                ui.weak(if filtered && self.query.favourites_only {
+                ui.weak(if !self.query.search.is_empty() {
+                    "Nothing matches this search."
+                } else if filtered && self.query.favourites_only {
                     "No favourites here."
                 } else if filtered {
                     "Nothing here yet. Drag screenshots onto the sidebar to put them here."
@@ -878,7 +887,7 @@ impl Grid {
 }
 
 /// Today in the local time zone.
-fn today() -> jiff::civil::Date {
+pub fn today() -> jiff::civil::Date {
     jiff::Timestamp::now()
         .to_zoned_datetime(jiff::tz::TimeZone::system())
         .date()

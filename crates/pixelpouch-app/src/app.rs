@@ -20,6 +20,7 @@ use crate::instance;
 use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
 use crate::library_labels::{Filter, LabelUi, Labels};
+use crate::library_search::SearchUi;
 use crate::library_viewer::{Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
@@ -153,6 +154,7 @@ struct LibraryState {
     favourites_only: bool,
     /// The category and tag picked in the sidebar; not kept either.
     filter: Filter,
+    search: SearchUi,
     labels: Labels,
     label_ui: LabelUi,
     thumbs: Thumbnails,
@@ -221,6 +223,7 @@ impl LibraryState {
             grid: Grid::default(),
             favourites_only: false,
             filter: Filter::default(),
+            search: SearchUi::default(),
             labels: Labels::default(),
             label_ui: LabelUi::default(),
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
@@ -267,22 +270,44 @@ fn direction_label(sort: SortBy, descending: bool) -> &'static str {
 }
 
 /// Sort, direction, grouping and the favourites filter, above the grid.
-/// Sort and grouping are settings, so they are kept between sessions.
-fn view_controls(ui: &mut egui::Ui, view: &mut LibraryView, favourites_only: &mut bool) {
+/// Sort and grouping are settings, so they are kept between sessions; a
+/// search for words is sorted by relevance until another order is picked.
+fn view_controls(
+    ui: &mut egui::Ui,
+    view: &mut LibraryView,
+    favourites_only: &mut bool,
+    search: &mut SearchUi,
+) {
     ui.label("Sort by");
     let before = view.sort;
+    let relevance = search.has_words() && search.by_relevance;
     egui::ComboBox::from_id_salt("library-sort")
-        .selected_text(view.sort.label())
+        .selected_text(if relevance {
+            "Relevance"
+        } else {
+            view.sort.label()
+        })
         .show_ui(ui, |ui| {
+            if search.has_words() && ui.selectable_label(relevance, "Relevance").clicked() {
+                search.by_relevance = true;
+            }
             for sort in SortBy::ALL {
-                ui.selectable_value(&mut view.sort, sort, sort.label());
+                let on = !relevance && view.sort == sort;
+                if ui.selectable_label(on, sort.label()).clicked() {
+                    view.sort = sort;
+                    if search.has_words() {
+                        search.by_relevance = false;
+                    }
+                }
             }
         });
     // A new order starts in the direction it is usually wanted in.
     if view.sort != before {
         view.descending = view.sort.descending_by_default();
     }
-    if ui
+    if relevance {
+        ui.weak("Best match first");
+    } else if ui
         .button(direction_label(view.sort, view.descending))
         .on_hover_text("Reverse the order")
         .clicked()
@@ -309,11 +334,12 @@ fn grid_toolbar(
     ui: &mut egui::Ui,
     view: &mut LibraryView,
     favourites_only: &mut bool,
-    selected: usize,
+    search: &mut SearchUi,
+    (found, selected): (usize, usize),
     notice: &mut Option<Notice>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        view_controls(ui, view, favourites_only);
+        view_controls(ui, view, favourites_only, search);
         ui.separator();
         let mut size = view.thumbnail_size();
         ui.label("Thumbnail size");
@@ -338,6 +364,10 @@ fn grid_toolbar(
         }
         view.thumbnail_size = size;
         view.thumbnail_size = view.thumbnail_size();
+        if !search.search().is_empty() {
+            ui.separator();
+            ui.label(format!("{found} found"));
+        }
         if selected > 0 {
             ui.separator();
             ui.label(format!("{selected} selected"));
@@ -1037,6 +1067,7 @@ impl PixelPouchApp {
             grid,
             favourites_only,
             filter,
+            search,
             labels,
             label_ui,
             thumbs,
@@ -1059,6 +1090,9 @@ impl PixelPouchApp {
                     command = label_ui.sidebar(ui, labels, count.unwrap_or_default(), filter);
                 });
         }
+        if viewer.is_none() {
+            search.show(ui, labels, reader, keys);
+        }
         grid.set_view(ViewQuery {
             sort: view.sort,
             descending: view.descending,
@@ -1066,6 +1100,8 @@ impl PixelPouchApp {
             favourites_only: *favourites_only,
             category: filter.category,
             tag: filter.tag,
+            search: search.search().clone(),
+            by_relevance: search.by_relevance,
         });
         thumbs.begin_frame();
         let command = if let Some(open) = viewer {
@@ -1088,8 +1124,8 @@ impl PixelPouchApp {
                 None => None,
             }
         } else {
-            let selected = grid.selected_count();
-            grid_toolbar(ui, view, favourites_only, selected, notice);
+            let counts = (grid.len(reader), grid.selected_count());
+            grid_toolbar(ui, view, favourites_only, search, counts, notice);
             ui.add_space(4.0);
             #[allow(clippy::cast_precision_loss)]
             let cell = view.thumbnail_size() as f32;

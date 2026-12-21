@@ -50,8 +50,8 @@ fn names(labels: &[Label]) -> Vec<(&str, u64)> {
     labels.iter().map(|l| (l.name.as_str(), l.count)).collect()
 }
 
-fn order(lib: &Library, query: ViewQuery) -> Vec<i64> {
-    lib.order(&query).expect("order").ids
+fn order(lib: &Library, query: &ViewQuery) -> Vec<i64> {
+    lib.order(query).expect("order").ids
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn rebuild(dir: &tempfile::TempDir, lib: Library) -> Library {
 }
 
 fn by_path(lib: &Library) -> Vec<(String, Option<String>, Vec<String>)> {
-    let ids = order(lib, ViewQuery::default());
+    let ids = order(lib, &ViewQuery::default());
     let labels = lib.labels(Kind::Category).expect("labels");
     let tag_names = lib.labels(Kind::Tag).expect("tags");
     let tags = lib.tags_of(&ids).expect("tags");
@@ -382,16 +382,16 @@ fn views_filter_sort_and_group_by_category_and_tag() {
         ..ViewQuery::default()
     };
     assert_eq!(
-        order(&lib, view(Some(CategoryFilter::Only(web)), None)),
+        order(&lib, &view(Some(CategoryFilter::Only(web)), None)),
         [4, 1]
     );
     assert_eq!(
-        order(&lib, view(Some(CategoryFilter::Uncategorised), None)),
+        order(&lib, &view(Some(CategoryFilter::Uncategorised), None)),
         [3]
     );
-    assert_eq!(order(&lib, view(None, Some(bug))), [4, 3, 2]);
+    assert_eq!(order(&lib, &view(None, Some(bug))), [4, 3, 2]);
     assert_eq!(
-        order(&lib, view(Some(CategoryFilter::Only(web)), Some(bug))),
+        order(&lib, &view(Some(CategoryFilter::Only(web)), Some(bug))),
         [4]
     );
 
@@ -401,7 +401,7 @@ fn views_filter_sort_and_group_by_category_and_tag() {
         descending: false,
         ..ViewQuery::default()
     };
-    assert_eq!(order(&lib, sorted), [3, 2, 1, 4]);
+    assert_eq!(order(&lib, &sorted), [3, 2, 1, 4]);
     let grouped = lib
         .order(&ViewQuery {
             group: GroupBy::Category,

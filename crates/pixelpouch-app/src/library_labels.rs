@@ -144,8 +144,20 @@ pub fn category_menu(
 /// A tag as a small coloured chip, with a × to take it off when
 /// `removable`. Returns whether the × was clicked.
 pub fn chip(ui: &mut egui::Ui, label: &Label, note: Option<&str>, removable: bool) -> bool {
-    let mut removed = false;
     let color = color32(label.color);
+    color_chip(ui, &label.name, label.name.as_str(), color, note, removable)
+}
+
+/// A chip that says `text`, which may be styled; `name` is the same, plain.
+pub fn color_chip(
+    ui: &mut egui::Ui,
+    name: &str,
+    text: impl Into<egui::WidgetText>,
+    color: egui::Color32,
+    note: Option<&str>,
+    removable: bool,
+) -> bool {
+    let mut removed = false;
     egui::Frame::new()
         .fill(color.gamma_multiply(0.25))
         .stroke(egui::Stroke::new(1.0, color))
@@ -154,14 +166,14 @@ pub fn chip(ui: &mut egui::Ui, label: &Label, note: Option<&str>, removable: boo
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.horizontal(|ui| {
-                ui.label(&label.name);
+                ui.label(text);
                 if let Some(note) = note {
                     ui.weak(note);
                 }
                 if removable
                     && ui
                         .add(egui::Button::new("×").frame(false).small())
-                        .on_hover_text(format!("Remove \"{}\"", label.name))
+                        .on_hover_text(format!("Remove \"{name}\""))
                         .clicked()
                 {
                     removed = true;
