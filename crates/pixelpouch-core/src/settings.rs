@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{APP_NAME, Error, Result};
 
 /// Current on-disk schema version. Bump when a change needs an explicit migration.
-pub const SETTINGS_VERSION: u32 = 1;
+pub const SETTINGS_VERSION: u32 = 2;
 
 const FILE_NAME: &str = "settings.toml";
 
@@ -93,8 +93,8 @@ pub struct CaptureOptions {
     pub copy_to_clipboard: bool,
     /// Open the capture in the editor after saving it.
     pub open_editor: bool,
-    /// Region capture: capture as soon as the mouse button is released,
-    /// instead of keeping the selection adjustable until Enter is pressed.
+    /// Region capture: capture as soon as the mouse button is released
+    /// (default), instead of keeping the selection adjustable until Enter is pressed.
     pub confirm_on_release: bool,
 }
 
@@ -104,7 +104,7 @@ impl Default for CaptureOptions {
             include_cursor: false,
             copy_to_clipboard: true,
             open_editor: false,
-            confirm_on_release: false,
+            confirm_on_release: true,
         }
     }
 }
@@ -312,7 +312,11 @@ impl Settings {
                 "settings file is from a newer PixelPouch; unknown fields are ignored"
             );
         }
-        // No migrations yet: version 1 is the first schema.
+        if self.version < 2 {
+            // Version 2 turned this on by default. Version 1 files always contain the old default,
+            // so `false` there doesn't mean the user chose it.
+            self.capture.confirm_on_release = true;
+        }
         self.version = SETTINGS_VERSION;
     }
 }
@@ -443,7 +447,7 @@ mod tests {
                 include_cursor: true,
                 copy_to_clipboard: false,
                 open_editor: true,
-                confirm_on_release: true,
+                confirm_on_release: false,
             },
             library: LibraryView {
                 thumbnail_size: 240,
@@ -489,6 +493,21 @@ mod tests {
         );
         assert_eq!(settings.hotkeys, Hotkeys::default());
         assert_eq!(settings.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn version_1_files_get_confirm_on_release_turned_on_once() {
+        let old = "version = 1\n[capture]\nopen_editor = true\nconfirm_on_release = false\n";
+        let mut settings = Settings::from_toml(old).expect("parse");
+        assert!(settings.capture.confirm_on_release);
+        assert!(settings.capture.open_editor, "other options are kept");
+        assert_eq!(settings.version, SETTINGS_VERSION);
+
+        // Turning it off afterwards sticks.
+        settings.capture.confirm_on_release = false;
+        let saved = settings.to_toml().expect("serialise");
+        let reloaded = Settings::from_toml(&saved).expect("parse");
+        assert!(!reloaded.capture.confirm_on_release);
     }
 
     #[test]
