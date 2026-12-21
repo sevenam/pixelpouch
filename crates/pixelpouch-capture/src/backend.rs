@@ -2,7 +2,7 @@
 
 use image::{RgbaImage, imageops};
 
-use crate::geometry::{MonitorId, MonitorInfo, Rect, WindowInfo};
+use crate::geometry::{MonitorId, MonitorInfo, Rect, Size, WindowInfo};
 use pixelpouch_core::{Error, Result};
 
 /// Options shared by all capture calls.
@@ -75,6 +75,31 @@ pub trait CaptureBackend {
     }
 }
 
+/// Size in pixels of the image [`compose`] produces for `rect`.
+pub(crate) fn output_size(monitors: &[MonitorInfo], rect: Rect) -> Size {
+    let pieces: Vec<(&MonitorInfo, Rect)> = monitors
+        .iter()
+        .filter_map(|m| m.bounds.intersection(&rect).map(|piece| (m, piece)))
+        .collect();
+    match pieces.as_slice() {
+        [] => Size::default(),
+        [(m, piece)] if *piece == rect => m
+            .desktop_to_pixels(piece)
+            .map_or_else(Size::default, |px| px.size()),
+        _ => {
+            let (dx, dy) = max_density(&pieces);
+            Size::new(scale_len(rect.width, dx), scale_len(rect.height, dy))
+        }
+    }
+}
+
+fn max_density(pieces: &[(&MonitorInfo, Rect)]) -> (f64, f64) {
+    pieces.iter().fold((0.0_f64, 0.0_f64), |(dx, dy), (m, _)| {
+        let (mx, my) = m.pixel_density();
+        (dx.max(mx), dy.max(my))
+    })
+}
+
 /// Assembles a capture of `rect` from per-monitor captures.
 pub(crate) fn compose(
     monitors: &[MonitorInfo],
@@ -89,10 +114,7 @@ pub(crate) fn compose(
         return Err(Error::RegionOutsideDesktop);
     }
 
-    let (dx, dy) = pieces.iter().fold((0.0_f64, 0.0_f64), |(dx, dy), (m, _)| {
-        let (mx, my) = m.pixel_density();
-        (dx.max(mx), dy.max(my))
-    });
+    let (dx, dy) = max_density(&pieces);
 
     // Fast path: the request lies within a single monitor.
     if let [(m, piece)] = pieces.as_slice()
@@ -159,7 +181,7 @@ fn scale_pos_end(offset: i32, len: u32, density: f64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::{Point, Size};
+    use crate::geometry::Point;
     use image::Rgba;
 
     /// A fake desktop where every pixel encodes its monitor id and its

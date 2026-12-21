@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod region_overlay;
 mod settings_ui;
 
 use anyhow::Context as _;

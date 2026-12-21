@@ -72,6 +72,13 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
         "Copy to clipboard after capture",
     );
     ui.checkbox(&mut capture.open_editor, "Open in editor after capture");
+    ui.checkbox(
+        &mut capture.confirm_on_release,
+        "Region capture: capture as soon as I release the mouse",
+    )
+    .on_hover_text(
+        "When off, the selection can still be moved and resized; press Enter or double-click to capture.",
+    );
 }
 
 fn hotkeys(ui: &mut egui::Ui, settings: &mut Settings) {

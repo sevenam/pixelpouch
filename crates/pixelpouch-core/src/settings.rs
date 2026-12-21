@@ -89,6 +89,9 @@ pub struct CaptureOptions {
     pub copy_to_clipboard: bool,
     /// Open the capture in the editor after saving it.
     pub open_editor: bool,
+    /// Region capture: capture as soon as the mouse button is released,
+    /// instead of keeping the selection adjustable until Enter is pressed.
+    pub confirm_on_release: bool,
 }
 
 impl Default for CaptureOptions {
@@ -97,6 +100,7 @@ impl Default for CaptureOptions {
             include_cursor: false,
             copy_to_clipboard: true,
             open_editor: false,
+            confirm_on_release: false,
         }
     }
 }
@@ -286,6 +290,7 @@ mod tests {
                 include_cursor: true,
                 copy_to_clipboard: false,
                 open_editor: true,
+                confirm_on_release: true,
             },
             ..Settings::default()
         };
