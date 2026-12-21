@@ -15,6 +15,7 @@
 pub mod layout;
 mod schema;
 pub mod thumbs;
+mod view;
 mod writer;
 
 use std::path::{Path, PathBuf};
@@ -25,8 +26,10 @@ use pixelpouch_core::settings::ImageFormat;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub use image;
+pub use pixelpouch_core::settings::{GroupBy, SortBy};
 pub use pixelpouch_core::{Error, Result};
 pub use schema::SCHEMA_VERSION;
+pub use view::{Group, Order, ViewQuery};
 pub use writer::{SaveResult, Writer};
 
 /// Folder inside the library root that holds the index.
@@ -343,8 +346,9 @@ impl Library {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO screenshots (path, captured_at, width, height, file_size, \
-                 source_app, window_title, capture_mode, content_hash, favourite, edited_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 source_app, window_title, capture_mode, content_hash, favourite, edited_at, \
+                 name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )
             .map_err(db_err)?;
         stmt.execute(params![
@@ -359,6 +363,7 @@ impl Library {
             r.content_hash,
             r.favourite,
             r.edited_at.map(to_millis),
+            r.path.rsplit('/').next().unwrap_or_default(),
         ])
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())

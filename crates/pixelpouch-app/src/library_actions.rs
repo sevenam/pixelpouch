@@ -18,6 +18,8 @@ pub enum Command {
     Reveal(Vec<Screenshot>),
     /// Asks for confirmation first.
     Delete(Vec<Screenshot>),
+    /// Star (`true`) or unstar them.
+    Favourite(Vec<Screenshot>, bool),
 }
 
 /// An entry of the context menu.
@@ -27,6 +29,7 @@ pub enum MenuItem {
     Editor,
     Copy,
     Reveal,
+    Favourite,
     Delete,
 }
 
@@ -40,12 +43,15 @@ impl MenuItem {
             Self::Copy => Command::Copy(selected),
             Self::Reveal => Command::Reveal(selected),
             Self::Delete => Command::Delete(selected),
+            // As the entry says, which goes by the one clicked.
+            Self::Favourite => Command::Favourite(selected, !clicked.favourite),
         }
     }
 }
 
-/// The context menu's entries; returns the one picked.
-pub fn menu(ui: &mut egui::Ui) -> Option<MenuItem> {
+/// The context menu's entries, for a screenshot that is a favourite or
+/// not; returns the one picked.
+pub fn menu(ui: &mut egui::Ui, favourite: bool) -> Option<MenuItem> {
     let mut picked = None;
     let mut entry = |ui: &mut egui::Ui, item, label: &str, shortcut: &str| {
         let button = egui::Button::new(label).shortcut_text(shortcut);
@@ -58,6 +64,16 @@ pub fn menu(ui: &mut egui::Ui) -> Option<MenuItem> {
     ui.separator();
     entry(ui, MenuItem::Copy, "Copy", "Ctrl+C");
     entry(ui, MenuItem::Reveal, reveal_label(), "");
+    entry(
+        ui,
+        MenuItem::Favourite,
+        if favourite {
+            "Remove from favourites"
+        } else {
+            "Add to favourites"
+        },
+        "F",
+    );
     ui.add_enabled(false, egui::Button::new("Tag…"))
         .on_disabled_hover_text("Tags are coming with categories and tags (#15).");
     ui.separator();

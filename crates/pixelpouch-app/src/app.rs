@@ -7,8 +7,10 @@ use pixelpouch_capture::{
     Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, geometry,
     portal,
 };
-use pixelpouch_core::settings::{Settings, SettingsStore};
-use pixelpouch_library::{CaptureMode, Library, NewCapture, SaveResult, Screenshot, Writer};
+use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
+use pixelpouch_library::{
+    CaptureMode, GroupBy, Library, NewCapture, SaveResult, Screenshot, SortBy, ViewQuery, Writer,
+};
 
 use crate::clipboard::Clipboard;
 use crate::events::{self, Event, EventSender, Request};
@@ -141,6 +143,9 @@ struct LibraryState {
     error: Option<String>,
     count: Option<u64>,
     grid: Grid,
+    /// The grid shows favourites only. Not kept between sessions, so the
+    /// library never opens looking emptier than it is.
+    favourites_only: bool,
     thumbs: Thumbnails,
     /// Open on a screenshot instead of the grid.
     viewer: Option<Viewer>,
@@ -205,6 +210,7 @@ impl LibraryState {
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             count: None,
             grid: Grid::default(),
+            favourites_only: false,
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
             viewer: None,
             loader: Loader::new(ctx),
@@ -223,6 +229,101 @@ impl LibraryState {
                 .ok()
         });
     }
+}
+
+/// What the sort direction button says for an order.
+fn direction_label(sort: SortBy, descending: bool) -> &'static str {
+    match (sort, descending) {
+        (SortBy::Captured | SortBy::Edited, true) => "Newest first",
+        (SortBy::Captured | SortBy::Edited, false) => "Oldest first",
+        (SortBy::FileSize, true) => "Largest first",
+        (SortBy::FileSize, false) => "Smallest first",
+        (SortBy::SourceApp | SortBy::Name, false) => "A to Z",
+        (SortBy::SourceApp | SortBy::Name, true) => "Z to A",
+    }
+}
+
+/// Sort, direction, grouping and the favourites filter, above the grid.
+/// Sort and grouping are settings, so they are kept between sessions.
+fn view_controls(ui: &mut egui::Ui, view: &mut LibraryView, favourites_only: &mut bool) {
+    ui.label("Sort by");
+    let before = view.sort;
+    egui::ComboBox::from_id_salt("library-sort")
+        .selected_text(view.sort.label())
+        .show_ui(ui, |ui| {
+            for sort in SortBy::ALL {
+                ui.selectable_value(&mut view.sort, sort, sort.label());
+            }
+        });
+    // A new order starts in the direction it is usually wanted in.
+    if view.sort != before {
+        view.descending = view.sort.descending_by_default();
+    }
+    if ui
+        .button(direction_label(view.sort, view.descending))
+        .on_hover_text("Reverse the order")
+        .clicked()
+    {
+        view.descending = !view.descending;
+    }
+    ui.separator();
+    ui.label("Group by");
+    egui::ComboBox::from_id_salt("library-group")
+        .selected_text(view.group.label())
+        .show_ui(ui, |ui| {
+            for group in GroupBy::ALL {
+                ui.selectable_value(&mut view.group, group, group.label());
+            }
+        });
+    ui.separator();
+    ui.toggle_value(favourites_only, "Favourites only")
+        .on_hover_text("Show only starred screenshots");
+}
+
+/// The controls above the grid: order, grouping, favourites, thumbnail
+/// size, and how many are selected.
+fn grid_toolbar(
+    ui: &mut egui::Ui,
+    view: &mut LibraryView,
+    favourites_only: &mut bool,
+    selected: usize,
+    notice: &mut Option<Notice>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        view_controls(ui, view, favourites_only);
+        ui.separator();
+        let mut size = view.thumbnail_size();
+        ui.label("Thumbnail size");
+        ui.add(
+            egui::Slider::new(
+                &mut size,
+                pixelpouch_core::settings::LibraryView::THUMBNAIL_SIZES,
+            )
+            .show_value(false),
+        )
+        .on_hover_text("Ctrl + mouse wheel also changes it");
+        // Ctrl + wheel (or a pinch) over the grid.
+        let zoom = ui.input(egui::InputState::zoom_delta);
+        if (zoom - 1.0).abs() > f32::EPSILON {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let zoomed = (size as f32 * zoom).round() as u32;
+            size = zoomed;
+        }
+        view.thumbnail_size = size;
+        view.thumbnail_size = view.thumbnail_size();
+        if selected > 0 {
+            ui.separator();
+            ui.label(format!("{selected} selected"));
+        }
+        if notice.is_some() {
+            ui.separator();
+            show_notice(ui, notice);
+        }
+    });
 }
 
 /// Shows a recent notice, and forgets it after a few seconds.
@@ -845,8 +946,8 @@ impl PixelPouchApp {
         let view = &mut self.settings.library;
         let LibraryState {
             reader: Some(reader),
-            count: Some(count),
             grid,
+            favourites_only,
             thumbs,
             viewer,
             loader,
@@ -856,6 +957,12 @@ impl PixelPouchApp {
         else {
             return;
         };
+        grid.set_view(ViewQuery {
+            sort: view.sort,
+            descending: view.descending,
+            group: view.group,
+            favourites_only: *favourites_only,
+        });
         thumbs.begin_frame();
         let command = if let Some(open) = viewer {
             if notice.is_some() {
@@ -864,7 +971,6 @@ impl PixelPouchApp {
             let browse = Browse {
                 grid,
                 library: reader,
-                count: *count,
                 thumbs,
                 loader,
             };
@@ -877,44 +983,12 @@ impl PixelPouchApp {
                 None => None,
             }
         } else {
-            ui.horizontal(|ui| {
-                let mut size = view.thumbnail_size();
-                ui.label("Thumbnail size");
-                ui.add(
-                    egui::Slider::new(
-                        &mut size,
-                        pixelpouch_core::settings::LibraryView::THUMBNAIL_SIZES,
-                    )
-                    .show_value(false),
-                )
-                .on_hover_text("Ctrl + mouse wheel also changes it");
-                // Ctrl + wheel (or a pinch) over the grid.
-                let zoom = ui.input(egui::InputState::zoom_delta);
-                if (zoom - 1.0).abs() > f32::EPSILON {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        clippy::cast_precision_loss
-                    )]
-                    let zoomed = (size as f32 * zoom).round() as u32;
-                    size = zoomed;
-                }
-                view.thumbnail_size = size;
-                view.thumbnail_size = view.thumbnail_size();
-                let selected = grid.selected_count();
-                if selected > 0 {
-                    ui.separator();
-                    ui.label(format!("{selected} selected"));
-                }
-                if notice.is_some() {
-                    ui.separator();
-                    show_notice(ui, notice);
-                }
-            });
+            let selected = grid.selected_count();
+            grid_toolbar(ui, view, favourites_only, selected, notice);
             ui.add_space(4.0);
             #[allow(clippy::cast_precision_loss)]
             let cell = view.thumbnail_size() as f32;
-            let command = grid.show(ui, reader, *count, cell, thumbs, keys);
+            let command = grid.show(ui, reader, cell, thumbs, keys);
             // Decode the focused screenshot ahead, so the viewer opens on it
             // at once.
             if let Some(focused) = grid.focused() {
@@ -1019,6 +1093,21 @@ impl PixelPouchApp {
                 library_actions::reveal(items.iter().map(|s| reader.file_path(s)).collect());
             }
             Command::Delete(items) => self.library.pending_delete = Some(items),
+            Command::Favourite(items, star) => {
+                let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
+                if let Some(reader) = &mut self.library.reader {
+                    match reader.set_favourites(&ids, star) {
+                        Ok(()) => self.library.grid.reset(),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not change favourites");
+                            self.library.notice = Some(Notice::new(
+                                format!("Could not change favourites: {e}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
         }
         ctx.request_repaint();
     }
@@ -1086,11 +1175,9 @@ impl PixelPouchApp {
         }
         self.library.grid.forget(&gone);
         self.library.refresh();
-        if let (Some(index), Some(count), Some(reader)) =
-            (first, self.library.count, &self.library.reader)
-        {
-            let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if let (Some(index), Some(reader)) = (first, &self.library.reader) {
             let grid = &mut self.library.grid;
+            let count = grid.len(reader);
             if let Some(id) = grid
                 .get(reader, index.min(count.saturating_sub(1)))
                 .map(|s| s.id)

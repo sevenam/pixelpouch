@@ -1,15 +1,19 @@
-//! The library's thumbnail grid, newest first.
+//! The library's thumbnail grid, in the order and groups the user chose.
 //!
-//! Only the rows on screen are laid out and drawn, and their thumbnails are
-//! asked for from [`Thumbnails`], which paints nothing until they arrive, so
-//! scrolling never waits on a file. Screenshots are selected with clicks
-//! (Ctrl to toggle, Shift for a range) or the keyboard, and what the user
-//! asks of them comes back from [`Grid::show`] as a [`Command`].
+//! The grid holds the ids of every screenshot in the view, in order, as
+//! the index gives them ([`Library::order`]), and reads the screenshots
+//! themselves a chunk at a time as they come on screen. Only the rows on
+//! screen are laid out and drawn, and their thumbnails are asked for from
+//! [`Thumbnails`], which paints nothing until they arrive, so scrolling
+//! never waits on a file. Groups have headers that fold them away.
+//! Screenshots are selected with clicks (Ctrl to toggle, Shift for a range)
+//! or the keyboard, and what the user asks of them comes back from
+//! [`Grid::show`] as a [`Command`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui;
-use pixelpouch_library::{Cursor, Library, PageQuery, Screenshot};
+use pixelpouch_library::{GroupBy, Library, Order, Screenshot, ViewQuery};
 
 use crate::library_actions::{self, Command};
 use crate::thumbnails::Thumbnails;
@@ -17,13 +21,17 @@ use crate::thumbnails::Thumbnails;
 const GAP: f32 = 8.0;
 /// Inset of the thumbnail inside its cell.
 const PAD: f32 = 4.0;
-/// Rows fetched from the index at a time.
-const PAGE: u32 = 500;
+/// Screenshots read from the index at a time.
+const CHUNK: usize = 200;
 /// Cell height as a share of its width.
 const ASPECT: f32 = 0.75;
+/// Height of a group header.
+const HEADER: f32 = 28.0;
+/// Size of the favourite star in a cell's corner.
+const STAR: f32 = 18.0;
 
 /// Which screenshots are selected, by id, so a selection survives the grid
-/// being reloaded when a capture comes in.
+/// being reloaded or reordered.
 #[derive(Debug, Default)]
 struct Selection {
     ids: HashSet<i64>,
@@ -33,17 +41,223 @@ struct Selection {
     anchor: Option<i64>,
 }
 
-/// The part of the library loaded so far, from the newest screenshot down,
-/// and what is selected in it.
+/// A row of the grid: a group's header, or screenshots `start..end` of the
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Header { group: usize, start: usize },
+    Items { start: usize, end: usize },
+}
+
+impl Row {
+    fn start(self) -> usize {
+        match self {
+            Self::Header { start, .. } | Self::Items { start, .. } => start,
+        }
+    }
+}
+
+/// Where the rows go for a number of columns and a cell height.
+#[derive(Debug, Default)]
+struct Layout {
+    columns: usize,
+    cell_height: f32,
+    rows: Vec<Row>,
+    /// Top of each row, from the top of the grid.
+    tops: Vec<f32>,
+    height: f32,
+}
+
+impl Layout {
+    fn new(
+        order: &Order,
+        collapsed: &HashSet<Option<String>>,
+        columns: usize,
+        cell_height: f32,
+    ) -> Self {
+        let mut layout = Self {
+            columns,
+            cell_height,
+            ..Self::default()
+        };
+        let add = |layout: &mut Self, row: Row| {
+            let height = match row {
+                Row::Header { .. } => HEADER,
+                Row::Items { .. } => cell_height,
+            };
+            layout.rows.push(row);
+            layout.tops.push(layout.height);
+            layout.height += height + GAP;
+        };
+        let items = |layout: &mut Self, start: usize, end: usize| {
+            for row_start in (start..end).step_by(columns) {
+                add(
+                    layout,
+                    Row::Items {
+                        start: row_start,
+                        end: (row_start + columns).min(end),
+                    },
+                );
+            }
+        };
+        if order.groups.is_empty() {
+            items(&mut layout, 0, order.ids.len());
+        } else {
+            for (i, group) in order.groups.iter().enumerate() {
+                add(
+                    &mut layout,
+                    Row::Header {
+                        group: i,
+                        start: group.start,
+                    },
+                );
+                if !collapsed.contains(&group.key) {
+                    items(&mut layout, group.start, group.start + group.len);
+                }
+            }
+        }
+        layout.height = (layout.height - GAP).max(0.0);
+        layout
+    }
+
+    fn row_height(&self, row: usize) -> f32 {
+        match self.rows[row] {
+            Row::Header { .. } => HEADER,
+            Row::Items { .. } => self.cell_height,
+        }
+    }
+
+    /// The row that shows screenshot `index`; `None` if its group is
+    /// folded away.
+    fn row_of(&self, index: usize) -> Option<usize> {
+        let row = self
+            .rows
+            .partition_point(|r| r.start() <= index)
+            .checked_sub(1)?;
+        match self.rows[row] {
+            Row::Items { start, end } if (start..end).contains(&index) => Some(row),
+            _ => None,
+        }
+    }
+
+    /// The span of the screenshot row `row`.
+    fn items(&self, row: usize) -> Option<(usize, usize)> {
+        match self.rows.get(row)? {
+            Row::Items { start, end } => Some((*start, *end)),
+            Row::Header { .. } => None,
+        }
+    }
+
+    /// The nearest screenshot row from `row` going `step` rows at a time
+    /// (headers don't count), stopping at the last one there is.
+    fn item_row(&self, row: usize, steps: usize, down: bool) -> usize {
+        let mut found = row;
+        let mut left = steps;
+        let mut r = row;
+        while left > 0 {
+            let next = if down {
+                r.checked_add(1).filter(|&n| n < self.rows.len())
+            } else {
+                r.checked_sub(1)
+            };
+            let Some(next) = next else { break };
+            r = next;
+            if self.items(r).is_some() {
+                found = r;
+                left -= 1;
+            }
+        }
+        found
+    }
+
+    fn first_visible(&self) -> Option<usize> {
+        (0..self.rows.len()).find_map(|r| self.items(r).map(|(s, _)| s))
+    }
+
+    fn last_visible(&self) -> Option<usize> {
+        (0..self.rows.len())
+            .rev()
+            .find_map(|r| self.items(r).map(|(_, e)| e - 1))
+    }
+
+    /// The first screenshot on screen at or after `index`, else the last
+    /// one before it.
+    fn visible_near(&self, index: usize) -> Option<usize> {
+        let row = self.rows.partition_point(|r| r.start() <= index);
+        (row..self.rows.len())
+            .find_map(|r| self.items(r).map(|(s, _)| s))
+            .or_else(|| self.last_visible())
+    }
+
+    /// Where a key takes the focus from `index`, which is on screen.
+    fn step(&self, index: usize, key: egui::Key, page_rows: usize) -> Option<usize> {
+        use egui::Key;
+        let row = self.row_of(index)?;
+        let (start, end) = self.items(row)?;
+        let column = index - start;
+        let to_row = |r: usize| self.items(r).map(|(s, e)| (s + column).min(e - 1));
+        Some(match key {
+            Key::ArrowLeft if index > start => index - 1,
+            Key::ArrowLeft => {
+                let r = self.item_row(row, 1, false);
+                self.items(r)
+                    .map_or(index, |(_, e)| if r == row { index } else { e - 1 })
+            }
+            Key::ArrowRight if index + 1 < end => index + 1,
+            Key::ArrowRight => {
+                let r = self.item_row(row, 1, true);
+                self.items(r)
+                    .map_or(index, |(s, _)| if r == row { index } else { s })
+            }
+            Key::ArrowUp => to_row(self.item_row(row, 1, false))?,
+            Key::ArrowDown => to_row(self.item_row(row, 1, true))?,
+            Key::PageUp => to_row(self.item_row(row, page_rows.max(1), false))?,
+            Key::PageDown => to_row(self.item_row(row, page_rows.max(1), true))?,
+            Key::Home => self.first_visible()?,
+            Key::End => self.last_visible()?,
+            _ => return None,
+        })
+    }
+}
+
+/// Where the screenshot that had the focus was on screen before the order
+/// changed, to put it back there.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    id: i64,
+    /// From the top of the view; `None` if it was off screen.
+    screen_y: Option<f32>,
+}
+
+/// Where to scroll once a new order is laid out.
+#[derive(Debug, Clone, Copy)]
+enum Reanchor {
+    /// Nothing had the focus: start from the top.
+    Top,
+    /// Put the focused screenshot back where it was.
+    Focus(Anchor),
+}
+
+/// The library as the grid shows it, and what is selected in it.
 #[derive(Debug, Default)]
 pub struct Grid {
-    items: Vec<Screenshot>,
-    next: Option<Cursor>,
-    /// The last page has been read (or reading failed).
-    exhausted: bool,
+    query: ViewQuery,
+    /// `None` until read, and again after the library changed.
+    order: Option<Order>,
+    /// Where each id is in the order.
+    positions: HashMap<i64, usize>,
+    /// The screenshots read so far, and which chunks of the order they
+    /// came from.
+    records: HashMap<i64, Screenshot>,
+    chunks: HashSet<usize>,
+    /// Groups folded away, by key, until the grouping changes.
+    collapsed: HashSet<Option<String>>,
+    layout: Option<Layout>,
     selection: Selection,
     /// The focus moved by keyboard; scroll it into view.
     reveal_focus: bool,
+    /// The order changed; scroll to keep the focus where it was.
+    reanchor: Option<Reanchor>,
     /// The scroll position and view height of the last frame, to scroll the
     /// focus into view before laying out.
     offset: f32,
@@ -51,12 +265,40 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// Forgets what was loaded, for when the library changed. The selection
+    /// Shows the library as `query` says. Changing it rereads the order,
+    /// keeping the selection and the focused screenshot where it was on
+    /// screen.
+    pub fn set_view(&mut self, query: ViewQuery) {
+        if query == self.query {
+            return;
+        }
+        if query.group != self.query.group {
+            self.collapsed.clear();
+        }
+        let screen_y = |id| {
+            let layout = self.layout.as_ref()?;
+            let row = layout.row_of(*self.positions.get(&id)?)?;
+            let y = layout.tops[row] - self.offset;
+            (y + layout.cell_height > 0.0 && y < self.view_height).then_some(y)
+        };
+        self.reanchor = Some(self.selection.focus.map_or(Reanchor::Top, |id| {
+            Reanchor::Focus(Anchor {
+                id,
+                screen_y: screen_y(id),
+            })
+        }));
+        self.query = query;
+        self.reset();
+    }
+
+    /// Forgets what was read, for when the library changed. The selection
     /// is kept.
     pub fn reset(&mut self) {
-        self.items.clear();
-        self.next = None;
-        self.exhausted = false;
+        self.order = None;
+        self.positions.clear();
+        self.records.clear();
+        self.chunks.clear();
+        self.layout = None;
     }
 
     /// Unselects screenshots that are gone.
@@ -73,46 +315,76 @@ impl Grid {
         }
     }
 
-    /// Loads pages until there are at least `n` items, or no more.
-    pub fn ensure(&mut self, library: &Library, n: usize) {
-        if self.items.len() >= n || self.exhausted {
+    /// Reads the order if it isn't yet.
+    fn load(&mut self, library: &Library) -> &Order {
+        if self.order.is_none() {
+            let start = std::time::Instant::now();
+            let order = library.order(&self.query).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read the library");
+                Order::default()
+            });
+            self.positions = order
+                .ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i))
+                .collect();
+            tracing::debug!(
+                items = order.ids.len(),
+                groups = order.groups.len(),
+                elapsed = ?start.elapsed(),
+                "grid order read"
+            );
+            self.order = Some(order);
+        }
+        self.order.get_or_insert_default()
+    }
+
+    /// Reads the screenshots `range` of the order, where not yet read.
+    fn read(&mut self, library: &Library, range: std::ops::Range<usize>) {
+        let len = self.load(library).ids.len();
+        let end = range.end.min(len);
+        if range.start >= end {
             return;
         }
-        let start = std::time::Instant::now();
-        while self.items.len() < n && !self.exhausted {
-            let page = library.page(&PageQuery {
-                after: self.next,
-                limit: PAGE,
+        for chunk in range.start / CHUNK..=(end - 1) / CHUNK {
+            if !self.chunks.insert(chunk) {
+                continue;
+            }
+            let ids = self.order.as_ref().map_or(&[][..], |o| {
+                &o.ids[chunk * CHUNK..((chunk + 1) * CHUNK).min(len)]
             });
-            match page {
-                Ok(page) => {
-                    self.items.extend(page.items);
-                    self.next = page.next;
-                    self.exhausted = page.next.is_none();
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not read the library");
-                    self.exhausted = true;
-                }
+            match library.get_many(ids) {
+                Ok(found) => self.records.extend(found.into_iter().map(|s| (s.id, s))),
+                Err(e) => tracing::warn!(error = %e, "could not read screenshots"),
             }
         }
-        tracing::debug!(items = self.items.len(), elapsed = ?start.elapsed(), "grid loaded");
     }
 
-    /// The screenshot at `index`, newest first, loading it if needed.
+    /// How many screenshots the view holds.
+    pub fn len(&mut self, library: &Library) -> usize {
+        self.load(library).ids.len()
+    }
+
+    /// The screenshot at `index` in the view, reading it if needed.
     pub fn get(&mut self, library: &Library, index: usize) -> Option<&Screenshot> {
-        self.ensure(library, index.saturating_add(1));
-        self.items.get(index)
+        self.read(library, index..index + 1);
+        self.loaded(index)
     }
 
-    /// The screenshot at `index` if it is loaded.
+    /// The screenshot at `index` if it has been read.
     pub fn loaded(&self, index: usize) -> Option<&Screenshot> {
-        self.items.get(index)
+        let id = self.order.as_ref()?.ids.get(index)?;
+        self.records.get(id)
     }
 
-    /// Where the screenshot with this id is among those loaded.
+    fn id_at(&self, index: usize) -> Option<i64> {
+        self.order.as_ref()?.ids.get(index).copied()
+    }
+
+    /// Where the screenshot with this id is in the view.
     pub fn index_of(&self, id: i64) -> Option<usize> {
-        self.items.iter().position(|s| s.id == id)
+        self.positions.get(&id).copied()
     }
 
     /// Makes `id` the only selected screenshot, with the focus on it; for
@@ -126,34 +398,57 @@ impl Grid {
         self.reveal_focus = true;
     }
 
-    /// The selected screenshots, in grid order.
-    fn selected(&mut self, library: &Library, count: usize) -> Vec<Screenshot> {
+    /// The selected screenshots, in view order.
+    fn selected(&mut self, library: &Library) -> Vec<Screenshot> {
         if self.selection.ids.is_empty() {
             return Vec::new();
         }
-        // A selection can reach past what is loaded (Ctrl+A).
-        if self.selection.ids.len() > self.items.len() {
-            self.ensure(library, count);
-        }
-        self.items
-            .iter()
-            .filter(|s| self.selection.ids.contains(&s.id))
-            .cloned()
-            .collect()
+        self.load(library);
+        let ids: Vec<i64> = self.order.as_ref().map_or_else(Vec::new, |o| {
+            o.ids
+                .iter()
+                .filter(|id| self.selection.ids.contains(id))
+                .copied()
+                .collect()
+        });
+        library.get_many(&ids).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the selection");
+            Vec::new()
+        })
+    }
+
+    /// Whether screenshot `index` is on screen rather than in a folded
+    /// group.
+    fn shown(&self, index: usize) -> bool {
+        let Some(order) = &self.order else {
+            return false;
+        };
+        let group = order
+            .groups
+            .partition_point(|g| g.start <= index)
+            .checked_sub(1);
+        group.is_none_or(|g| !self.collapsed.contains(&order.groups[g].key))
     }
 
     fn select_range(&mut self, from: usize, to: usize, add: bool) {
         let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
-        let s = &mut self.selection;
         if !add {
-            s.ids.clear();
+            self.selection.ids.clear();
         }
-        s.ids.extend(self.items[lo..=hi].iter().map(|i| i.id));
+        for i in lo..=hi {
+            if self.shown(i)
+                && let Some(id) = self.id_at(i)
+            {
+                self.selection.ids.insert(id);
+            }
+        }
     }
 
     /// A click on the item at `index`.
     fn click(&mut self, index: usize, modifiers: egui::Modifiers) {
-        let id = self.items[index].id;
+        let Some(id) = self.id_at(index) else {
+            return;
+        };
         let anchor = self
             .selection
             .anchor
@@ -177,14 +472,16 @@ impl Grid {
     /// Moves the focus to `index`, selecting as the modifiers say: Shift
     /// extends the range from the anchor, Ctrl moves without selecting.
     fn move_focus(&mut self, index: usize, modifiers: egui::Modifiers) {
-        let id = self.items[index].id;
+        let Some(id) = self.id_at(index) else {
+            return;
+        };
         if modifiers.shift {
             let anchor = self
                 .selection
                 .anchor
                 .and_then(|a| self.index_of(a))
                 .unwrap_or(index);
-            self.selection.anchor = Some(self.items[anchor].id);
+            self.selection.anchor = self.id_at(anchor);
             self.select_range(anchor, index, modifiers.command);
         } else if !modifiers.command {
             self.selection.ids.clear();
@@ -195,36 +492,54 @@ impl Grid {
         self.reveal_focus = true;
     }
 
+    /// Folds a group away or opens it.
+    fn toggle_group(&mut self, group: usize) {
+        if let Some(key) = self
+            .order
+            .as_ref()
+            .and_then(|o| o.groups.get(group))
+            .map(|g| g.key.clone())
+            && !self.collapsed.remove(&key)
+        {
+            self.collapsed.insert(key);
+        }
+        self.layout = None;
+    }
+
+    /// The favourite command for the selection: star them all, or unstar
+    /// them if they all are already.
+    fn favourite_command(&mut self, library: &Library) -> Option<Command> {
+        let selected = self.selected(library);
+        let star = !selected.iter().all(|s| s.favourite);
+        (!selected.is_empty()).then_some(Command::Favourite(selected, star))
+    }
+
     /// Grid keys: arrows, Page Up/Down, Home/End move the focus; Space
-    /// toggles it; Enter opens it; Ctrl+A, Ctrl+C, Delete and Escape act on
-    /// the selection.
-    fn keyboard(
-        &mut self,
-        ui: &egui::Ui,
-        library: &Library,
-        count: usize,
-        columns: usize,
-        page_rows: usize,
-    ) -> Option<Command> {
+    /// toggles it; Enter opens it; F stars it; Ctrl+A, Ctrl+C, Delete and
+    /// Escape act on the selection.
+    fn keyboard(&mut self, ui: &egui::Ui, library: &Library, page_rows: usize) -> Option<Command> {
         use egui::Key;
+        let count = self.len(library);
         if count == 0 || ui.ctx().egui_wants_keyboard_input() {
             return None;
         }
         let modifiers = ui.input(|i| i.modifiers);
         let pressed = |key| ui.input_mut(|i| i.consume_key(modifiers, key));
         if modifiers.command && pressed(Key::A) {
-            self.ensure(library, count);
-            let s = &mut self.selection;
-            s.ids = self.items.iter().map(|i| i.id).collect();
+            let ids = self.load(library).ids.clone();
+            self.selection.ids = ids.into_iter().collect();
             return None;
         }
         if library_actions::copy_requested(ui) {
-            let selected = self.selected(library, count);
+            let selected = self.selected(library);
             return (!selected.is_empty()).then_some(Command::Copy(selected));
         }
         if pressed(Key::Delete) {
-            let selected = self.selected(library, count);
+            let selected = self.selected(library);
             return (!selected.is_empty()).then_some(Command::Delete(selected));
+        }
+        if pressed(Key::F) {
+            return self.favourite_command(library);
         }
         if pressed(Key::Escape) {
             self.selection.ids.clear();
@@ -232,11 +547,10 @@ impl Grid {
         }
         let focus = self.selection.focus.and_then(|f| self.index_of(f));
         if pressed(Key::Enter) {
-            return focus.map(|i| Command::View(self.items[i].id));
+            return focus.and_then(|i| self.id_at(i)).map(Command::View);
         }
         if pressed(Key::Space) {
-            if let Some(i) = focus {
-                let id = self.items[i].id;
+            if let Some(id) = focus.and_then(|i| self.id_at(i)) {
                 if !self.selection.ids.remove(&id) {
                     self.selection.ids.insert(id);
                 }
@@ -244,66 +558,35 @@ impl Grid {
             }
             return None;
         }
-        let last = count - 1;
-        let page = columns * page_rows.max(1);
+        let keys = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ];
+        let key = keys.into_iter().find(|k| pressed(*k))?;
+        let layout = self.layout.as_ref()?;
         let target = match focus {
-            // The first key press only shows where the focus is.
-            None if [
-                Key::ArrowLeft,
-                Key::ArrowRight,
-                Key::ArrowUp,
-                Key::ArrowDown,
-                Key::Home,
-                Key::End,
-                Key::PageUp,
-                Key::PageDown,
-            ]
-            .into_iter()
-            .any(pressed) =>
-            {
-                Some(0)
-            }
-            None => None,
-            Some(i) => {
-                if pressed(Key::ArrowLeft) {
-                    Some(i.saturating_sub(1))
-                } else if pressed(Key::ArrowRight) {
-                    Some((i + 1).min(last))
-                } else if pressed(Key::ArrowUp) {
-                    Some(i.checked_sub(columns).unwrap_or(i))
-                } else if pressed(Key::ArrowDown) {
-                    // To the last item when the row below is short of it.
-                    Some(if i / columns < last / columns {
-                        (i + columns).min(last)
-                    } else {
-                        i
-                    })
-                } else if pressed(Key::PageUp) {
-                    Some(i.saturating_sub(page))
-                } else if pressed(Key::PageDown) {
-                    Some((i + page).min(last))
-                } else if pressed(Key::Home) {
-                    Some(0)
-                } else if pressed(Key::End) {
-                    Some(last)
-                } else {
-                    None
-                }
-            }
+            // The first key press only shows where the focus is; so does
+            // one with the focus folded away.
+            None => layout.first_visible(),
+            Some(i) if layout.row_of(i).is_none() => layout.visible_near(i),
+            Some(i) => layout.step(i, key, page_rows),
         };
         if let Some(target) = target {
-            self.ensure(library, target + 1);
-            if target < self.items.len() {
-                self.move_focus(target, modifiers);
-            }
+            self.move_focus(target, modifiers);
         }
         None
     }
 
-    /// The screenshot with the keyboard focus (the last one clicked).
+    /// The screenshot with the keyboard focus (the last one clicked), if
+    /// it has been read.
     pub fn focused(&self) -> Option<&Screenshot> {
-        let id = self.selection.focus?;
-        self.items.iter().find(|s| s.id == id)
+        self.records.get(&self.selection.focus?)
     }
 
     /// How many screenshots are selected.
@@ -311,19 +594,51 @@ impl Grid {
         self.selection.ids.len()
     }
 
-    /// Draws the grid for a library of `count` screenshots, filling the
-    /// rest of `ui`, with cells `cell_width` points wide. `keys` is whether
-    /// it may take keyboard input (not while a dialog is open).
+    /// Where the scroll area should go this frame, if anywhere: back to
+    /// where the focus was after a reorder, or to bring the focus into
+    /// view after it moved.
+    fn scroll_target(&mut self) -> Option<f32> {
+        let reanchor = self.reanchor.take();
+        let reveal = std::mem::take(&mut self.reveal_focus);
+        let layout = self.layout.as_ref()?;
+        let top_of = |id| {
+            let row = layout.row_of(*self.positions.get(&id)?)?;
+            Some(layout.tops[row])
+        };
+        let max = (layout.height - self.view_height).max(0.0);
+        if let Some(anchor) = reanchor {
+            let Reanchor::Focus(anchor) = anchor else {
+                return Some(0.0);
+            };
+            let top = top_of(anchor.id).unwrap_or(0.0);
+            let y = anchor
+                .screen_y
+                .unwrap_or((self.view_height - layout.cell_height) / 2.0);
+            return Some((top - y).clamp(0.0, max));
+        }
+        if reveal {
+            let top = top_of(self.selection.focus?)?;
+            let bottom = top + layout.cell_height;
+            if top < self.offset {
+                return Some(top);
+            } else if bottom > self.offset + self.view_height {
+                return Some(bottom - self.view_height);
+            }
+        }
+        None
+    }
+
+    /// Draws the grid, filling the rest of `ui`, with cells `cell_width`
+    /// points wide. `keys` is whether it may take keyboard input (not
+    /// while a dialog is open).
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         library: &Library,
-        count: u64,
         cell_width: f32,
         thumbs: &mut Thumbnails,
         keys: bool,
     ) -> Option<Command> {
-        let count = usize::try_from(count).unwrap_or(usize::MAX);
         let cell = egui::vec2(cell_width, (cell_width * ASPECT).round());
         #[allow(
             clippy::cast_possible_truncation,
@@ -331,74 +646,238 @@ impl Grid {
             clippy::cast_precision_loss
         )]
         let columns = (((ui.available_width() + GAP) / (cell.x + GAP)).floor() as usize).max(1);
-        let rows = count.div_ceil(columns);
-        let row_height = cell.y + GAP;
+        self.load(library);
+        if self
+            .layout
+            .as_ref()
+            .is_none_or(|l| l.columns != columns || (l.cell_height - cell.y).abs() > f32::EPSILON)
+        {
+            let order = self.order.as_ref().expect("loaded above");
+            self.layout = Some(Layout::new(order, &self.collapsed, columns, cell.y));
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let page_rows = (self.view_height / row_height).floor() as usize;
+        let page_rows = (self.view_height / (cell.y + GAP)).floor() as usize;
 
         let mut command = if keys {
-            self.keyboard(ui, library, count, columns, page_rows)
+            self.keyboard(ui, library, page_rows)
         } else {
             None
         };
-
-        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
-        if std::mem::take(&mut self.reveal_focus)
-            && let Some(index) = self.selection.focus.and_then(|f| self.index_of(f))
-        {
-            #[allow(clippy::cast_precision_loss)]
-            let top = (index / columns) as f32 * row_height;
-            let bottom = top + cell.y;
-            if top < self.offset {
-                area = area.vertical_scroll_offset(top);
-            } else if bottom > self.offset + self.view_height {
-                area = area.vertical_scroll_offset(bottom - self.view_height);
-            }
+        if self.len(library) == 0 {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.weak(if self.query.favourites_only {
+                    "No favourites yet. Star a screenshot (F) to find it here."
+                } else {
+                    "No screenshots yet. Take one and it shows up here."
+                });
+            });
+            return command;
         }
 
-        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-        let output = area.show_rows(ui, cell.y, rows, |ui, visible| {
-            self.ensure(library, visible.end.saturating_mul(columns));
-            let mut clicked = None;
-            for row in visible {
-                ui.horizontal(|ui| {
-                    for column in 0..columns {
-                        let index = row * columns + column;
-                        let Some(item) = self.items.get(index) else {
-                            break;
-                        };
-                        let state = CellState {
-                            selected: self.selection.ids.contains(&item.id),
-                            focused: self.selection.focus == Some(item.id),
-                        };
-                        if let Some(c) = cell_ui(ui, item, cell, state, thumbs) {
-                            clicked = Some((index, c));
-                        }
-                    }
-                });
-            }
-            clicked
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        if let Some(offset) = self.scroll_target() {
+            area = area.vertical_scroll_offset(offset);
+        }
+
+        let output = area.show_viewport(ui, |ui, viewport| {
+            self.rows_ui(ui, viewport, library, cell, thumbs)
         });
         self.offset = output.state.clamped_offset().y;
         self.view_height = output.inner_rect.height();
 
-        if let Some((index, action)) = output.inner {
-            match action {
+        match output.inner {
+            Some(GridAction::Cell(index, action)) => match action {
                 CellAction::Click(modifiers) => self.click(index, modifiers),
-                CellAction::Open => command = Some(Command::View(self.items[index].id)),
+                CellAction::Open => command = self.id_at(index).map(Command::View),
+                CellAction::Star => {
+                    command = self
+                        .get(library, index)
+                        .map(|s| Command::Favourite(vec![s.clone()], !s.favourite));
+                }
                 CellAction::Menu(item) => {
                     // A right-click outside the selection selects just that.
-                    let id = self.items[index].id;
-                    if !self.selection.ids.contains(&id) {
+                    if let Some(id) = self.id_at(index)
+                        && !self.selection.ids.contains(&id)
+                    {
                         self.click(index, egui::Modifiers::NONE);
                     }
-                    let clicked = self.items[index].clone();
-                    command = Some(item.command(&clicked, self.selected(library, count)));
+                    if let Some(clicked) = self.get(library, index).cloned() {
+                        command = Some(item.command(&clicked, self.selected(library)));
+                    }
                 }
-            }
+            },
+            Some(GridAction::Header(group)) => self.toggle_group(group),
+            None => {}
         }
         command
     }
+
+    /// Draws the rows in `viewport`; returns what was clicked.
+    fn rows_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: egui::Rect,
+        library: &Library,
+        cell: egui::Vec2,
+        thumbs: &mut Thumbnails,
+    ) -> Option<GridAction> {
+        let layout = self.layout.take()?;
+        ui.set_height(layout.height);
+        ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+        let origin = ui.max_rect().min;
+        let width = ui.max_rect().width();
+        let first = layout
+            .tops
+            .partition_point(|&t| t <= viewport.min.y)
+            .saturating_sub(1);
+        let last = layout.tops.partition_point(|&t| t < viewport.max.y);
+        let visible = first..last.max(first);
+        // Read what is about to show, a screen ahead.
+        if let (Some(a), Some(b)) = (
+            layout.rows.get(visible.start),
+            layout.rows.get(last.saturating_sub(1)),
+        ) {
+            let end = match *b {
+                Row::Items { end, .. } => end,
+                Row::Header { start, .. } => start,
+            };
+            self.read(library, a.start()..end + layout.columns * 4);
+        }
+        let mut action = None;
+        for r in visible {
+            let rect = egui::Rect::from_min_size(
+                origin + egui::vec2(0.0, layout.tops[r]),
+                egui::vec2(width, layout.row_height(r)),
+            );
+            match layout.rows[r] {
+                Row::Header { group, .. } => {
+                    if self.header_ui(ui, rect, group) {
+                        action = Some(GridAction::Header(group));
+                    }
+                }
+                Row::Items { start, end } => {
+                    let builder = egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min));
+                    ui.scope_builder(builder, |ui| {
+                        for index in start..end {
+                            let Some(item) = self.loaded(index) else {
+                                // Gone since the order was read.
+                                ui.allocate_exact_size(cell, egui::Sense::hover());
+                                continue;
+                            };
+                            let state = CellState {
+                                selected: self.selection.ids.contains(&item.id),
+                                focused: self.selection.focus == Some(item.id),
+                            };
+                            if let Some(c) = cell_ui(ui, item, cell, state, thumbs) {
+                                action = Some(GridAction::Cell(index, c));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        self.layout = Some(layout);
+        action
+    }
+
+    /// A group's header: a fold arrow, its name and how many it holds.
+    /// Returns whether it was clicked.
+    fn header_ui(&self, ui: &mut egui::Ui, rect: egui::Rect, group: usize) -> bool {
+        let Some(g) = self.order.as_ref().and_then(|o| o.groups.get(group)) else {
+            return false;
+        };
+        let open = !self.collapsed.contains(&g.key);
+        let id = ui.scope_id().with(("group", group));
+        // Not focusable: the grid handles the keyboard itself.
+        let response = ui.interact(rect, id, egui::Sense::CLICK);
+        let visuals = ui.visuals();
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, 4.0, visuals.widgets.hovered.weak_bg_fill);
+        }
+        let color = visuals.strong_text_color();
+        let centre = egui::pos2(rect.left() + 12.0, rect.center().y);
+        let s = 4.5;
+        let arrow = if open {
+            vec![
+                centre + egui::vec2(-s, -s / 2.0),
+                centre + egui::vec2(s, -s / 2.0),
+                centre + egui::vec2(0.0, s),
+            ]
+        } else {
+            vec![
+                centre + egui::vec2(-s / 2.0, -s),
+                centre + egui::vec2(s, 0.0),
+                centre + egui::vec2(-s / 2.0, s),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            arrow,
+            color,
+            egui::Stroke::NONE,
+        ));
+        let label = group_label(self.query.group, g.key.as_deref(), today());
+        let text = painter.text(
+            egui::pos2(rect.left() + 26.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(15.0),
+            color,
+        );
+        painter.text(
+            egui::pos2(text.right() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            g.len.to_string(),
+            egui::FontId::proportional(13.0),
+            visuals.weak_text_color(),
+        );
+        response
+            .on_hover_text(if open {
+                "Fold this group away"
+            } else {
+                "Show this group"
+            })
+            .clicked()
+    }
+}
+
+/// Today in the local time zone.
+fn today() -> jiff::civil::Date {
+    jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .date()
+}
+
+/// What a group header says: "Today", "Monday 14 December 2026",
+/// "December 2026", or the app's name.
+pub fn group_label(group: GroupBy, key: Option<&str>, today: jiff::civil::Date) -> String {
+    let Some(key) = key else {
+        return match group {
+            GroupBy::SourceApp => "Unknown app".to_owned(),
+            _ => "Unknown date".to_owned(),
+        };
+    };
+    match group {
+        GroupBy::Day => match key.parse::<jiff::civil::Date>() {
+            Ok(date) if date == today => "Today".to_owned(),
+            Ok(date) if today.yesterday().is_ok_and(|y| y == date) => "Yesterday".to_owned(),
+            Ok(date) => date.strftime("%A %-d %B %Y").to_string(),
+            Err(_) => key.to_owned(),
+        },
+        GroupBy::Month => match format!("{key}-01").parse::<jiff::civil::Date>() {
+            Ok(date) => date.strftime("%B %Y").to_string(),
+            Err(_) => key.to_owned(),
+        },
+        GroupBy::SourceApp | GroupBy::None => key.to_owned(),
+    }
+}
+
+enum GridAction {
+    Cell(usize, CellAction),
+    Header(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -410,8 +889,52 @@ struct CellState {
 enum CellAction {
     Click(egui::Modifiers),
     Open,
+    Star,
     Menu(library_actions::MenuItem),
 }
+
+/// A five-pointed star centred in `rect`, filled or as an outline.
+pub fn paint_star(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    fill: Option<egui::Color32>,
+    stroke: egui::Stroke,
+) {
+    let centre = rect.center();
+    let outer = rect.width().min(rect.height()) / 2.0;
+    let inner = outer * 0.42;
+    let point = |i: usize, r: f32| {
+        #[allow(clippy::cast_precision_loss)]
+        let a = std::f32::consts::PI * (i as f32) / 5.0 - std::f32::consts::FRAC_PI_2;
+        centre + r * egui::vec2(a.cos(), a.sin())
+    };
+    let outline: Vec<egui::Pos2> = (0..10)
+        .map(|i| point(i, if i % 2 == 0 { outer } else { inner }))
+        .collect();
+    if let Some(fill) = fill {
+        // The star isn't convex: fill its middle and each point apart.
+        let middle: Vec<_> = (0..5).map(|i| outline[i * 2 + 1]).collect();
+        painter.add(egui::Shape::convex_polygon(
+            middle,
+            fill,
+            egui::Stroke::NONE,
+        ));
+        for i in 0..5 {
+            let tip = vec![
+                outline[(i * 2 + 9) % 10],
+                outline[i * 2],
+                outline[i * 2 + 1],
+            ];
+            painter.add(egui::Shape::convex_polygon(tip, fill, egui::Stroke::NONE));
+        }
+    }
+    if stroke.width > 0.0 {
+        painter.add(egui::Shape::closed_line(outline, stroke));
+    }
+}
+
+/// Gold, for favourites.
+pub const STAR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xf2, 0xb8, 0x22);
 
 fn cell_ui(
     ui: &mut egui::Ui,
@@ -422,11 +945,17 @@ fn cell_ui(
 ) -> Option<CellAction> {
     // Not focusable: the grid handles the keyboard itself.
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    let star_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - STAR - 6.0, rect.top() + 6.0),
+        egui::vec2(STAR, STAR),
+    );
+    // Over the cell, so it takes the click.
+    let star = ui.interact(star_rect, response.id.with("star"), egui::Sense::CLICK);
     let visuals = ui.visuals();
     let painter = ui.painter();
     let background = if state.selected {
         visuals.selection.bg_fill
-    } else if response.hovered() {
+    } else if response.hovered() || star.hovered() {
         visuals.widgets.hovered.weak_bg_fill
     } else {
         visuals.faint_bg_color
@@ -480,17 +1009,38 @@ fn cell_ui(
             egui::StrokeKind::Outside,
         );
     }
+    // A favourite always shows its star; others only offer one on hover.
+    let dark = egui::Stroke::new(1.5, egui::Color32::from_black_alpha(160));
+    if item.favourite {
+        paint_star(painter, star_rect, Some(STAR_COLOR), dark);
+    } else if response.hovered() || star.hovered() {
+        let fill = star.hovered().then_some(STAR_COLOR.gamma_multiply(0.6));
+        paint_star(
+            painter,
+            star_rect,
+            fill,
+            egui::Stroke::new(1.5, egui::Color32::WHITE),
+        );
+        paint_star(painter, star_rect.shrink(1.5), None, dark);
+    }
 
     let mut action = None;
-    if response.double_clicked() {
+    if star.clicked() {
+        action = Some(CellAction::Star);
+    } else if response.double_clicked() {
         action = Some(CellAction::Open);
     } else if response.clicked() {
         action = Some(CellAction::Click(ui.input(|i| i.modifiers)));
     }
     response.context_menu(|ui| {
-        if let Some(item) = library_actions::menu(ui) {
+        if let Some(item) = library_actions::menu(ui, item.favourite) {
             action = Some(CellAction::Menu(item));
         }
+    });
+    star.on_hover_text(if item.favourite {
+        "Remove from favourites (F)"
+    } else {
+        "Add to favourites (F)"
     });
     response.on_hover_text_at_pointer(format!(
         "{}\n{} × {} px",
@@ -503,40 +1053,53 @@ fn cell_ui(
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use pixelpouch_library::{CaptureMode, Record};
+    use pixelpouch_library::{CaptureMode, Record, SortBy};
 
     use super::*;
+
+    fn record(i: u64, day: u64) -> Record {
+        Record {
+            path: format!("{i}.png"),
+            // Noon UTC, so the local day is the same almost everywhere.
+            captured_at: SystemTime::UNIX_EPOCH
+                + Duration::from_secs(1_767_225_600 + 43_200 + day * 86_400 + i),
+            width: 10,
+            height: 10,
+            file_size: 1000 - i,
+            source_app: None,
+            window_title: None,
+            mode: CaptureMode::Region,
+            content_hash: format!("{i:08x}"),
+            favourite: false,
+            edited_at: None,
+        }
+    }
 
     /// A library of `n` screenshots; the grid shows them newest first, so
     /// index `i` holds the one with id `n - i`.
     fn library(n: u64) -> (tempfile::TempDir, Library, Grid) {
+        let records: Vec<Record> = (0..n).map(|i| record(i, 0)).collect();
+        with(&records)
+    }
+
+    fn with(records: &[Record]) -> (tempfile::TempDir, Library, Grid) {
         let dir = tempfile::tempdir().expect("dir");
         let mut library = Library::open_in_memory(dir.path()).expect("open");
-        let records: Vec<Record> = (0..n)
-            .map(|i| Record {
-                path: format!("{i}.png"),
-                captured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(i),
-                width: 10,
-                height: 10,
-                file_size: 1,
-                source_app: None,
-                window_title: None,
-                mode: CaptureMode::Region,
-                content_hash: format!("{i:08x}"),
-                favourite: false,
-                edited_at: None,
-            })
-            .collect();
-        library.insert_batch(&records).expect("insert");
+        library.insert_batch(records).expect("insert");
         let mut grid = Grid::default();
-        grid.ensure(&library, usize::try_from(n).expect("n"));
+        grid.load(&library);
         (dir, library, grid)
     }
 
+    fn layout(grid: &mut Grid, columns: usize) {
+        let order = grid.order.as_ref().expect("loaded");
+        grid.layout = Some(Layout::new(order, &grid.collapsed, columns, 100.0));
+    }
+
     fn selected_indices(grid: &mut Grid, library: &Library) -> Vec<usize> {
-        grid.selected(library, usize::MAX)
+        grid.selected(library)
             .iter()
-            .map(|s| grid.index_of(s.id).expect("loaded"))
+            .map(|s| grid.index_of(s.id).expect("in view"))
             .collect()
     }
 
@@ -578,7 +1141,7 @@ mod tests {
         // Ctrl moves the focus alone.
         grid.move_focus(8, CTRL);
         assert_eq!(selected_indices(&mut grid, &library), [2, 3, 4]);
-        assert_eq!(grid.selection.focus, Some(grid.items[8].id));
+        assert_eq!(grid.selection.focus, grid.id_at(8));
         grid.move_focus(9, egui::Modifiers::NONE);
         assert_eq!(selected_indices(&mut grid, &library), [9]);
     }
@@ -588,10 +1151,140 @@ mod tests {
         let (_dir, library, mut grid) = library(10);
         grid.click(1, egui::Modifiers::NONE);
         grid.click(3, SHIFT);
-        let ids: Vec<i64> = grid.items[1..=3].iter().map(|s| s.id).collect();
+        let ids: Vec<i64> = (1..=3).filter_map(|i| grid.id_at(i)).collect();
         grid.reset();
-        assert_eq!(grid.selected(&library, 10).len(), 3, "reloads to find them");
+        assert_eq!(grid.selected(&library).len(), 3, "reloads to find them");
         grid.forget(&ids[..1]);
         assert_eq!(selected_indices(&mut grid, &library), [2, 3]);
+    }
+
+    #[test]
+    fn selection_and_focus_follow_a_new_order() {
+        let (_dir, library, mut grid) = library(10);
+        grid.click(1, egui::Modifiers::NONE);
+        grid.click(3, SHIFT);
+        let focus = grid.selection.focus;
+        let selected: HashSet<i64> = grid.selection.ids.clone();
+        // File sizes shrink as ids grow, so largest first is oldest first.
+        grid.set_view(ViewQuery {
+            sort: SortBy::FileSize,
+            descending: true,
+            ..ViewQuery::default()
+        });
+        assert_eq!(grid.len(&library), 10);
+        assert_eq!(grid.selection.ids, selected);
+        assert_eq!(grid.selection.focus, focus);
+        assert_eq!(selected_indices(&mut grid, &library), [6, 7, 8]);
+        assert!(grid.reanchor.is_some(), "scrolls back to the focus");
+    }
+
+    #[test]
+    fn reads_screenshots_a_chunk_at_a_time() {
+        let (_dir, library, mut grid) = library(450);
+        assert!(grid.loaded(0).is_none());
+        assert_eq!(grid.get(&library, 250).map(|s| s.id), Some(200));
+        assert!(grid.loaded(CHUNK).is_some());
+        assert!(grid.loaded(CHUNK - 1).is_none());
+        assert!(grid.loaded(2 * CHUNK).is_none());
+        assert!(grid.get(&library, 450).is_none());
+    }
+
+    /// Three days: 2 screenshots on the first, 5 on the second, 1 on the
+    /// third; shown newest day first.
+    fn days() -> (tempfile::TempDir, Library, Grid) {
+        let records: Vec<Record> = [0, 0, 1, 1, 1, 1, 1, 2]
+            .iter()
+            .enumerate()
+            .map(|(i, day)| record(i as u64, *day))
+            .collect();
+        let (dir, library, mut grid) = with(&records);
+        grid.set_view(ViewQuery {
+            group: GroupBy::Day,
+            ..ViewQuery::default()
+        });
+        grid.load(&library);
+        layout(&mut grid, 3);
+        (dir, library, grid)
+    }
+
+    #[test]
+    fn groups_get_headers_and_fold_away() {
+        let (_dir, _library, mut grid) = days();
+        let rows = &grid.layout.as_ref().expect("layout").rows;
+        assert_eq!(
+            rows,
+            &[
+                Row::Header { group: 0, start: 0 },
+                Row::Items { start: 0, end: 1 },
+                Row::Header { group: 1, start: 1 },
+                Row::Items { start: 1, end: 4 },
+                Row::Items { start: 4, end: 6 },
+                Row::Header { group: 2, start: 6 },
+                Row::Items { start: 6, end: 8 },
+            ]
+        );
+        grid.toggle_group(1);
+        layout(&mut grid, 3);
+        let l = grid.layout.as_ref().expect("layout");
+        assert_eq!(l.rows.len(), 5);
+        assert_eq!(l.row_of(2), None, "folded away");
+        assert_eq!(l.row_of(7), Some(4));
+        assert!(!grid.shown(3));
+        assert!(grid.shown(6));
+    }
+
+    #[test]
+    fn arrows_move_through_groups() {
+        use egui::Key;
+        let (_dir, _library, mut grid) = days();
+        let l = grid.layout.as_ref().expect("layout");
+        // Down from the lone first group into the next, keeping the column.
+        assert_eq!(l.step(0, Key::ArrowDown, 1), Some(1));
+        assert_eq!(l.step(2, Key::ArrowDown, 1), Some(5), "short row: its last");
+        assert_eq!(l.step(5, Key::ArrowDown, 1), Some(7));
+        assert_eq!(l.step(7, Key::ArrowUp, 1), Some(5));
+        assert_eq!(l.step(1, Key::ArrowUp, 1), Some(0));
+        // Left and right go on into the next row.
+        assert_eq!(l.step(0, Key::ArrowRight, 1), Some(1));
+        assert_eq!(l.step(3, Key::ArrowRight, 1), Some(4));
+        assert_eq!(l.step(4, Key::ArrowLeft, 1), Some(3));
+        assert_eq!(l.step(7, Key::ArrowRight, 1), Some(7), "the end");
+        assert_eq!(l.step(4, Key::End, 1), Some(7));
+        assert_eq!(
+            l.step(4, Key::PageDown, 9),
+            Some(6),
+            "last row, same column"
+        );
+        grid.toggle_group(1);
+        layout(&mut grid, 3);
+        let l = grid.layout.as_ref().expect("layout");
+        // A folded group is stepped over.
+        assert_eq!(l.step(0, Key::ArrowDown, 1), Some(6));
+        assert_eq!(l.step(6, Key::ArrowLeft, 1), Some(0));
+        assert_eq!(l.visible_near(3), Some(6));
+    }
+
+    #[test]
+    fn shift_ranges_skip_folded_groups() {
+        let (_dir, library, mut grid) = days();
+        grid.toggle_group(1);
+        grid.click(0, egui::Modifiers::NONE);
+        grid.click(6, SHIFT);
+        assert_eq!(selected_indices(&mut grid, &library), [0, 6]);
+    }
+
+    #[test]
+    fn headers_read_naturally() {
+        let today: jiff::civil::Date = "2026-12-21".parse().expect("date");
+        let label = |g, k| group_label(g, k, today);
+        assert_eq!(label(GroupBy::Day, Some("2026-12-21")), "Today");
+        assert_eq!(label(GroupBy::Day, Some("2026-12-20")), "Yesterday");
+        assert_eq!(
+            label(GroupBy::Day, Some("2026-12-14")),
+            "Monday 14 December 2026"
+        );
+        assert_eq!(label(GroupBy::Month, Some("2026-03")), "March 2026");
+        assert_eq!(label(GroupBy::SourceApp, Some("Firefox")), "Firefox");
+        assert_eq!(label(GroupBy::SourceApp, None), "Unknown app");
     }
 }
