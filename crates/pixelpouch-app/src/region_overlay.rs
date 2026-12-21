@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, CursorIcon, Event, Key, PointerButton, Pos2, Stroke, ViewportBuilder,
-    ViewportClass, ViewportCommand, ViewportId, pos2, vec2,
+    ViewportClass, ViewportCommand, ViewportId, WindowLevel, pos2, vec2,
 };
 use pixelpouch_capture::geometry::monitor_at;
 use pixelpouch_capture::{
@@ -37,6 +37,15 @@ const ANTS_SPEED: f32 = 12.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 /// Longest window title shown in the overlay's label, in characters.
 const MAX_TITLE_CHARS: usize = 60;
+
+/// Whether the windows are put on top once they exist instead of being
+/// created that way.
+///
+/// winit's fullscreen windows on Windows have neither a caption nor
+/// `WS_POPUP`, and DXGI refuses to create a swap chain for such a window while
+/// it is topmost (`DXGI_ERROR_INVALID_CALL`), which wgpu treats as fatal
+/// (#46). Making the window topmost once it has its swap chain is fine.
+const RAISE_AFTER_CREATION: bool = cfg!(windows);
 
 /// What the overlay wants after a frame.
 #[derive(Debug)]
@@ -88,6 +97,10 @@ struct State {
     focused: Option<usize>,
     /// Monitors whose window was found not to cover the monitor exactly.
     misplaced_warned: Vec<bool>,
+    /// Monitors whose window was put on top (see [`RAISE_AFTER_CREATION`]).
+    raised: Vec<bool>,
+    /// The selection is over; the windows are about to close.
+    done: bool,
     /// What a window asked for, waiting for [`RegionOverlay::show`].
     action: Option<Action>,
     /// The windows on screen; `Some` in window mode.
@@ -130,6 +143,8 @@ impl RegionOverlay {
             drag_owner: None,
             focused: None,
             misplaced_warned: vec![false; n],
+            raised: vec![!RAISE_AFTER_CREATION; n],
+            done: false,
             action: None,
             picker,
             hover: None,
@@ -156,19 +171,21 @@ impl RegionOverlay {
             .collect();
         for (index, info) in infos.into_iter().enumerate() {
             let id = ViewportId::from_hash_of(("pixelpouch-region-overlay", info.id.0));
-            let builder = ViewportBuilder::default()
+            let mut builder = ViewportBuilder::default()
                 .with_title("PixelPouch capture")
                 .with_decorations(false)
                 // Not `with_resizable(false)`: on X11 that pins the size
                 // hints to the default size and the window manager then
                 // refuses to make the window fullscreen.
                 .with_taskbar(false)
-                .with_always_on_top()
                 .with_has_shadow(false)
                 // Borderless fullscreen on this monitor. winit and xcap both
                 // list monitors in the OS's enumeration order, so the
                 // indices line up; `check_placement` warns if they don't.
                 .with_monitor(index);
+            if !RAISE_AFTER_CREATION {
+                builder = builder.with_always_on_top();
+            }
             let state = Arc::clone(&self.state);
             ctx.show_viewport_deferred(id, builder, move |ui, class| {
                 let mut state = lock(&state);
@@ -189,7 +206,7 @@ impl RegionOverlay {
         }
 
         let mut state = lock(&self.state);
-        match state.action.take() {
+        let outcome = match state.action.take() {
             None => Outcome::Pending,
             Some(Action::Cancel) => Outcome::Cancelled,
             Some(Action::Confirm) => {
@@ -212,7 +229,9 @@ impl RegionOverlay {
                     None => Outcome::Pending,
                 }
             }
-        }
+        };
+        state.done = !matches!(outcome, Outcome::Pending);
+        outcome
     }
 }
 
@@ -232,8 +251,21 @@ impl State {
             self.check_placement(&ctx, index, info, &map);
         }
 
+        // The first frame runs after the window got its swap chain.
+        if !std::mem::replace(&mut self.raised[index], true) {
+            ctx.send_viewport_cmd_to(id, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+
         if self.focused.is_none() && (info.is_primary || index == 0) {
             self.focus(&ctx, index, id);
+        }
+
+        if self.done {
+            // The window closes when the main window next runs its UI. Asking
+            // for more frames could keep it from getting there: Windows only
+            // delivers repaints when nothing else is waiting.
+            self.paint(ui, index, info, &map);
+            return None;
         }
 
         let action = self.handle_input(&ctx, index, id, &map);
