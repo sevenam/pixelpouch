@@ -66,6 +66,9 @@ pub struct Hotkeys {
     pub capture_window: String,
     /// Capture the full screen.
     pub capture_fullscreen: String,
+    /// Windows: also start a region capture with the Print Screen key,
+    /// taking it over from the Snipping Tool.
+    pub print_screen: bool,
 }
 
 impl Default for Hotkeys {
@@ -74,6 +77,7 @@ impl Default for Hotkeys {
             capture_region: "Ctrl+Shift+4".to_owned(),
             capture_window: "Ctrl+Shift+5".to_owned(),
             capture_fullscreen: "Ctrl+Shift+3".to_owned(),
+            print_screen: false,
         }
     }
 }
