@@ -1,1 +1,1 @@
-doc-valid-idents = ["PixelPouch", ".."]
+doc-valid-idents = ["PixelPouch", "SQLite", ".."]

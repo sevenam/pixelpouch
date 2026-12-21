@@ -25,6 +25,10 @@ rfd = "0.18"
 tempfile = "3"
 tracing = "0.1"
 image = { version = "0.25", default-features = false }
+rusqlite = { version = "0.44", features = ["bundled"] }
+blake3 = "1"
+jiff = "1"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
 # The desktop portal, for capture and global shortcuts on Wayland. async-io
 # lets zbus run its own executor, so a plain `block_on` drives requests.
