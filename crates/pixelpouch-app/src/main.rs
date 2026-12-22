@@ -8,6 +8,7 @@ mod clipboard;
 mod editor_canvas;
 mod editor_details;
 mod editor_page;
+mod editor_recent;
 mod events;
 mod hotkeys;
 mod image_loader;

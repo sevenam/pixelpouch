@@ -224,6 +224,8 @@ pub struct LibraryView {
     pub thumbnail_size: u32,
     /// The editor shows its details panel.
     pub show_details: bool,
+    /// The editor shows the newest screenshots at its bottom.
+    pub show_recent: bool,
     /// What the grid is ordered by.
     #[serde(deserialize_with = "known_or_default")]
     pub sort: SortBy,
@@ -251,6 +253,7 @@ impl Default for LibraryView {
         Self {
             thumbnail_size: 176,
             show_details: true,
+            show_recent: true,
             sort: SortBy::default(),
             descending: true,
             group: GroupBy::default(),
@@ -517,6 +520,7 @@ mod tests {
             library: LibraryView {
                 thumbnail_size: 240,
                 show_details: false,
+                show_recent: false,
                 sort: SortBy::FileSize,
                 descending: false,
                 group: GroupBy::Month,
@@ -592,6 +596,7 @@ mod tests {
         let settings = Settings::from_toml("[library]\nthumbnail_size = 5000\n").expect("parse");
         assert_eq!(settings.library.thumbnail_size(), 384);
         assert!(settings.library.show_details);
+        assert!(settings.library.show_recent);
     }
 
     #[test]

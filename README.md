@@ -70,6 +70,8 @@ Double-click a screenshot in the library, or press `Enter`, to open it in the ed
 
 The panel at the right shows its details. Its category and tags can be changed there, and **Copy text** copies the text in the screenshot. **Details** in the toolbar hides the panel.
 
+The strip at the bottom has the 100 newest screenshots, whatever the library is filtered by. Click one to open it, and scroll with the mouse wheel for older ones. **Recent** in the toolbar hides the strip.
+
 Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next. What was chosen last is kept for the next screenshot, also after a restart.
 
 Every change can be undone (`Ctrl+Z`) and made again (`Ctrl+Y` or `Ctrl+Shift+Z`), up to 500 steps back, until another screenshot is opened or PixelPouch quits. The tools have keys: `V` select, `A` arrow, `B` box, `E` ellipse, `H` highlight, `T` text and `P` pixelate.

@@ -1,6 +1,7 @@
 //! The editor: one screenshot with its annotations, a toolbar, and saving
 //! what was changed by itself. It also steps to the other screenshots in the
-//! library, and shows the details of this one at the right.
+//! library, and shows the details of this one at the right and the newest
+//! ones at the bottom.
 //!
 //! What the pointer and keys do to the annotations is in
 //! [`pixelpouch_editor::Editor`]; this hands it their input, and shows the
@@ -9,7 +10,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use pixelpouch_core::settings::AnnotationLooks;
+use pixelpouch_core::settings::{AnnotationLooks, LibraryView};
 use pixelpouch_editor::document::BLOCKS;
 use pixelpouch_editor::editor::main_color;
 use pixelpouch_editor::render::flatten;
@@ -23,6 +24,7 @@ use pixelpouch_library::{Library, Screenshot, annotations};
 
 use crate::editor_canvas::Canvas;
 use crate::editor_details::{self, COPY_TEXT, DetailsPanel};
+use crate::editor_recent::Recent;
 use crate::image_loader::ImageLoader;
 use crate::library_actions::{self, Command};
 use crate::library_grid::Grid;
@@ -167,6 +169,7 @@ pub struct Around<'a> {
     pub labels: &'a Labels,
     pub thumbs: &'a mut Thumbnails,
     pub loader: &'a mut ImageLoader,
+    pub recent: &'a mut Recent,
 }
 
 /// Where the screenshot is among the others.
@@ -256,6 +259,7 @@ enum Action {
     Go(Go),
     Favourite,
     ToggleDetails,
+    ToggleRecent,
     CopyText,
     Tool(Tool),
     Undo,
@@ -483,14 +487,14 @@ impl EditorPage {
     }
 
     /// Draws the page. `around` is `None` while the library isn't there.
-    /// `keys` is whether it may take keyboard input, and `looks` how new
-    /// annotations look, which is changed here. Returns what was asked of
-    /// the app.
+    /// `keys` is whether it may take keyboard input. `view` says which panels
+    /// to show and `looks` how new annotations look, which are changed here.
+    /// Returns what was asked of the app.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         mut around: Option<Around<'_>>,
-        show_details: &mut bool,
+        view: &mut LibraryView,
         keys: bool,
         looks: &mut AnnotationLooks,
     ) -> Option<Asked> {
@@ -500,7 +504,7 @@ impl EditorPage {
             place = self.place(around.grid, around.library);
         }
         let mut actions = Vec::new();
-        self.toolbar(ui, place, *show_details, &mut actions);
+        self.toolbar(ui, place, view, &mut actions);
         // What is typed on the image is not for the page.
         let is_typing = matches!(&self.state, State::Open(open) if open.editor.is_typing());
         if keys && !is_typing && !ui.ctx().egui_wants_keyboard_input() {
@@ -520,19 +524,29 @@ impl EditorPage {
             }
         }
         if actions.contains(&Action::ToggleDetails) {
-            *show_details = !*show_details;
+            view.show_details = !view.show_details;
+        }
+        if actions.contains(&Action::ToggleRecent) {
+            view.show_recent = !view.show_recent;
         }
         let mut asked = None;
         if let Some(around) = &mut around {
             asked = self.asked_of_library(&actions, place, around);
-            if *show_details {
-                let Around {
-                    library,
-                    grid,
-                    labels,
-                    ..
-                } = around;
-                let s = &self.screenshot;
+            let Around {
+                library,
+                grid,
+                labels,
+                thumbs,
+                recent,
+                ..
+            } = around;
+            let s = &self.screenshot;
+            if view.show_recent {
+                let clicked = recent.show(ui, library, grid.revision(), thumbs, s.id);
+                let open = clicked.filter(|id| *id != s.id).map(Command::Open);
+                asked = open.map(Asked::Command).or(asked);
+            }
+            if view.show_details {
                 let command = self.details.show(ui, s, library, labels, grid.search());
                 asked = command.map(Asked::Command).or(asked);
             }
@@ -610,6 +624,7 @@ impl EditorPage {
                 | Action::Go(_)
                 | Action::Favourite
                 | Action::ToggleDetails
+                | Action::ToggleRecent
                 | Action::CopyText => {}
                 Action::Tool(tool) => editor.choose(tool),
                 Action::Undo if !editor.can_undo() => {
@@ -662,7 +677,7 @@ impl EditorPage {
         &self,
         ui: &mut egui::Ui,
         place: Place,
-        show_details: bool,
+        view: &LibraryView,
         actions: &mut Vec<Action>,
     ) {
         let mut button = tool_button(actions);
@@ -699,25 +714,23 @@ impl EditorPage {
             actions.push(Action::Favourite);
         }
         let hint = "Show details, category, tags and the text in it (I)";
-        tool_button(actions)(
-            ui,
-            true,
-            show_details,
-            "Details",
-            hint,
-            Action::ToggleDetails,
-        );
+        let mut button = tool_button(actions);
+        let details = view.show_details;
+        button(ui, true, details, "Details", hint, Action::ToggleDetails);
+        let hint = "Show the newest screenshots at the bottom";
+        let recent = view.show_recent;
+        button(ui, true, recent, "Recent", hint, Action::ToggleRecent);
     }
 
     fn toolbar(
         &self,
         ui: &mut egui::Ui,
         place: Place,
-        show_details: bool,
+        view: &LibraryView,
         actions: &mut Vec<Action>,
     ) {
         ui.horizontal_wrapped(|ui| {
-            self.library_bar(ui, place, show_details, actions);
+            self.library_bar(ui, place, view, actions);
             let State::Open(open) = &self.state else {
                 return;
             };
