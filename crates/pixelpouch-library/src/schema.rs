@@ -183,6 +183,16 @@ const MIGRATIONS: &[&str] = &[
             SELECT * FROM search_rows WHERE id = new.screenshot_id;
     END;
     ",
+    // 5: the text recognised in a screenshot, with where each word is (#17):
+    // JSON, an array for each line, of `[word, left, top, width, height]` in
+    // pixels. Without a row it wasn't recognised yet; `[]` means there is no
+    // text. The text alone also goes to `screenshot_texts`, to be searched.
+    "
+    CREATE TABLE screenshot_ocr (
+        screenshot_id INTEGER PRIMARY KEY REFERENCES screenshots (id) ON DELETE CASCADE,
+        words         TEXT NOT NULL
+    ) STRICT;
+    ",
 ];
 
 /// The schema version this build creates and understands.

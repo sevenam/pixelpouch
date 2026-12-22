@@ -272,6 +272,8 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
     /// Launch PixelPouch when the user logs in.
     pub start_with_os: bool,
+    /// Recognise the text in screenshots, so they can be found by it.
+    pub recognize_text: bool,
     /// Capture behaviour.
     pub capture: CaptureOptions,
     /// Library browsing.
@@ -286,6 +288,7 @@ impl Default for Settings {
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,
+            recognize_text: true,
             capture: CaptureOptions::default(),
             library: LibraryView::default(),
         }

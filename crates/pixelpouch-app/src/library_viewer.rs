@@ -34,6 +34,11 @@ const ZOOM_STEP: f32 = 1.25;
 const WHEEL_POINTS_PER_DOUBLING: f32 = 240.0;
 /// How many smaller copies to make: 1/2, 1/4.
 const LEVELS: u32 = 2;
+/// Copies the text in the screenshot.
+const COPY_TEXT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::C,
+);
 
 /// A decoded image: the full size first, then smaller copies as they are
 /// made, in order.
@@ -383,6 +388,8 @@ struct Details {
     search: Search,
     tags: Vec<i64>,
     matches: Matches,
+    /// The text in it, if that was read.
+    text: Option<String>,
 }
 
 /// The viewer, open on one screenshot.
@@ -448,6 +455,13 @@ impl Viewer {
                 true
             }
             None => false,
+        }
+    }
+
+    /// The text in this screenshot was read just now.
+    pub fn text_read(&mut self, id: i64) {
+        if self.current.id == id {
+            self.details = None;
         }
     }
 
@@ -518,11 +532,17 @@ impl Viewer {
                     .unwrap_or_default();
                 let search = grid.search().clone();
                 let matches = Matches::find(&search, &self.current, labels, &tags);
+                let text = library
+                    .recognized_text(self.current.id)
+                    .inspect_err(|e| tracing::warn!(error = %e, "could not read the text"))
+                    .unwrap_or_default()
+                    .map(|t| t.text());
                 Details {
                     of,
                     search,
                     tags,
                     matches,
+                    text,
                 }
             });
             let known = &*self.details.insert(known);
@@ -599,8 +619,8 @@ impl Viewer {
     }
 
     /// Esc closes; arrows, Page Up/Down, Space, Home and End move; + - 0 1
-    /// zoom; I toggles the details; Ctrl+C, Delete, F and T act on the
-    /// image.
+    /// zoom; I toggles the details; Ctrl+C, Ctrl+Shift+C (copy the text),
+    /// Delete, F and T act on the image.
     fn keyboard(
         &mut self,
         ui: &egui::Ui,
@@ -644,6 +664,9 @@ impl Viewer {
         let current = || vec![self.current.clone()];
         if library_actions::copy_requested(ui) {
             input.action = Some(ViewerAction::Command(Command::Copy(current())));
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&COPY_TEXT)) {
+            input.action = Some(ViewerAction::Command(Command::CopyText(self.current.id)));
         }
         if pressed(Key::Delete) {
             input.action = Some(ViewerAction::Command(Command::Delete(current())));
@@ -949,9 +972,29 @@ fn details(
         action = Some(Command::AddTag(vec![s.id], name));
     }
     ui.add_space(8.0);
+    action = file_buttons(ui, s, known.text.as_deref()).or(action);
+    action.map(ViewerAction::Command)
+}
+
+/// The buttons under the details, for the screenshot itself. `text` is what
+/// was read in it, if that was done.
+fn file_buttons(ui: &mut egui::Ui, s: &Screenshot, text: Option<&str>) -> Option<Command> {
+    let mut action = None;
     ui.horizontal_wrapped(|ui| {
         if ui.button("Copy").clicked() {
             action = Some(Command::Copy(vec![s.clone()]));
+        }
+        let has_text = text.is_some_and(|t| !t.is_empty());
+        if ui
+            .add_enabled(has_text, egui::Button::new("Copy text"))
+            .on_hover_text(format!(
+                "Copy the text in the screenshot ({})",
+                ui.ctx().format_shortcut(&COPY_TEXT)
+            ))
+            .on_disabled_hover_text(no_text(text.is_some()))
+            .clicked()
+        {
+            action = Some(Command::CopyText(s.id));
         }
         if ui.button("Show file").clicked() {
             action = Some(Command::Reveal(vec![s.clone()]));
@@ -960,7 +1003,16 @@ fn details(
             action = Some(Command::Delete(vec![s.clone()]));
         }
     });
-    action.map(ViewerAction::Command)
+    action
+}
+
+/// Why there is no text to copy from a screenshot, which was `read` or not.
+pub fn no_text(read: bool) -> &'static str {
+    if read {
+        "No text was found in this screenshot."
+    } else {
+        "The text in this screenshot hasn't been read yet."
+    }
 }
 
 /// A capture time in the local time zone, e.g. "2026-12-21 14:53:07".

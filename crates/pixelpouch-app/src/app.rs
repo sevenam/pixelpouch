@@ -21,9 +21,10 @@ use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
 use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_search::SearchUi;
-use crate::library_viewer::{Browse, Loader, Viewer, ViewerAction};
+use crate::library_viewer::{self, Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui;
+use crate::text_reader::{self, TextReader};
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
 use crate::{autostart, settings_ui::SystemStatus};
@@ -145,6 +146,11 @@ struct LastCapture {
 struct LibraryState {
     writer: Option<Writer>,
     reader: Option<Library>,
+    /// Reads the text in screenshots; `None` when that is turned off.
+    text_reader: Option<TextReader>,
+    /// Text was read that the search in the grid now finds.
+    search_outdated: bool,
+    searched: Instant,
     /// Why the library could not be opened.
     error: Option<String>,
     count: Option<u64>,
@@ -167,6 +173,9 @@ struct LibraryState {
     /// The outcome of the last copy or delete, for a few seconds.
     notice: Option<Notice>,
 }
+
+/// How often search results change at most because of newly read text.
+const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long a notice stays up.
 const NOTICE_TIME: Duration = Duration::from_secs(4);
@@ -218,6 +227,9 @@ impl LibraryState {
         let mut state = Self {
             writer,
             reader,
+            text_reader: None,
+            search_outdated: false,
+            searched: Instant::now(),
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             count: None,
             grid: Grid::default(),
@@ -247,6 +259,43 @@ impl LibraryState {
         });
         if let Some(reader) = &self.reader {
             self.labels.reload(reader);
+        }
+    }
+
+    /// Starts or stops reading the text in screenshots.
+    fn read_text(&mut self, on: bool, root: &Path, sender: &EventSender) {
+        self.text_reader = (on && self.reader.is_some()).then(|| {
+            let sender = sender.clone();
+            TextReader::spawn(root, move |id| sender.send(Event::TextRead(id)))
+        });
+    }
+
+    /// The text in a screenshot was read.
+    fn text_read(&mut self, id: i64) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.text_read(id);
+        }
+        if let Some(reader) = &self.reader {
+            self.search_outdated |= reader
+                .has_words_of(id, self.search.search())
+                .inspect_err(|e| tracing::warn!(error = %e, "could not search new text"))
+                .unwrap_or_default();
+        }
+    }
+
+    /// Searches again if text was read that belongs in the results, but not
+    /// for each screenshot while going through the library.
+    fn update_search(&mut self, ctx: &egui::Context) {
+        if !self.search_outdated {
+            return;
+        }
+        let left = SEARCH_INTERVAL.saturating_sub(self.searched.elapsed());
+        if left.is_zero() {
+            self.grid.reset();
+            self.search_outdated = false;
+            self.searched = Instant::now();
+        } else {
+            ctx.request_repaint_after(left);
         }
     }
 
@@ -557,7 +606,8 @@ impl PixelPouchApp {
             }
         }
 
-        let library = LibraryState::open(ctx, &settings.library_dir, &sender);
+        let mut library = LibraryState::open(ctx, &settings.library_dir, &sender);
+        library.read_text(settings.recognize_text, &settings.library_dir, &sender);
 
         Self {
             section: Section::default(),
@@ -604,6 +654,13 @@ impl PixelPouchApp {
                 }
                 Event::Saved(saved) => {
                     self.capture_saved(ctx, *saved);
+                    None
+                }
+                Event::TextRead(id) => {
+                    if let Some(id) = id {
+                        self.library.text_read(id);
+                    }
+                    ctx.request_repaint();
                     None
                 }
             };
@@ -858,6 +915,8 @@ impl PixelPouchApp {
                     if std::mem::take(&mut self.window.restore_after_capture) {
                         self.show_main_window(ctx);
                     }
+                    // The text reader is let go on in the next frame.
+                    ctx.request_repaint();
                 }
             }
         }
@@ -957,6 +1016,9 @@ impl PixelPouchApp {
         if let (Ok(screenshot), Some(thumbnail)) = (&saved.result, &saved.thumbnail) {
             self.library.thumbs.insert_image(ctx, screenshot, thumbnail);
         }
+        if let (Ok(screenshot), Some(text_reader)) = (&saved.result, &self.library.text_reader) {
+            text_reader.read(screenshot.id);
+        }
         let failed =
             self.capture_saved_result(saved.capture, saved.result.map_err(|e| e.to_string()));
         if failed {
@@ -993,6 +1055,15 @@ impl PixelPouchApp {
             tracing::info!(library = %self.settings.library_dir.display(), "library location changed");
             // Saves still queued for the old library finish first.
             self.library = LibraryState::open(ctx, &self.settings.library_dir, &self.sender);
+        }
+        if self.settings.library_dir != self.saved.library_dir
+            || self.settings.recognize_text != self.saved.recognize_text
+        {
+            self.library.read_text(
+                self.settings.recognize_text,
+                &self.settings.library_dir,
+                &self.sender,
+            );
         }
         self.hotkeys.apply(&self.settings.hotkeys);
         if self.settings.start_with_os != self.saved.start_with_os {
@@ -1044,6 +1115,7 @@ impl PixelPouchApp {
     }
 
     fn library_ui(&mut self, ui: &mut egui::Ui) {
+        self.library.update_search(ui.ctx());
         // The viewer gets the whole page; the rest is the grid's header.
         if self.library.viewer.is_none() {
             self.library_header(ui);
@@ -1170,6 +1242,15 @@ impl PixelPouchApp {
                     screenshots(usize::try_from(count).unwrap_or(usize::MAX))
                 ));
             }
+            // A new capture alone is done before anyone could read this.
+            if let Some(text_reader::Status::Ready {
+                progress: Some(progress @ (_, 2..)),
+                ..
+            }) = self.library.text_reader.as_ref().map(TextReader::status)
+            {
+                ui.separator();
+                settings_ui::text_progress(ui, progress);
+            }
         });
         if let Some(last) = &self.last_capture {
             let (w, h) = last.capture.image.dimensions();
@@ -1231,6 +1312,17 @@ impl PixelPouchApp {
                         Notice::new(format!("Could not copy: {e}"), true)
                     }
                 });
+            }
+            Command::CopyText(id) => {
+                let notice = match reader.recognized_text(id).map(|t| t.map(|t| t.text())) {
+                    Ok(Some(text)) if !text.is_empty() => match self.clipboard.copy_text(text) {
+                        Ok(()) => Notice::new("Copied the text.", false),
+                        Err(e) => Notice::new(format!("Could not copy: {e}"), true),
+                    },
+                    Ok(read) => Notice::new(library_viewer::no_text(read.is_some()), false),
+                    Err(e) => Notice::new(format!("Could not copy: {e}"), true),
+                };
+                self.library.notice = Some(notice);
             }
             Command::Reveal(items) => {
                 library_actions::reveal(items.iter().map(|s| reader.file_path(s)).collect());
@@ -1495,6 +1587,7 @@ impl PixelPouchApp {
             hotkeys: &self.hotkeys,
             tray_error: self.tray_error.as_deref(),
             autostart_error: self.autostart_error.as_deref(),
+            text_reader: self.library.text_reader.as_ref().map(TextReader::status),
         };
         settings_ui::show(ui, &mut self.settings, &status);
     }
@@ -1503,6 +1596,9 @@ impl PixelPouchApp {
 impl eframe::App for PixelPouchApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+        if let Some(text_reader) = &self.library.text_reader {
+            text_reader.set_paused(!matches!(self.region, RegionCapture::Idle));
+        }
         // Also runs instead of `ui` when the hidden main window is skipped.
         // The capture is driven from `ui` because the overlay windows need a
         // UI pass, so ask for one.

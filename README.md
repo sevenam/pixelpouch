@@ -88,6 +88,8 @@ sudo apt install libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxr
   libxcb1-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev libgbm-dev libegl1-mesa-dev libdrm-dev
 ```
 
+To find screenshots by the text in them on Linux, PixelPouch uses Tesseract if it is installed (`sudo apt install tesseract-ocr`, plus e.g. `tesseract-ocr-deu` for other languages). Windows and macOS have text recognition built in.
+
 ## Checks
 
 ```sh

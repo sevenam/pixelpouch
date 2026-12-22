@@ -67,6 +67,9 @@ pub enum Event {
     ShortcutsChanged,
     /// The library writer finished saving a capture.
     Saved(Box<pixelpouch_library::SaveResult>),
+    /// The text in this screenshot was read; `None` if only how the text
+    /// reader is doing changed.
+    TextRead(Option<i64>),
 }
 
 /// Hands events to the UI thread and wakes it.

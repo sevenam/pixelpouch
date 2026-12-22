@@ -34,6 +34,10 @@ impl Clipboard {
             .map_err(|e| e.to_string())
     }
 
+    pub fn copy_text(&mut self, text: String) -> Result<(), String> {
+        self.open()?.set_text(text).map_err(|e| e.to_string())
+    }
+
     pub fn copy_image(&mut self, image: &RgbaImage) -> Result<(), String> {
         self.open()?
             .set_image(arboard::ImageData {

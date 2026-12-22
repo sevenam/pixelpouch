@@ -1,0 +1,63 @@
+[package]
+name = "pixelpouch-ocr"
+description = "PixelPouch text recognition, by the operating system's engine or Tesseract."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pixelpouch-core.workspace = true
+image.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+image = { workspace = true, features = ["png"] }
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSRange",
+    "NSString",
+    "objc2-core-foundation",
+] }
+objc2-vision = { workspace = true, features = [
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-foundation",
+] }
+
+[dev-dependencies]
+image = { workspace = true, features = ["png"] }
+
+# The workspace's lints, except that `unsafe` is denied rather than forbidden:
+# some of the macOS Vision bindings are only available as unsafe functions, so
+# that one module allows it.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "warn"
+dbg_macro = "warn"

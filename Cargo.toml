@@ -14,6 +14,7 @@ repository = "https://github.com/sevenam/pixelpouch"
 pixelpouch-core = { path = "crates/pixelpouch-core" }
 pixelpouch-capture = { path = "crates/pixelpouch-capture" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
+pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
 
 anyhow = "1"
@@ -39,6 +40,13 @@ pollster = "1"
 futures-util = { version = "0.3", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 windows-version = "0.1"
+# Windows.Media.Ocr.
+windows = "0.62"
+# Apple's Vision framework.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std"] }
+thread-priority = "3"
 # ksni talks to the tray over D-Bus, so Linux needs no GTK event loop.
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 global-hotkey = "0.11"

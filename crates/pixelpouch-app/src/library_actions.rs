@@ -17,6 +17,8 @@ pub enum Command {
     View(i64),
     OpenInEditor(Screenshot),
     Copy(Vec<Screenshot>),
+    /// Copy the text recognised in the screenshot with this id.
+    CopyText(i64),
     Reveal(Vec<Screenshot>),
     /// Asks for confirmation first.
     Delete(Vec<Screenshot>),

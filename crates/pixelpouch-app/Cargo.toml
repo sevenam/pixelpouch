@@ -15,6 +15,7 @@ path = "src/main.rs"
 pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
 pixelpouch-library.workspace = true
+pixelpouch-ocr.workspace = true
 pixelpouch-editor.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -29,6 +30,7 @@ arboard.workspace = true
 directories.workspace = true
 image.workspace = true
 jiff.workspace = true
+thread-priority.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["global_shortcuts"] }
