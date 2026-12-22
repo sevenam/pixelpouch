@@ -5,6 +5,7 @@
 //!   is saved as.
 //! - [`editor`] is what the pointer and keys do to it: selecting, moving,
 //!   resizing, reordering and drawing. It knows nothing of the UI toolkit.
+//! - [`text`] lays out the text among them.
 //! - [`render`] draws it. The screen and flattened copies both get their
 //!   pixels there, in the same tiles, so they can't differ.
 //!
@@ -15,8 +16,12 @@ pub mod editor;
 mod frame;
 pub mod geometry;
 pub mod render;
+pub mod text;
+mod typing;
 
 pub use document::{Color, Document, Ends, Head, Look, Object, Shape, Style};
 pub use editor::{Change, Editor, Handle, Hover, Tool};
 pub use geometry::{Point, Rect};
 pub use pixelpouch_core::{Error, Result};
+pub use text::{Lettering, Text};
+pub use typing::Step;

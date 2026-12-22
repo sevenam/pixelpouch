@@ -1,6 +1,6 @@
 //! Annotations of screenshots (#19): kept as objects in the sidecar, next
 //! to the original, which is never changed. The index only knows when they
-//! were last edited.
+//! were last edited, and the text in them, for searching.
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -59,6 +59,8 @@ impl Library {
             params![id, edited],
         )
         .map_err(db_err)?;
+        let text = document.text();
+        Self::set_text(&tx, "annotations", id, text.as_deref())?;
         let after = tx
             .query_row(&get, [id], screenshot_from_row)
             .map_err(db_err)?;
@@ -67,6 +69,7 @@ impl Library {
         let file = crate::layout::absolute(&self.root, &before.path);
         sidecar::update(&file, |s| {
             s.annotations = (*document != Document::default()).then(|| document.to_json());
+            s.annotation_text = text;
             s.edited_at = after.edited_at.map(sidecar::format_time);
         })
         .map_err(|e| Error::Annotations(e.to_string()))?;

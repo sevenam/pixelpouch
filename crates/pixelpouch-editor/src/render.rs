@@ -7,11 +7,12 @@
 
 use image::RgbaImage;
 use rayon::prelude::*;
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Transform};
+use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, PixmapPaint, Transform};
 
-use crate::document::{Color, Ends, Head, Object, Shape, Style};
+use crate::document::{Color, Ends, Head, Look, Object, Shape, Style};
 use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
+use crate::text::Text;
 
 /// Side of a tile, in pixels.
 pub const TILE: u32 = 256;
@@ -148,6 +149,8 @@ fn push_polygon(path: &mut PathBuilder, corners: &[Point]) {
 enum Layer {
     /// Fill an area with a colour.
     Fill(Path, FillRule, Color),
+    /// Show the coloured glyphs of a text, this opaque.
+    Pictures(Text, f32),
     /// Show the screenshot in squares of this size, in this area.
     Pixelate(Rect, f32),
 }
@@ -195,8 +198,37 @@ fn layers(object: &Object) -> Vec<Layer> {
             fill.into_iter().chain(line.flatten()).collect()
         }
         Shape::Pixelate { rect, block } => vec![Layer::Pixelate(*rect, *block)],
+        Shape::Text(text) => text_layers(text, color),
         Shape::Unknown => Vec::new(),
     }
+}
+
+fn text_layers(text: &Text, color: Color) -> Vec<Layer> {
+    let (laid, look) = (text.laid(), text.look());
+    let background = look.background.and_then(|color| {
+        let corners = Look {
+            outline: false,
+            corner: look.corner(),
+            ..Look::default()
+        };
+        let mut path = PathBuilder::new();
+        Frame::new(&text.frame(), 0.0, &corners)
+            .middle
+            .push(&mut path);
+        Some(Layer::Fill(path.finish()?, FillRule::Winding, color))
+    });
+    let place = Transform::from_translate(text.at().x, text.at().y);
+    let fill = |path: &Option<Path>, color| {
+        let path = path.clone()?.transform(place)?;
+        Some(Layer::Fill(path, FillRule::Winding, color))
+    };
+    let outline = look.outline.and_then(|color| fill(&laid.outline, color));
+    let pictures = (!laid.pictures.is_empty())
+        .then(|| Layer::Pictures(text.clone(), f32::from(color.a) / 255.0));
+    [background, outline, fill(&laid.letters, color), pictures]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Replaces what is in `area` of a tile by `base` in squares of `block`
@@ -414,6 +446,20 @@ impl<'a> Scene<'a> {
                         pixels.fill_path(path, &paint, *rule, place, None);
                     }
                 }
+                Layer::Pictures(text, opacity) => {
+                    let Some(mut pixels) = PixmapMut::from_bytes(out, tile.width, tile.height)
+                    else {
+                        continue;
+                    };
+                    let paint = PixmapPaint {
+                        opacity: *opacity,
+                        ..PixmapPaint::default()
+                    };
+                    let place = place.pre_translate(text.at().x, text.at().y);
+                    for p in &text.laid().pictures {
+                        pixels.draw_pixmap(p.x, p.y, p.pixels.as_ref(), &paint, place, None);
+                    }
+                }
                 Layer::Pixelate(area, block) => pixelate(base, tile, area, *block, out),
             }
         }
@@ -436,7 +482,7 @@ fn copy_premultiplied(base: &RgbaImage, tile: Tile, out: &mut [u8]) {
     }
 }
 
-fn premultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+pub(crate) fn premultiply([r, g, b, a]: [u8; 4]) -> [u8; 4] {
     let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
     [color.red(), color.green(), color.blue(), color.alpha()]
 }
@@ -510,6 +556,7 @@ mod tests {
 
     use super::*;
     use crate::document::Look;
+    use crate::text::Lettering;
 
     const RED: Rgba<u8> = Rgba([0xe5, 0x34, 0x3d, 0xff]);
 
@@ -798,5 +845,114 @@ mod tests {
             changed(&all, &moved),
             [&all[0], &moved[0], &all[4], &moved[4]]
         );
+    }
+
+    fn text(at: (f32, f32), text: &str, change: impl FnOnce(&mut Lettering)) -> Object {
+        let mut look = Lettering {
+            size: 30.0,
+            bold: false,
+            outline: None,
+            background: None,
+        };
+        change(&mut look);
+        let at = Point::new(at.0, at.1);
+        let shape = Shape::Text(Text::new(at, text, look, None));
+        Object::new(shape, style(4.0))
+    }
+
+    const WHITE: Color = Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+
+    #[test]
+    fn text_stays_within_its_bounds() {
+        let base = noise(600, 400);
+        for object in [
+            text((200.0, 200.0), "Ägypten jq\nÅ", |_| {}),
+            text((200.0, 200.0), "Ägypten jq\nÅ", |l| {
+                l.bold = true;
+                l.outline = Some(WHITE);
+            }),
+            text((200.0, 200.0), "Ägypten jq\nÅ", |l| {
+                l.background = Some(WHITE);
+            }),
+            // From the system's fonts, if it has them.
+            text((200.0, 200.0), "漢字 שלום 🎉", |l| {
+                l.outline = Some(WHITE);
+            }),
+        ] {
+            let mut image = base.clone();
+            flatten(&mut image, std::slice::from_ref(&object));
+            let bounds = object.bounds().expect("bounds").expand(1.0);
+            let mut drawn = 0;
+            for (x, y, p) in image.enumerate_pixels() {
+                if p != base.get_pixel(x, y) {
+                    drawn += 1;
+                    #[allow(clippy::cast_precision_loss)]
+                    let at = Point::new(x as f32, y as f32);
+                    assert!(bounds.contains(at), "{x},{y} {object:?}");
+                }
+            }
+            assert!(drawn > 500, "{drawn}");
+        }
+    }
+
+    #[test]
+    fn text_looks_the_same_wherever_it_is() {
+        let draw = |x: f32, y: f32| {
+            let mut image = RgbaImage::from_pixel(600, 600, Rgba([255; 4]));
+            let object = text((x, y), "Same", |l| l.outline = Some(RED_LINE));
+            flatten(&mut image, &[object]);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            image::imageops::crop_imm(&image, x as u32 - 5, y as u32 - 5, 120, 60).to_image()
+        };
+        // The second is across tiles. Where it is cut, a pixel of a smooth
+        // edge may come out a little different.
+        let (one, other) = (draw(10.0, 10.0), draw(220.0, 240.0));
+        let apart = one.as_raw().iter().zip(other.as_raw());
+        let most = apart.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most <= Some(64), "{most:?}");
+    }
+
+    const RED_LINE: Color = Color {
+        r: 200,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+
+    #[test]
+    fn typing_redraws_all_that_changes() {
+        let base = noise(600, 300);
+        let tiles = Tiles::new(600, 300);
+        let mut shown = base.clone();
+        let mut before: Vec<Object> = Vec::new();
+        for (words, background) in [
+            ("Q", None),
+            ("Qu\nij", Some(WHITE)),
+            ("Qui", None),
+            ("", None),
+        ] {
+            let after = vec![text((240.0, 230.0), words, |l| {
+                l.outline = Some(RED_LINE);
+                l.background = background;
+            })];
+            let scene = Scene::new(&after);
+            for i in changed(&before, &after).iter().flat_map(|o| tiles.of(o)) {
+                let tile = tiles.get(i);
+                let mut out = vec![0; (tile.width * tile.height * 4) as usize];
+                scene.draw(&base, tile, &mut out);
+                let out = RgbaImage::from_raw(tile.width, tile.height, out).expect("size");
+                image::imageops::replace(&mut shown, &out, tile.x.into(), tile.y.into());
+            }
+            let mut flat = base.clone();
+            flatten(&mut flat, &after);
+            assert!(shown == flat, "{words:?}");
+            before = after;
+        }
+        assert!(shown == base);
     }
 }

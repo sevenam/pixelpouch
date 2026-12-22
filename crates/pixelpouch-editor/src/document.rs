@@ -17,6 +17,10 @@
 //! `"outline": false`. An `ellipse` is the same, without corners. `pixelate`
 //! has a `"rect"` and a `"block"`, the size of its squares, and no colour.
 //!
+//! A `text` has `"at"`, its top left corner, `"text"`, a font `"size"` and a
+//! `"color"`. It may have `"bold": true`, the colours `"outline"` and
+//! `"background"`, and `"wrap"`, the width that lines are broken at.
+//!
 //! Objects are listed from the back to the front. What this build doesn't
 //! know, such as a type or a key from a newer one, is kept as it is. A
 //! change that older builds must not touch gets a new [`VERSION`]; they then
@@ -27,6 +31,7 @@ use serde_json::{Map, Value, json};
 use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
 use crate::render;
+use crate::text::{Lettering, Text};
 
 /// The format this build writes, and the newest it can read.
 pub const VERSION: u64 = 1;
@@ -35,6 +40,10 @@ pub const VERSION: u64 = 1;
 const MAX_COORDINATE: f32 = 1e6;
 /// Line widths beyond this too.
 const MAX_WIDTH: f32 = 1e4;
+
+/// The font sizes that can be read; the largest is well above what can be
+/// chosen.
+const FONT_SIZES: std::ops::RangeInclusive<f32> = 1.0..=1000.0;
 
 /// How large the squares of [`Shape::Pixelate`] can be. Smaller ones would
 /// hide too little.
@@ -184,6 +193,8 @@ pub enum Shape {
         /// The side of a square.
         block: f32,
     },
+    /// Of its [`Style`], only the colour counts.
+    Text(Text),
     /// Something from a newer build. It is kept, but not drawn, and can't
     /// be selected.
     Unknown,
@@ -218,6 +229,7 @@ impl Object {
             }
             Shape::Box { rect, look } => Some(Frame::new(rect, self.style.width, look).outer.rect),
             Shape::Pixelate { rect, .. } => Some(*rect),
+            Shape::Text(text) => Some(text.bounds()),
             Shape::Unknown => None,
         }
     }
@@ -232,6 +244,7 @@ impl Object {
             Shape::Arrow { from, to, ends } => area
                 .expand(render::arrow_reach(self.style.width, *ends))
                 .meets_segment(*from, *to),
+            Shape::Text(text) => text.bounds().meets(&area),
             _ => self.meets(&area),
         }
     }
@@ -249,6 +262,7 @@ impl Object {
                 frame.outer.meets(area) && !hollow
             }
             Shape::Pixelate { rect, .. } => rect.meets(area),
+            Shape::Text(text) => text.frame().meets(area),
             Shape::Unknown => false,
         }
     }
@@ -269,6 +283,7 @@ impl Object {
                 frame.outer.expand(reach).contains(p) && !hollow
             }
             Shape::Pixelate { rect, .. } => rect.expand(reach).contains(p),
+            Shape::Text(text) => text.frame().expand(reach).contains(p),
             Shape::Unknown => false,
         }
     }
@@ -280,6 +295,7 @@ impl Object {
                 *to = *to + by;
             }
             Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => *rect = rect.translate(by),
+            Shape::Text(text) => text.translate(by),
             Shape::Unknown => {}
         }
     }
@@ -320,6 +336,31 @@ impl Object {
                 set("block", number(*block));
                 return Value::Object(map);
             }
+            Shape::Text(text) => {
+                let Lettering {
+                    size,
+                    bold,
+                    outline,
+                    background,
+                } = text.look();
+                set("type", json!("text"));
+                set("at", numbers(&[text.at().x, text.at().y]));
+                set("text", json!(text.as_str()));
+                set("size", number(size));
+                set("color", json!(self.style.color.to_hex()));
+                if bold {
+                    set("bold", json!(true));
+                }
+                for (key, color) in [("outline", outline), ("background", background)] {
+                    if let Some(color) = color {
+                        set(key, json!(color.to_hex()));
+                    }
+                }
+                if let Some(wrap) = text.wrap() {
+                    set("wrap", number(wrap));
+                }
+                return Value::Object(map);
+            }
             Shape::Unknown => return Value::Object(map),
         }
         set("color", json!(self.style.color.to_hex()));
@@ -347,6 +388,7 @@ impl Object {
 }
 
 /// Reads an object's shape and style, and names the keys the shape is in.
+#[allow(clippy::too_many_lines)] // one short part for each kind
 fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static str])> {
     let (shape, keys): (_, &[&str]) = match map.get("type")?.as_str()? {
         "arrow" => {
@@ -371,10 +413,7 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
             let look = Look {
                 ellipse: kind == "ellipse",
                 outline: map.get("outline").map_or(Some(true), Value::as_bool)?,
-                fill: match map.get("fill") {
-                    Some(fill) => Some(Color::from_hex(fill.as_str()?)?),
-                    None => None,
-                },
+                fill: read_color(map, "fill")?,
                 corner: map.get("corner").map_or(Some(0.0), read_number)?.max(0.0),
             };
             let rect = read_rect(map)?;
@@ -387,6 +426,35 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
             let shape = Shape::Pixelate { rect, block };
             return Some((shape, Style::for_size(1, 1), &["rect", "block"]));
         }
+        "text" => {
+            let [x, y] = read_numbers(map.get("at")?)?;
+            let look = Lettering {
+                size: read_number(map.get("size")?).filter(|s| FONT_SIZES.contains(s))?,
+                bold: map.get("bold").map_or(Some(false), Value::as_bool)?,
+                outline: read_color(map, "outline")?,
+                background: read_color(map, "background")?,
+            };
+            let wrap = match map.get("wrap") {
+                Some(wrap) => Some(read_number(wrap).filter(|w| *w > 0.0)?),
+                None => None,
+            };
+            let text = map.get("text")?.as_str()?;
+            let style = Style {
+                color: Color::from_hex(map.get("color")?.as_str()?)?,
+                ..Style::for_size(1, 1)
+            };
+            let shape = Shape::Text(Text::new(Point::new(x, y), text, look, wrap));
+            let keys = &[
+                "at",
+                "text",
+                "size",
+                "bold",
+                "outline",
+                "background",
+                "wrap",
+            ];
+            return Some((shape, style, keys));
+        }
         _ => return None,
     };
     let style = Style {
@@ -394,6 +462,15 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
         width: read_number(map.get("width")?).filter(|w| *w > 0.0 && *w <= MAX_WIDTH)?,
     };
     Some((shape, style, keys))
+}
+
+/// A colour that may be left out; `None` if it is there but broken.
+#[allow(clippy::option_option)]
+fn read_color(map: &Map<String, Value>, key: &str) -> Option<Option<Color>> {
+    match map.get(key) {
+        Some(color) => Some(Some(Color::from_hex(color.as_str()?)?)),
+        None => Some(None),
+    }
 }
 
 /// A number, without decimals it doesn't need.
@@ -450,6 +527,21 @@ impl Document {
     #[must_use]
     pub fn has_unknown(&self) -> bool {
         self.objects.iter().any(|o| o.shape == Shape::Unknown)
+    }
+
+    /// The text in it, for searching; `None` if there is none.
+    #[must_use]
+    pub fn text(&self) -> Option<String> {
+        let texts: Vec<&str> = self
+            .objects
+            .iter()
+            .filter_map(|o| match &o.shape {
+                Shape::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n"))
     }
 
     #[must_use]
@@ -580,6 +672,24 @@ mod tests {
         assert!(matches!(doc.objects[2].shape, Shape::Pixelate { .. }));
         assert_eq!(doc.objects[3].shape, Shape::Unknown);
         assert_eq!(doc.to_json(), json);
+    }
+
+    #[test]
+    fn text_is_saved() {
+        let json = json!({"version": 1, "objects": [
+            {"type": "text", "at": [5, 6], "text": "Größe\nдва 三", "size": 24,
+             "color": "#e5343d", "bold": true, "outline": "#ffffff", "background": "#00000080",
+             "wrap": 300, "tilt": 3},
+            {"type": "text", "at": [5, 6], "text": "x", "size": 24, "color": "#e5343d"},
+            {"type": "text", "at": [5, 6], "text": "x", "size": 0, "color": "#e5343d"},
+            {"type": "text", "at": [5, 6], "text": " ", "size": 9, "color": "#e5343d"},
+        ]});
+        let doc = Document::from_json(json.clone()).expect("read");
+        assert!(matches!(doc.objects[0].shape, Shape::Text(_)));
+        assert_eq!(doc.objects[2].shape, Shape::Unknown);
+        assert_eq!(doc.to_json(), json);
+        assert_eq!(doc.text().as_deref(), Some("Größe\nдва 三\nx"));
+        assert_eq!(Document::default().text(), None);
     }
 
     #[test]

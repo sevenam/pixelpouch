@@ -13,6 +13,8 @@ image.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
 tiny-skia.workspace = true
+cosmic-text.workspace = true
+sys-locale.workspace = true
 
 [lints]
 workspace = true

@@ -11,8 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui;
 use pixelpouch_editor::document::BLOCKS;
 use pixelpouch_editor::editor::main_color;
+use pixelpouch_editor::text::SIZES;
 use pixelpouch_editor::{
-    Change, Color, Document, Editor, Ends, Handle, Head, Hover, Look, Point, Shape, Tool,
+    Change, Color, Document, Editor, Ends, Handle, Head, Hover, Lettering, Look, Point, Shape,
+    Step, Tool,
 };
 use pixelpouch_library::image::RgbaImage;
 use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
@@ -35,7 +37,7 @@ const HANDLE: f32 = 4.0;
 /// How many pixels the arrow keys move things with Shift.
 const BIG_NUDGE: f32 = 10.0;
 
-const TOOLS: [(Tool, &str, &str); 6] = [
+const TOOLS: [(Tool, &str, &str); 7] = [
     (Tool::Select, "Select", "Select, move and resize"),
     (
         Tool::Arrow,
@@ -56,6 +58,11 @@ const TOOLS: [(Tool, &str, &str); 6] = [
         Tool::Highlight,
         "Highlight",
         "Mark an area like a marker pen",
+    ),
+    (
+        Tool::Text,
+        "Text",
+        "Click to write there, or in text that is there already",
     ),
     (
         Tool::Pixelate,
@@ -153,6 +160,7 @@ enum Action {
     ToFront,
     ToBack,
     SelectAll,
+    EditText,
     Nudge(f32, f32),
     Cancel,
     Restyle(Change),
@@ -219,26 +227,24 @@ impl EditorPage {
         };
     }
 
-    /// Whether there are changes that aren't saved yet.
-    pub fn is_unsaved(&self) -> bool {
-        matches!(&self.state, State::Open(open) if open.is_unsaved())
-    }
-
     /// Saves changes if it is time to, or with `now` right away. Returns
     /// whether it saved any.
     pub fn save(&mut self, ctx: &egui::Context, library: Option<&mut Library>, now: bool) -> bool {
-        if !self.is_unsaved() {
-            return false;
-        }
         let State::Open(open) = &mut self.state else {
             return false;
         };
+        if now {
+            open.editor.finish();
+        }
+        if !open.is_unsaved() {
+            return false;
+        }
         let wait = if let Some((_, at)) = &open.failed {
             RETRY_AFTER.saturating_sub(at.elapsed())
         } else if now {
             Duration::ZERO
-        } else if open.editor.is_busy() {
-            // Letting go wakes the app up.
+        } else if open.editor.is_unfinished() {
+            // What finishes it wakes the app up.
             return false;
         } else {
             SAVE_AFTER.saturating_sub(open.since.elapsed())
@@ -246,9 +252,6 @@ impl EditorPage {
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return false;
-        }
-        if now {
-            open.editor.pointer_up();
         }
         let Some(library) = library else {
             // The app says so already, and saves them when it is back.
@@ -325,7 +328,11 @@ impl EditorPage {
                 return actions.contains(&Action::Close);
             }
         };
-        if keys && !ui.ctx().egui_wants_keyboard_input() {
+        if open.editor.is_typing() {
+            if keys {
+                typing(ui, &mut open.editor);
+            }
+        } else if keys && !ui.ctx().egui_wants_keyboard_input() {
             keyboard(ui, &mut actions);
         }
         let mut zoom_by = None;
@@ -343,6 +350,7 @@ impl EditorPage {
                 Action::ToFront => editor.bring_to_front(),
                 Action::ToBack => editor.send_to_back(),
                 Action::SelectAll => editor.select_all(),
+                Action::EditText => editor.edit_selected(),
                 Action::Nudge(x, y) => editor.nudge(x, y),
                 Action::Cancel => {
                     editor.cancel();
@@ -462,7 +470,7 @@ fn style_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
     let shape = subject.as_ref().map(|o| &o.shape);
     let has_line = match shape {
         Some(Shape::Box { look, .. }) => look.outline,
-        Some(Shape::Pixelate { .. }) => false,
+        Some(Shape::Pixelate { .. } | Shape::Text(_)) => false,
         _ => true,
     };
     if has_line {
@@ -485,6 +493,9 @@ fn style_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
             change = slider(ui, "Squares", *block, BLOCKS)
                 .map(Change::Block)
                 .or(change);
+        }
+        Some(Shape::Text(text)) => {
+            change = text_bar(ui, &text.look(), style.color).or(change);
         }
         Some(Shape::Unknown) | None => {}
     }
@@ -597,6 +608,53 @@ fn box_bar(ui: &mut egui::Ui, look: &Look, line: Color, selected: bool) -> Optio
     change
 }
 
+/// `color` is that of the letters.
+fn text_bar(ui: &mut egui::Ui, look: &Lettering, color: Color) -> Option<Change> {
+    let mut change = slider(ui, "Size", look.size, SIZES).map(Change::Size);
+    if toggle(ui, look.bold, "Bold", "Thicker letters") {
+        change = Some(Change::Bold(!look.bold));
+    }
+    for (current, label, hint, make) in [
+        (
+            look.outline,
+            "Outline",
+            "Draw a line around the letters, so they stand out",
+            Change::TextOutline as fn(_) -> _,
+        ),
+        (
+            look.background,
+            "Background",
+            "Put a box behind the text, so it stands out",
+            Change::Background,
+        ),
+    ] {
+        ui.separator();
+        if toggle(ui, current.is_some(), label, hint) {
+            change = Some(make(current.is_none().then(|| contrast(color))));
+        }
+        if let Some(current) = current {
+            let hint = "Its colour, and how see-through it is";
+            change = custom_color(ui, current, hint)
+                .map(|c| make(Some(c)))
+                .or(change);
+        }
+    }
+    change
+}
+
+/// White or nearly black, whichever is easier to tell from `color`.
+fn contrast(color: Color) -> Color {
+    let [r, g, b] = [color.r, color.g, color.b].map(u32::from);
+    let is_bright = r * 299 + g * 587 + b * 114 > 150 * 1000;
+    let c = if is_bright { 0x1a } else { 0xff };
+    Color {
+        r: c,
+        g: c,
+        b: c,
+        a: u8::MAX,
+    }
+}
+
 /// A button to pick a colour; `chosen` marks the current one.
 fn swatch(ui: &mut egui::Ui, name: &str, color: Color, chosen: bool) -> egui::Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
@@ -621,6 +679,106 @@ fn swatch(ui: &mut egui::Ui, name: &str, color: Color, chosen: bool) -> egui::Re
         response.surrender_focus();
     }
     response.on_hover_text(name)
+}
+
+/// What has the keyboard while text is typed on the image.
+fn typing_id() -> egui::Id {
+    egui::Id::unique("editor-typing")
+}
+
+/// Hands the editor what is typed, while no other widget has the keyboard.
+fn typing(ui: &egui::Ui, editor: &mut Editor) {
+    let id = typing_id();
+    let filter = egui::EventFilter {
+        tab: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: true,
+    };
+    let has_focus = ui.memory_mut(|m| {
+        // Buttons and sliders give it back by letting go of it.
+        if m.focused().is_none() {
+            m.request_focus(id);
+        }
+        m.set_focus_lock_filter(id, filter);
+        m.has_focus(id)
+    });
+    if !has_focus {
+        return;
+    }
+    let is_mac = ui.ctx().os().is_mac();
+    for event in ui.input(|i| i.filtered_events(&filter)) {
+        match event {
+            egui::Event::Text(text) | egui::Event::Paste(text) => editor.insert(&text),
+            egui::Event::Copy | egui::Event::Cut => {
+                let selected = editor.selected_text();
+                if !selected.is_empty() {
+                    ui.copy_text(selected.to_owned());
+                    if event == egui::Event::Cut {
+                        editor.insert("");
+                    }
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => editor.compose(&text),
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                // Shown first, as an empty one may only end what is composed.
+                editor.compose(&text);
+                if !text.is_empty() {
+                    editor.insert(&text);
+                }
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => typing_key(editor, key, modifiers, is_mac),
+            _ => {}
+        }
+        if !editor.is_typing() {
+            // The rest is not for the text.
+            ui.memory_mut(|m| m.surrender_focus(id));
+            break;
+        }
+    }
+}
+
+fn typing_key(editor: &mut Editor, key: egui::Key, modifiers: egui::Modifiers, is_mac: bool) {
+    use egui::Key;
+    let command = modifiers.command;
+    let word = if is_mac { modifiers.alt } else { command };
+    // On a Mac, Cmd with an arrow goes as far as it can.
+    let far = is_mac && command;
+    let step = match key {
+        Key::ArrowLeft if far => Step::LineStart,
+        Key::ArrowRight if far => Step::LineEnd,
+        Key::ArrowUp if far => Step::Start,
+        Key::ArrowDown if far => Step::End,
+        Key::ArrowLeft if word => Step::WordLeft,
+        Key::ArrowRight if word => Step::WordRight,
+        Key::ArrowLeft => Step::Left,
+        Key::ArrowRight => Step::Right,
+        Key::ArrowUp => Step::Up,
+        Key::ArrowDown => Step::Down,
+        Key::Home if command => Step::Start,
+        Key::End if command => Step::End,
+        Key::Home => Step::LineStart,
+        Key::End => Step::LineEnd,
+        Key::Backspace if far => return editor.erase(Step::LineStart),
+        Key::Backspace if word => return editor.erase(Step::PreviousWord),
+        Key::Backspace => return editor.erase(Step::Previous),
+        Key::Delete if word => return editor.erase(Step::NextWord),
+        Key::Delete => return editor.erase(Step::Next),
+        Key::Enter if command => return editor.finish(),
+        Key::Enter => return editor.insert("\n"),
+        Key::A if command => return editor.select_all_text(),
+        Key::Escape => {
+            editor.cancel();
+            return;
+        }
+        _ => return,
+    };
+    editor.go(step, modifiers.shift);
 }
 
 fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
@@ -666,6 +824,7 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
             (Key::Delete, Action::Delete),
             (Key::Backspace, Action::Delete),
             (Key::Escape, Action::Cancel),
+            (Key::Enter, Action::EditText),
             (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
             (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
             (Key::Minus, Action::ZoomBy(1.0 / ZOOM_STEP)),
@@ -691,7 +850,7 @@ fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f
     }
 
     // Dragging with the middle button, or while Space is down, pans.
-    let space = ui.input(|i| i.key_down(egui::Key::Space));
+    let space = !open.editor.is_typing() && ui.input(|i| i.key_down(egui::Key::Space));
     let pans = response.dragged_by(egui::PointerButton::Middle)
         || (space && !open.editor.is_busy() && response.dragged());
     let view = zoom.update(
@@ -719,6 +878,7 @@ fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f
 
     open.canvas.paint(&painter, &view, open.editor.objects());
     selection(&painter, &open.editor, &view, per_point);
+    typed(ui, &painter, &open.editor, &view, per_point);
     painter.text(
         rect.left_bottom() + egui::vec2(8.0, -8.0),
         egui::Align2::LEFT_BOTTOM,
@@ -774,8 +934,15 @@ fn pointer(
             editor.pointer_up();
         }
     }
+    if response.double_clicked()
+        && !pans
+        && let Some(p) = at
+    {
+        editor.double_click(to_image(p), reach);
+    }
     if let Some(p) = response.hover_pos() {
         let icon = match editor.hover(to_image(p), reach) {
+            Hover::Text => egui::CursorIcon::Text,
             _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
             Hover::Handle(Handle::From | Handle::To) => egui::CursorIcon::Crosshair,
             Hover::Handle(Handle::Side(0, _)) => egui::CursorIcon::ResizeVertical,
@@ -786,6 +953,48 @@ fn pointer(
             Hover::Nothing => egui::CursorIcon::Default,
         };
         ui.ctx().set_cursor_icon(icon);
+    }
+}
+
+/// Shows the cursor and what is selected in the text being typed, and tells
+/// input methods where that is.
+fn typed(ui: &egui::Ui, painter: &egui::Painter, editor: &Editor, view: &View, per_point: f32) {
+    let Some(caret) = editor.caret() else {
+        return;
+    };
+    let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
+    let to_rect =
+        |r: pixelpouch_editor::Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
+    for part in editor.selected_text_boxes() {
+        painter.rect_filled(to_rect(part), 0.0, ACCENT.gamma_multiply(0.35));
+    }
+    for part in editor.composing_boxes() {
+        let part = to_rect(part);
+        let line = egui::Stroke::new(1.5, ACCENT);
+        painter.hline(part.x_range(), part.bottom(), line);
+    }
+    let caret = to_rect(caret);
+    // Seen on any screenshot. It doesn't blink, so nothing is redrawn while
+    // nothing happens.
+    painter.rect_filled(
+        caret.expand2(egui::vec2(2.0, 1.0)),
+        1.0,
+        egui::Color32::WHITE,
+    );
+    painter.rect_filled(caret.expand2(egui::vec2(1.0, 0.0)), 0.0, ACCENT);
+
+    // Keeps the keyboard for the next frame, if it has it.
+    let id = typing_id();
+    let area = ui.interact(caret, id, egui::Sense::focusable_noninteractive());
+    if area.has_focus() {
+        ui.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Normal,
+                rect: painter.clip_rect(),
+                cursor_rect: caret,
+                should_interrupt_composition: false,
+            });
+        });
     }
 }
 

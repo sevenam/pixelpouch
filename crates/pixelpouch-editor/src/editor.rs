@@ -8,12 +8,17 @@ use std::collections::BTreeSet;
 
 use crate::document::{BLOCKS, Color, Document, Ends, Look, Object, Shape, Style};
 use crate::geometry::{Point, Rect};
+use crate::text::{Lettering, Text};
+use crate::typing::{Step, Typing};
 
 /// How much of what is moved has to stay on the screenshot, so that it
 /// can't get lost.
 const KEEP_VISIBLE: f32 = 8.0;
 /// How far a copy is put from the original.
 const DUPLICATE_OFFSET: f32 = 16.0;
+/// How much room new text gets at least before its lines are broken, as a
+/// multiple of its size.
+const TEXT_ROOM: f32 = 4.0;
 
 /// What pressing the pointer down does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -30,6 +35,8 @@ pub enum Tool {
     Highlight,
     /// Draw an area that hides what is in it.
     Pixelate,
+    /// Place text and type it, or change some that is there.
+    Text,
 }
 
 /// A change to how objects look.
@@ -49,6 +56,13 @@ pub enum Change {
     Corner(f32),
     /// The size of the squares of pixelated areas.
     Block(f32),
+    /// The font size of text.
+    Size(f32),
+    Bold(bool),
+    /// The colour of the line around letters, or none.
+    TextOutline(Option<Color>),
+    /// The colour of the box behind text, or none.
+    Background(Option<Color>),
 }
 
 /// The colour that an object is known by: that of its line, or its fill if
@@ -57,7 +71,7 @@ pub enum Change {
 pub fn main_color(object: &Object) -> Option<Color> {
     match &object.shape {
         Shape::Box { look, .. } if !look.outline => look.fill,
-        Shape::Arrow { .. } | Shape::Box { .. } => Some(object.style.color),
+        Shape::Arrow { .. } | Shape::Box { .. } | Shape::Text(_) => Some(object.style.color),
         Shape::Pixelate { .. } | Shape::Unknown => None,
     }
 }
@@ -83,6 +97,21 @@ impl Change {
             }
             (Self::Corner(corner), Shape::Box { look, .. }) => look.corner = corner,
             (Self::Block(new), Shape::Pixelate { block, .. }) => *block = new,
+            (_, Shape::Text(text)) => {
+                let mut look = text.look();
+                self.apply_to_text(&mut look);
+                text.set_look(look);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_to_text(self, look: &mut Lettering) {
+        match self {
+            Self::Size(size) => look.size = size,
+            Self::Bold(bold) => look.bold = bold,
+            Self::TextOutline(outline) => look.outline = outline,
+            Self::Background(background) => look.background = background,
             _ => {}
         }
     }
@@ -105,6 +134,8 @@ pub enum Handle {
 pub enum Hover {
     Handle(Handle),
     Object,
+    /// Text that can be typed into there, or would be placed.
+    Text,
     Nothing,
 }
 
@@ -134,6 +165,8 @@ enum Gesture {
         /// What was selected already, and stays so.
         before: BTreeSet<usize>,
     },
+    /// Selecting some of the text being typed.
+    SelectText,
     /// Drawing the topmost object.
     Draw { start: Point },
 }
@@ -148,6 +181,7 @@ struct Defaults {
     /// The colour of highlights.
     highlight: Color,
     block: f32,
+    text: Lettering,
 }
 
 /// The annotations of a screenshot being edited.
@@ -160,6 +194,8 @@ pub struct Editor {
     /// How new objects look.
     new: Defaults,
     gesture: Option<Gesture>,
+    /// The text being typed, which is all that is selected then.
+    typing: Option<Typing>,
     /// Of the screenshot.
     area: Rect,
     /// How far the pointer moves at least to drag something.
@@ -179,6 +215,15 @@ pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
                 .flat_map(|(v, y)| x.iter().map(move |(h, x)| (*h, *v, Point::new(*x, *y))))
                 .filter(|(h, v, _)| (*h, *v) != (0, 0))
                 .map(|(h, v, p)| (Handle::Side(h, v), p))
+                .collect()
+        }
+        Shape::Text(text) => {
+            let frame = text.frame();
+            let (min, max, middle) = (frame.min, frame.max, frame.center().y);
+            [(-1, min.y), (0, middle), (1, max.y)]
+                .into_iter()
+                .flat_map(|(v, y)| [(-1, v, min.x, y), (1, v, max.x, y)])
+                .map(|(h, v, x, y)| (Handle::Side(h, v), Point::new(x, y)))
                 .collect()
         }
         Shape::Unknown => Vec::new(),
@@ -220,6 +265,7 @@ fn box_corner(anchor: Point, p: Point, snap: bool) -> Point {
 
 /// Moves a handle of `object` by `by`. With `snap`, an arrow keeps to steps
 /// of 45 degrees, and a box dragged by a corner becomes square.
+/// Text changes its size, or where its lines are broken.
 fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
     match (&mut object.shape, handle) {
         (Shape::Arrow { from, to, .. }, Handle::From) => *from = line_end(*to, *from + by, snap),
@@ -249,6 +295,10 @@ fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
             // Dragged past the opposite side, it turns over.
             *rect = Rect::from_corners(stays, corner);
         }
+        (Shape::Text(text), Handle::Side(h, v)) => {
+            let before = text.clone();
+            text.resize(&before, h, v, by);
+        }
         _ => {}
     }
 }
@@ -276,8 +326,15 @@ impl Editor {
                 block: (size.x.max(size.y) / 100.0)
                     .round()
                     .clamp(*BLOCKS.start(), *BLOCKS.end()),
+                text: Lettering {
+                    size: (size.x.max(size.y) / 60.0).round().clamp(16.0, 100.0),
+                    bold: false,
+                    outline: None,
+                    background: None,
+                },
             },
             gesture: None,
+            typing: None,
             area: Rect::from_corners(Point::default(), size),
             slop: 0.0,
         }
@@ -306,7 +363,7 @@ impl Editor {
     /// Chooses a tool. One that draws lets go of the selection, so that the
     /// looks shown and changed are those of what it draws.
     pub fn choose(&mut self, tool: Tool) {
-        self.pointer_up();
+        self.finish();
         self.tool = tool;
         if tool != Tool::Select {
             self.selected.clear();
@@ -344,6 +401,9 @@ impl Editor {
             Change::Fill(fill) if !highlight => new.look.fill = fill,
             Change::Corner(corner) if !highlight => new.look.corner = corner,
             Change::Block(block) => new.block = block,
+            Change::Size(_) | Change::Bold(_) | Change::TextOutline(_) | Change::Background(_) => {
+                change.apply_to_text(&mut new.text);
+            }
             // Only for what is selected: a tool either draws lines or not.
             Change::Fill(_) | Change::Corner(_) | Change::Outline(_) => {}
         }
@@ -361,6 +421,7 @@ impl Editor {
             look,
             highlight,
             block,
+            text,
         } = self.new;
         let shape = match self.tool {
             Tool::Select => return None,
@@ -387,14 +448,17 @@ impl Editor {
                 },
             },
             Tool::Pixelate => Shape::Pixelate { rect, block },
+            Tool::Text => Shape::Text(Text::new(p, "", text, None)),
         };
         Some(Object::new(shape, style))
     }
 
-    /// The handles to show: those of the selected object, if it is one.
+    /// The handles to show: those of the selected object, if it is one and
+    /// not being typed.
     #[must_use]
     pub fn handles(&self) -> Vec<(Handle, Point)> {
         self.only_selected()
+            .filter(|_| self.typing.is_none())
             .map(|i| handles(&self.document.objects[i]))
             .unwrap_or_default()
     }
@@ -421,6 +485,16 @@ impl Editor {
         self.gesture.is_some()
     }
 
+    /// Whether what there is now is only for a moment, and not to be saved:
+    /// something is being dragged or composed, or text has yet to be typed.
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool {
+        let typing = self
+            .typed()
+            .is_some_and(|(typing, text)| typing.is_composing() || text.as_str().trim().is_empty());
+        self.is_busy() || typing
+    }
+
     fn object_at(&self, p: Point, reach: f32) -> Option<usize> {
         // An object right under the pointer goes before one next to it.
         [0.0, reach].into_iter().find_map(|reach| {
@@ -443,7 +517,10 @@ impl Editor {
     /// What pressing at `p` would take hold of.
     #[must_use]
     pub fn hover(&self, p: Point, reach: f32) -> Hover {
-        if self.tool != Tool::Select {
+        let on_text = self.typed().is_some_and(|(_, t)| t.frame().contains(p));
+        if on_text || self.tool == Tool::Text {
+            Hover::Text
+        } else if self.tool != Tool::Select {
             Hover::Nothing
         } else if let Some(handle) = self.handle_at(p, reach) {
             Hover::Handle(handle)
@@ -456,16 +533,189 @@ impl Editor {
 
     /// The pointer went down at `p`. `add` is whether to add to the
     /// selection (Shift). Things up to `reach` away are hit, and moving less
-    /// than `slop` is a click.
+    /// than `slop` is a click. Text being typed is finished, unless it is
+    /// what was pressed.
     pub fn pointer_down(&mut self, p: Point, add: bool, reach: f32, slop: f32) {
         self.pointer_up();
         self.slop = slop;
+        if let Some((typing, text)) = self.typed_mut() {
+            if text.frame().contains(p) {
+                typing.point(text, p, add);
+                self.gesture = Some(Gesture::SelectText);
+                return;
+            }
+            self.finish();
+        }
+        if self.tool == Tool::Text {
+            return self.text_down(p, reach);
+        }
         let Some(object) = self.new_object(p.round()) else {
             return self.select_down(p, add, reach);
         };
         self.document.objects.push(object);
         self.selected = BTreeSet::from([self.document.objects.len() - 1]);
         self.gesture = Some(Gesture::Draw { start: p.round() });
+    }
+
+    /// Starts typing at `p`: in the text there, or new text.
+    fn text_down(&mut self, p: Point, reach: f32) {
+        self.tool = Tool::Select;
+        if self.edit_text_at(p, reach) {
+            return;
+        }
+        let Defaults { style, text, .. } = self.new;
+        // Broken at the edge of the screenshot, but not right away.
+        let least = text.size * TEXT_ROOM;
+        let edge = self.area.max.x - text.padding();
+        let x = p.x.min(edge - least).max(0.0).round();
+        let wrap = (edge - x).max(least).round();
+        let mut text = Text::new(Point::new(x, 0.0), "", text, Some(wrap));
+        // The cursor is where the click was.
+        let middle = text.frame().center().y;
+        text.translate(Point::new(0.0, (p.y - middle).round()));
+        let objects = &mut self.document.objects;
+        objects.push(Object::new(Shape::Text(text), style));
+        self.edit(self.document.objects.len() - 1, p);
+    }
+
+    /// Starts typing in the text at `p`, if it is there.
+    fn edit_text_at(&mut self, p: Point, reach: f32) -> bool {
+        let is_text = |i: &usize| matches!(self.document.objects[*i].shape, Shape::Text(_));
+        let found = self.object_at(p, reach).filter(is_text);
+        if let Some(index) = found {
+            self.edit(index, p);
+        }
+        found.is_some()
+    }
+
+    /// Starts typing in a text, with the cursor nearest to `p`.
+    fn edit(&mut self, index: usize, p: Point) {
+        if let Shape::Text(text) = &self.document.objects[index].shape {
+            self.typing = Some(Typing::new(index, text.hit(p)));
+            self.selected = BTreeSet::from([index]);
+        }
+    }
+
+    /// The pointer was clicked twice at `p`: types in the text there, or
+    /// selects a word if it is being typed already.
+    pub fn double_click(&mut self, p: Point, reach: f32) {
+        self.pointer_up();
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.select_word(text);
+        } else if self.tool == Tool::Select {
+            self.edit_text_at(p, reach);
+        }
+    }
+
+    /// Starts typing at the end of the selected object, if it is a text.
+    pub fn edit_selected(&mut self) {
+        self.finish();
+        if let Some(index) = self.only_selected()
+            && let Shape::Text(text) = &self.document.objects[index].shape
+        {
+            let end = text.frame().max;
+            self.edit(index, end);
+        }
+    }
+
+    /// The text being typed.
+    fn typed(&self) -> Option<(&Typing, &Text)> {
+        let typing = self.typing.as_ref()?;
+        match &self.document.objects.get(typing.index)?.shape {
+            Shape::Text(text) => Some((typing, text)),
+            _ => None,
+        }
+    }
+
+    fn typed_mut(&mut self) -> Option<(&mut Typing, &mut Text)> {
+        let typing = self.typing.as_mut()?;
+        match &mut self.document.objects.get_mut(typing.index)?.shape {
+            Shape::Text(text) => Some((typing, text)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    /// Types this in place of what is selected.
+    pub fn insert(&mut self, new: &str) {
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.insert(text, new);
+        }
+    }
+
+    /// Shows what an input method is composing, instead of what it was.
+    pub fn compose(&mut self, new: &str) {
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.compose(text, new);
+        }
+    }
+
+    /// Removes the selected text, or else that up to where `step` leads.
+    pub fn erase(&mut self, step: Step) {
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.erase(text, step);
+        }
+    }
+
+    /// Moves the cursor; with `extend`, what it passes is selected.
+    pub fn go(&mut self, step: Step, extend: bool) {
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.go(text, step, extend);
+        }
+    }
+
+    pub fn select_all_text(&mut self) {
+        if let Some((typing, text)) = self.typed_mut() {
+            typing.select_all(text);
+        }
+    }
+
+    /// What is selected of the text being typed.
+    #[must_use]
+    pub fn selected_text(&self) -> &str {
+        self.typed()
+            .map_or("", |(typing, text)| typing.selected(text))
+    }
+
+    /// Where the cursor is while typing; it has no width.
+    #[must_use]
+    pub fn caret(&self) -> Option<Rect> {
+        self.typed().map(|(typing, text)| typing.caret(text))
+    }
+
+    /// The boxes behind the selected text.
+    #[must_use]
+    pub fn selected_text_boxes(&self) -> Vec<Rect> {
+        self.typed()
+            .map(|(typing, text)| typing.selected_boxes(text))
+            .unwrap_or_default()
+    }
+
+    /// The boxes behind what an input method is composing.
+    #[must_use]
+    pub fn composing_boxes(&self) -> Vec<Rect> {
+        self.typed()
+            .map(|(typing, text)| typing.composing_boxes(text))
+            .unwrap_or_default()
+    }
+
+    /// Ends what is being done: a drag as if the pointer came up, and
+    /// typing. Text with nothing in it is removed.
+    pub fn finish(&mut self) {
+        self.pointer_up();
+        let blank = self
+            .typed()
+            .is_some_and(|(_, text)| text.as_str().trim().is_empty());
+        if let Some(typing) = self.typing.take()
+            && blank
+        {
+            self.document.objects.remove(typing.index);
+            self.selected.clear();
+        }
     }
 
     fn select_down(&mut self, p: Point, add: bool, reach: f32) {
@@ -515,9 +765,15 @@ impl Editor {
     /// arrow being drawn or changed keeps to steps of 45 degrees, and a box
     /// is square.
     pub fn pointer_move(&mut self, p: Point, snap: bool) {
+        if matches!(self.gesture, Some(Gesture::SelectText)) {
+            if let Some((typing, text)) = self.typed_mut() {
+                typing.point(text, p, true);
+            }
+            return;
+        }
         let objects = &mut self.document.objects;
         match &mut self.gesture {
-            None => {}
+            None | Some(Gesture::SelectText) => {}
             Some(Gesture::Move {
                 start,
                 before,
@@ -560,7 +816,7 @@ impl Editor {
                         Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => {
                             *rect = Rect::from_corners(*start, box_corner(*start, p, snap));
                         }
-                        Shape::Unknown => {}
+                        Shape::Text(_) | Shape::Unknown => {}
                     }
                 }
             }
@@ -591,7 +847,7 @@ impl Editor {
     }
 
     /// Steps back from what is being done (Esc): the drag under way, else
-    /// the drawing tool, else the selection. `false` if there was nothing.
+    /// typing, the drawing tool, or the selection. `false` if there was nothing.
     pub fn cancel(&mut self) -> bool {
         let objects = &mut self.document.objects;
         match self.gesture.take() {
@@ -606,6 +862,8 @@ impl Editor {
                 objects.pop();
                 self.selected.clear();
             }
+            Some(Gesture::SelectText) => {}
+            None if self.is_typing() => self.finish(),
             None if self.tool != Tool::Select => self.tool = Tool::Select,
             None if self.has_selection() => self.selected.clear(),
             None => return false,
@@ -614,7 +872,7 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
-        self.pointer_up();
+        self.finish();
         self.tool = Tool::Select;
         let objects = self.document.objects.iter().enumerate();
         self.selected = objects
@@ -625,7 +883,7 @@ impl Editor {
 
     /// Removes the selected objects.
     pub fn delete(&mut self) {
-        self.pointer_up();
+        self.finish();
         let selected = std::mem::take(&mut self.selected);
         let mut index = 0;
         self.document.objects.retain(|_| {
@@ -636,7 +894,7 @@ impl Editor {
 
     /// Puts copies of the selected objects on top, and selects those.
     pub fn duplicate(&mut self) {
-        self.pointer_up();
+        self.finish();
         let mut copies: Vec<(usize, Object)> = self.selection().cloned().enumerate().collect();
         let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
         let by = keep_visible(offset, &copies, &self.area);
@@ -651,7 +909,7 @@ impl Editor {
 
     /// Moves the selected objects by this many pixels.
     pub fn nudge(&mut self, x: f32, y: f32) {
-        self.pointer_up();
+        self.finish();
         let before: Vec<(usize, Object)> = self
             .selected
             .iter()
@@ -665,7 +923,7 @@ impl Editor {
 
     /// Moves the selected objects one place up in the order.
     pub fn bring_forward(&mut self) {
-        self.pointer_up();
+        self.finish();
         for i in (1..self.document.objects.len()).rev() {
             self.swap_up(i - 1, i - 1);
         }
@@ -673,7 +931,7 @@ impl Editor {
 
     /// Moves the selected objects one place down in the order.
     pub fn send_backward(&mut self) {
-        self.pointer_up();
+        self.finish();
         for i in 1..self.document.objects.len() {
             self.swap_up(i, i - 1);
         }
@@ -701,7 +959,7 @@ impl Editor {
     }
 
     fn reorder(&mut self, front: bool) {
-        self.pointer_up();
+        self.finish();
         let objects = std::mem::take(&mut self.document.objects);
         let (chosen, others): (Vec<_>, Vec<_>) = objects
             .into_iter()
@@ -724,6 +982,7 @@ fn length(object: &Object) -> f32 {
     match &object.shape {
         Shape::Arrow { from, to, .. } => from.distance(*to),
         Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => rect.width().max(rect.height()),
+        Shape::Text(text) => text.frame().width(),
         Shape::Unknown => 0.0,
     }
 }
@@ -747,6 +1006,7 @@ fn keep_visible(by: Point, objects: &[(usize, Object)], area: &Rect) -> Point {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // of whole numbers
 mod tests {
     use super::*;
 
@@ -1129,5 +1389,141 @@ mod tests {
         drag(&mut e, p(0.0, 0.0), p(100.0, 100.0), false);
         assert!(!e.has_selection());
         assert_eq!(e.document().to_json(), json);
+    }
+
+    /// A click with the text tool, and this typed.
+    fn typed(e: &mut Editor, at: Point, text: &str) {
+        e.choose(Tool::Text);
+        click(e, at, false);
+        e.insert(text);
+    }
+
+    fn text(e: &Editor, i: usize) -> &Text {
+        match &e.objects()[i].shape {
+            Shape::Text(text) => text,
+            other => panic!("not text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_click_places_text_to_type() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "");
+        assert!(e.is_typing() && e.is_unfinished() && e.tool == Tool::Select);
+        let caret = e.caret().expect("caret");
+        assert!((caret.center().y - 100.0).abs() <= 1.0 && caret.min.x == 100.0);
+        e.insert("one\n");
+        e.insert("two");
+        assert!(!e.is_unfinished());
+        assert_eq!(text(&e, 0).as_str(), "one\ntwo");
+        assert!(e.caret().expect("caret").min.y > caret.max.y - 2.0);
+        // Esc ends typing, then the selection.
+        e.cancel();
+        assert!(!e.is_typing() && e.handles().len() == 6);
+        e.cancel();
+        assert!(!e.has_selection() && e.objects().len() == 1);
+        // It is an object like others.
+        drag(&mut e, p(105.0, 105.0), p(125.0, 115.0), false);
+        assert_eq!(text(&e, 0).at().x, 120.0);
+        e.delete();
+        assert!(e.objects().is_empty());
+    }
+
+    #[test]
+    fn text_left_blank_is_removed() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), " \n");
+        assert!(e.is_unfinished());
+        click(&mut e, p(300.0, 300.0), false);
+        assert!(e.objects().is_empty() && !e.is_typing() && !e.has_selection());
+        typed(&mut e, p(100.0, 100.0), "x");
+        e.erase(Step::Previous);
+        e.choose(Tool::Box);
+        assert!(e.objects().is_empty());
+    }
+
+    #[test]
+    fn text_is_changed_by_double_click_enter_or_the_tool() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "good morning");
+        click(&mut e, p(400.0, 400.0), false);
+        assert!(!e.is_typing());
+        let at = p(105.0, 100.0);
+        click(&mut e, at, false);
+        assert!(!e.is_typing());
+        e.double_click(at, REACH);
+        assert!(e.is_typing());
+        e.double_click(at, REACH);
+        assert_eq!(e.selected_text(), "good");
+        e.insert("nice");
+        assert_eq!(text(&e, 0).as_str(), "nice morning");
+        e.finish();
+        e.edit_selected();
+        e.insert("!");
+        e.choose(Tool::Text);
+        click(&mut e, at, false);
+        assert_eq!(e.objects().len(), 1);
+        e.go(Step::End, false);
+        e.insert("!");
+        assert_eq!(text(&e, 0).as_str(), "nice morning!!");
+        // Dragging in it selects.
+        e.pointer_down(p(0.0, 100.0), false, REACH, SLOP);
+        e.edit_text_at(at, REACH);
+        drag(&mut e, p(101.0, 100.0), p(700.0, 100.0), false);
+        assert_eq!(e.selected_text(), "nice morning!!");
+    }
+
+    #[test]
+    fn text_handles_change_its_size_and_width() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "some words in a row");
+        e.finish();
+        let before = text(&e, 0).clone();
+        let frame = before.frame();
+        // The right side: lines are broken there, and it isn't larger.
+        let right = p(frame.max.x, frame.center().y);
+        drag(&mut e, right, right - p(60.0, 0.0), false);
+        let narrow = text(&e, 0).frame();
+        assert!(narrow.width() <= frame.width() - 60.0 && narrow.height() > frame.height());
+        assert_eq!(narrow.min, frame.min);
+        drag(
+            &mut e,
+            p(narrow.max.x, narrow.center().y),
+            right + p(9.0, 0.0),
+            false,
+        );
+        assert_eq!(text(&e, 0).frame(), frame);
+        // A corner, with the opposite one staying.
+        drag(
+            &mut e,
+            frame.min,
+            frame.min - (frame.max - frame.min),
+            false,
+        );
+        let large = text(&e, 0);
+        assert_eq!(large.look().size, before.look().size * 2.0);
+        assert_eq!(large.frame().max, frame.max);
+    }
+
+    #[test]
+    fn text_is_restyled_while_typing() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "a");
+        e.restyle(Change::Size(40.0));
+        e.restyle(Change::Bold(true));
+        let black = Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        e.restyle(Change::Background(Some(black)));
+        assert!(e.is_typing());
+        e.insert("b");
+        let look = text(&e, 0).look();
+        assert!(look.bold && look.size == 40.0 && look.background == Some(black));
+        // New text looks the same.
+        typed(&mut e, p(300.0, 300.0), "c");
+        assert_eq!(text(&e, 1).look(), look);
     }
 }
