@@ -22,7 +22,7 @@ fn editor() -> Editor {
         );
         editor.tool = if i % 2 == 0 { Tool::Arrow } else { Tool::Box };
         editor.pointer_down(at, false, 0.0, 0.0);
-        editor.pointer_move(at + Point::new(150.0, 120.0));
+        editor.pointer_move(at + Point::new(150.0, 120.0), false);
         editor.pointer_up();
     }
     editor
@@ -37,7 +37,10 @@ fn drag(name: &str, editor: &mut Editor, base: &RgbaImage, from: Point) {
     editor.pointer_down(from, false, 4.0, 0.0);
     for frame in 1..=FRAMES {
         let start = Instant::now();
-        editor.pointer_move(from + Point::new(f32::from(frame % 40), f32::from(frame % 30)));
+        editor.pointer_move(
+            from + Point::new(f32::from(frame % 40), f32::from(frame % 30)),
+            false,
+        );
         let mut stale = vec![false; tiles.count()];
         for object in changed(&drawn, editor.objects()) {
             for tile in tiles.of(object) {
