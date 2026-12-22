@@ -15,6 +15,7 @@
 //!     "window_title": "Rust - Firefox"
 //!   },
 //!   "favourite": true,
+//!   "note": "Broken since the last update",
 //!   "category": { "id": "3f2a…", "name": "Web" },
 //!   "tags": [{ "id": "91c0…", "name": "bug" }],
 //!   "annotations": { "version": 1, "objects": [] }
@@ -96,6 +97,9 @@ pub struct Sidecar {
     /// What is written on it, to search for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation_text: Option<String>,
+    /// The note about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<LabelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

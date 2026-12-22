@@ -24,6 +24,7 @@ use pixelpouch_library::{Library, Screenshot, annotations};
 
 use crate::editor_canvas::Canvas;
 use crate::editor_details::{self, COPY_TEXT, DetailsPanel};
+use crate::editor_note::Note;
 use crate::editor_recent::Recent;
 use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
@@ -35,9 +36,9 @@ use crate::thumbnails::Thumbnails;
 use crate::zoom::{Moves, View, ZOOM_STEP, Zoom};
 
 /// Changes are saved once there were none for this long.
-const SAVE_AFTER: Duration = Duration::from_millis(600);
+pub const SAVE_AFTER: Duration = Duration::from_millis(600);
 /// How long to wait after saving failed before trying again.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
+pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Room around the image when it fits, for the handles at its edges.
 const MARGIN: f32 = 12.0;
 /// How close to something the pointer has to be, in points.
@@ -163,6 +164,7 @@ pub struct EditorPage {
     /// longer matched the search and filters.
     index: usize,
     details: DetailsPanel,
+    note: Note,
     /// A text field or menu had the keyboard in the last frame. An Esc now
     /// is for that.
     keys_elsewhere: bool,
@@ -318,6 +320,7 @@ impl EditorPage {
             toggle_zoom_at: None,
             index: 0,
             details: DetailsPanel::default(),
+            note: Note::default(),
             keys_elsewhere: false,
         }
     }
@@ -342,7 +345,7 @@ impl EditorPage {
             State::Open(open) if open.is_unsaved() => {
                 Some(open.failed.as_ref().map_or("", |(error, _)| error))
             }
-            _ => None,
+            _ => self.note.unsaved(),
         }
     }
 
@@ -432,7 +435,24 @@ impl EditorPage {
 
     /// Saves changes if it is time to, or with `now` right away. Returns
     /// whether it saved any.
-    pub fn save(&mut self, ctx: &egui::Context, library: Option<&mut Library>, now: bool) -> bool {
+    pub fn save(
+        &mut self,
+        ctx: &egui::Context,
+        mut library: Option<&mut Library>,
+        now: bool,
+    ) -> bool {
+        let id = self.screenshot.id;
+        let note = self.note.save(ctx, library.as_deref_mut(), id, now);
+        self.save_annotations(ctx, library, now) || note
+    }
+
+    /// [`Self::save`], for what is on the image.
+    fn save_annotations(
+        &mut self,
+        ctx: &egui::Context,
+        library: Option<&mut Library>,
+        now: bool,
+    ) -> bool {
         let State::Open(open) = &mut self.state else {
             return false;
         };
@@ -493,6 +513,7 @@ impl EditorPage {
         let Some(found) = found else {
             return false;
         };
+        self.note.reload();
         if same(&found) {
             self.screenshot = found;
             if let State::Open(open) = &mut self.state {
@@ -500,7 +521,11 @@ impl EditorPage {
             }
         } else {
             // The file was replaced by another image.
-            *self = Self::open(found);
+            let note = std::mem::take(&mut self.note);
+            *self = Self {
+                note,
+                ..Self::open(found)
+            };
         }
         true
     }
@@ -523,6 +548,7 @@ impl EditorPage {
         if let Some(around) = &mut around {
             self.load(ui.ctx(), around, looks, *tool);
             place = self.place(around.grid, around.library);
+            self.note.load(around.library, self.screenshot.id);
         }
         let mut actions = Vec::new();
         self.toolbar(ui, place, view, &mut actions);
@@ -568,7 +594,9 @@ impl EditorPage {
                 asked = open.map(Asked::Command).or(asked);
             }
             if view.show_details {
-                let command = self.details.show(ui, s, library, labels, grid.search());
+                let command =
+                    self.details
+                        .show(ui, s, library, labels, grid.search(), &mut self.note);
                 asked = command.map(Asked::Command).or(asked);
             }
         }
@@ -748,7 +776,7 @@ impl EditorPage {
             star.surrender_focus();
             actions.push(Action::Favourite);
         }
-        let hint = "Show details, category, tags and the text in it (I)";
+        let hint = "Show details, category, tags, note and the text in it (I)";
         let mut button = tool_button(actions);
         let details = view.show_details;
         let face = Face::Both(Icon::PanelRight, "Details");

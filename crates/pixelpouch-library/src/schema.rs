@@ -204,6 +204,22 @@ const MIGRATIONS: &[&str] = &[
         CHECK (in_sidecar IN (0, 1));
     CREATE INDEX screenshots_not_in_sidecar ON screenshots (id) WHERE in_sidecar = 0;
     ",
+    // 7: notes about a screenshot (#75). They are searched as one with the
+    // text written on it, so the full-text index stays as it is.
+    "
+    ALTER TABLE screenshot_texts ADD COLUMN note TEXT;
+    DROP VIEW search_rows;
+    CREATE VIEW search_rows (
+        id, tag_names, category_name, app, title, file_name, annotation_text, ocr_text
+    ) AS
+        SELECT s.id,
+               (SELECT group_concat(t.name, ' | ') FROM screenshot_tags st
+                JOIN tags t ON t.id = st.tag_id WHERE st.screenshot_id = s.id),
+               (SELECT c.name FROM categories c WHERE c.id = s.category_id),
+               s.source_app, s.window_title, s.name,
+               coalesce(x.annotations || ' | ' || x.note, x.annotations, x.note), x.ocr
+        FROM screenshots s LEFT JOIN screenshot_texts x ON x.screenshot_id = s.id;
+    ",
 ];
 
 /// The schema version this build creates and understands.
@@ -323,6 +339,31 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .expect("rows");
         assert_eq!(names, ["2026-01-02_10-00-00_Code.png", "loose.png"]);
+    }
+
+    #[test]
+    fn texts_of_an_older_library_are_still_found() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_to(&mut conn, &MIGRATIONS[..6]).expect("v6");
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, path, captured_at, width, height, file_size, \
+             capture_mode, content_hash) VALUES (1, 'a.png', 0, 1, 1, 1, 'region', 'a');
+             INSERT INTO screenshot_texts VALUES (1, 'arrow', 'recognised');",
+        )
+        .expect("insert");
+        migrate(&mut conn).expect("migrate");
+        let found = |word: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM screenshot_search WHERE screenshot_search MATCH ?1",
+                [word],
+                |r| r.get(0),
+            )
+            .expect("search")
+        };
+        assert_eq!(found("arrow recognised"), 1);
+        conn.execute("UPDATE screenshot_texts SET note = 'mine'", [])
+            .expect("note");
+        assert_eq!(found("arrow recognised mine"), 1);
     }
 
     #[test]

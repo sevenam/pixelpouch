@@ -432,7 +432,7 @@ impl Library {
                 }
                 Entry::New(record, modified) => {
                     if let Some(id) = Self::insert_with(&tx, &record, modified, OnConflict::Keep)? {
-                        restore_annotation_text(&tx, &self.root, id, &record.path)?;
+                        restore_texts(&tx, &self.root, id, &record.path)?;
                         added.push(id);
                     }
                 }
@@ -588,7 +588,7 @@ impl Library {
             let sidecar = read_sidecar(&layout::absolute(&self.root, &file.path));
             let record = describe(&file.path, file.modified, probe, sidecar.as_ref());
             if let Some(id) = Self::insert_with(&tx, &record, file.modified, OnConflict::Keep)? {
-                restore_annotation_text(&tx, &self.root, id, &record.path)?;
+                restore_texts(&tx, &self.root, id, &record.path)?;
                 report.screenshots += 1;
             }
         }
@@ -692,7 +692,7 @@ impl Library {
         let tx = self.conn.transaction().map_err(db_err)?;
         let id = Self::insert_with(&tx, &record, modified_at(&target), OnConflict::Replace)?
             .ok_or_else(|| Error::Database("the image was not indexed".into()))?;
-        restore_annotation_text(&tx, &self.root, id, &record.path)?;
+        restore_texts(&tx, &self.root, id, &record.path)?;
         labels::restore_some(&tx, &self.root, &[id])?;
         tx.commit().map_err(db_err)?;
         if let Err(e) = self.write_sidecars(&[id]) {
@@ -713,16 +713,19 @@ pub(crate) fn keep_time(file: &Path, time: SystemTime) {
     }
 }
 
-/// Puts the text of its annotations, from the sidecar, into the index.
-pub(crate) fn restore_annotation_text(
-    conn: &Connection,
-    root: &Path,
-    id: i64,
-    path: &str,
-) -> Result<()> {
-    let text = read_sidecar(&layout::absolute(root, path)).and_then(|s| s.annotation_text);
-    if text.is_some() {
-        Library::set_text(conn, "annotations", id, text.as_deref())?;
+/// Puts the text of its annotations and its note, from the sidecar, into
+/// the index.
+pub(crate) fn restore_texts(conn: &Connection, root: &Path, id: i64, path: &str) -> Result<()> {
+    let Some(sidecar) = read_sidecar(&layout::absolute(root, path)) else {
+        return Ok(());
+    };
+    for (column, text) in [
+        ("annotations", sidecar.annotation_text),
+        ("note", sidecar.note),
+    ] {
+        if text.is_some() {
+            Library::set_text(conn, column, id, text.as_deref())?;
+        }
     }
     Ok(())
 }

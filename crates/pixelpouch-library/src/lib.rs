@@ -17,6 +17,9 @@
 //! index in the same database. That includes the text recognised in a
 //! screenshot, once [`Library::set_recognized_text`] has stored it.
 //!
+//! A screenshot can have a note ([`Library::set_note`]), which is in its
+//! sidecar too, and is searched.
+//!
 //! [`annotations`] made in the editor are objects in the sidecar; copies and
 //! thumbnails have them drawn in, the original file never does.
 //!
@@ -32,6 +35,7 @@
 pub mod annotations;
 pub mod labels;
 pub mod layout;
+mod notes;
 mod ocr;
 pub mod png;
 pub mod relocate;

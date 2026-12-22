@@ -692,6 +692,7 @@ impl Library {
                     s.favourite = known.favourite;
                     s.edited_at = known.edited_at;
                     s.annotation_text = known.annotation_text;
+                    s.note = known.note;
                     s.category = known.category;
                     s.tags = tags;
                 }) {
@@ -727,7 +728,7 @@ impl Library {
         self.conn
             .prepare_cached(&format!(
                 "SELECT s.id, s.path, c.uid, c.name, s.captured_at, s.capture_mode, \
-                 s.source_app, s.window_title, s.favourite, s.edited_at, x.annotations \
+                 s.source_app, s.window_title, s.favourite, s.edited_at, x.annotations, x.note \
                  FROM screenshots s LEFT JOIN categories c ON c.id = s.category_id \
                  LEFT JOIN screenshot_texts x ON x.screenshot_id = s.id WHERE s.id IN ({marks})"
             ))
@@ -747,6 +748,7 @@ impl Library {
                     favourite: r.get(8)?,
                     edited_at: r.get::<_, Option<i64>>(9)?.map(time),
                     annotation_text: r.get(10)?,
+                    note: r.get(11)?,
                     category,
                     ..Sidecar::default()
                 };
