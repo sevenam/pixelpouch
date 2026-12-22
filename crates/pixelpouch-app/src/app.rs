@@ -32,6 +32,7 @@ use crate::share::{self, Done, Item, Share};
 use crate::text_reader::{self, TextReader};
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
+use crate::updates::{self, UpdateChecker};
 use crate::{autostart, settings_ui::SystemStatus};
 
 /// How long to wait after hiding the main window before freezing the
@@ -803,6 +804,7 @@ pub struct PixelPouchApp {
     hotkeys: HotkeyService,
     /// The last result of updating the start-at-login entry.
     autostart_error: Option<String>,
+    updates: UpdateChecker,
     clipboard: Clipboard,
     /// Tell egui that the mouse button is up, after something was dragged
     /// into another app.
@@ -884,6 +886,7 @@ impl PixelPouchApp {
         }
 
         share::clean_up();
+        let updates = UpdateChecker::new(settings.check_for_updates, &sender);
         let saved = settings.clone();
         let library = open_library(ctx, &mut settings, &sender);
 
@@ -914,6 +917,7 @@ impl PixelPouchApp {
             tray_error,
             hotkeys,
             autostart_error,
+            updates,
             clipboard: Clipboard::default(),
             release_pointer: false,
             quitting: false,
@@ -945,6 +949,11 @@ impl PixelPouchApp {
                 }
                 Event::Shared(done) => {
                     self.shared(done);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::Updates(status) => {
+                    self.updates.set_status(status);
                     ctx.request_repaint();
                     None
                 }
@@ -1704,6 +1713,7 @@ impl PixelPouchApp {
         if self.settings.start_with_os != self.saved.start_with_os {
             self.autostart_error = autostart::set(self.settings.start_with_os).err();
         }
+        self.updates.set_automatic(self.settings.check_for_updates);
         let Some(store) = &self.store else {
             self.saved = self.settings.clone();
             return;
@@ -1744,6 +1754,15 @@ impl PixelPouchApp {
                 if flagged {
                     response.on_hover_text("Some hotkeys are not working");
                 }
+            }
+            if let updates::Status::Available(version) = self.updates.status() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.hyperlink_to(
+                        format!("Version {version} is available"),
+                        updates::release_page(version),
+                    )
+                    .on_hover_text("Opens the download page.");
+                });
             }
         });
         ui.add_space(4.0);
@@ -2410,12 +2429,17 @@ impl PixelPouchApp {
             tray_error: self.tray_error.as_deref(),
             autostart_error: self.autostart_error.as_deref(),
             text_reader: self.library.text_reader.as_ref().map(TextReader::status),
+            updates: self.updates.status(),
             library: LibraryStatus {
                 open: self.library.reader.is_some(),
                 activity: self.library.activity(),
             },
         };
-        if let Some(request) = settings_ui::show(ui, &mut self.settings, &status) {
+        let asked = settings_ui::show(ui, &mut self.settings, &status);
+        if asked.check_for_updates {
+            self.updates.check_now();
+        }
+        if let Some(request) = asked.library {
             self.library_request(request);
         }
     }

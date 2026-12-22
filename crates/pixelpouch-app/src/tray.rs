@@ -72,59 +72,16 @@ impl Tray {
     }
 }
 
-/// The app icon, drawn at start-up: a rounded pouch with a dashed selection
-/// rectangle, in the accent colour.
 fn icon() -> Result<Icon, String> {
-    const SIZE: u32 = 32;
-    let rgba = icon_pixels(SIZE);
-    Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| e.to_string())
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn icon_pixels(size: u32) -> Vec<u8> {
-    let s = size as f32;
-    let radius = s * 0.22;
-    let inset = s * 0.06;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Signed distance to a rounded square.
-            let qx = (px - s / 2.0).abs() - (s / 2.0 - inset - radius);
-            let qy = (py - s / 2.0).abs() - (s / 2.0 - inset - radius);
-            let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
-            let coverage = (0.5 - outside).clamp(0.0, 1.0);
-
-            // Dashed inner rectangle.
-            let (lo, hi) = (s * 0.3, s * 0.7);
-            let near = |v: f32| (v - lo).abs() < 1.2 || (v - hi).abs() < 1.2;
-            let within = |v: f32| v > lo - 1.2 && v < hi + 1.2;
-            let on_rect = within(px) && within(py) && (near(px) || near(py));
-            let dash = ((px + py) / 3.0).floor().rem_euclid(2.0) < 1.0;
-            let [r, g, b] = if on_rect && dash {
-                [255, 255, 255]
-            } else {
-                [64, 132, 214]
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            out.extend_from_slice(&[r, g, b, (coverage * 255.0).round() as u8]);
-        }
-    }
-    out
+    let png = include_bytes!("../../../assets/icon/icon-32.png");
+    let icon = eframe::icon_data::from_png_bytes(png).map_err(|e| e.to_string())?;
+    Icon::from_rgba(icon.rgba, icon.width, icon.height).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::icon_pixels;
-
     #[test]
-    fn icon_has_transparent_corners_and_an_opaque_middle() {
-        let size = 32;
-        let px = icon_pixels(size);
-        assert_eq!(px.len(), (size * size * 4) as usize);
-        let alpha = |x: u32, y: u32| px[((y * size + x) * 4 + 3) as usize];
-        assert_eq!(alpha(0, 0), 0);
-        assert_eq!(alpha(size - 1, size - 1), 0);
-        assert_eq!(alpha(size / 2, size / 2), 255);
+    fn the_icon_can_be_read() {
+        super::icon().expect("icon");
     }
 }

@@ -318,6 +318,8 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
     /// Launch PixelPouch when the user logs in.
     pub start_with_os: bool,
+    /// Look for a newer version once a day.
+    pub check_for_updates: bool,
     /// Recognise the text in screenshots, so they can be found by it.
     pub recognize_text: bool,
     /// Capture behaviour.
@@ -337,6 +339,7 @@ impl Default for Settings {
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,
+            check_for_updates: true,
             recognize_text: true,
             capture: CaptureOptions::default(),
             library: LibraryView::default(),

@@ -1,0 +1,9 @@
+# How the release notes that GitHub writes from the merged pull requests are arranged.
+changelog:
+  categories:
+    - title: Changes
+      labels: ["*"]
+      exclude:
+        labels: [dependencies]
+    - title: Dependency updates
+      labels: [dependencies]

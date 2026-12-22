@@ -11,6 +11,10 @@ repository.workspace = true
 name = "pixelpouch"
 path = "src/main.rs"
 
+[build-dependencies]
+pixelpouch-core.workspace = true
+winresource.workspace = true
+
 [dependencies]
 pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
@@ -34,6 +38,10 @@ rayon.workspace = true
 jiff.workspace = true
 notify.workspace = true
 thread-priority.workspace = true
+ureq.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["global_shortcuts"] }

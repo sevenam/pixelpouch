@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b9ff0"/>
+      <stop offset="1" stop-color="#2c62b8"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#bg)"/>
+  <!-- The area being picked: corner brackets with dashes between them. -->
+  <g fill="none" stroke="#fff" stroke-width="64" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M256 384V256H384M640 256H768V384M384 768H256V640"/>
+    <path d="M496 256H528M256 496V528M768 496V528M496 768H528"/>
+  </g>
+  <!-- The pointer, letting go of the fourth corner. -->
+  <path d="M592 592L872 696L752 752L696 872Z" fill="#fff" stroke="#fff" stroke-width="40" stroke-linejoin="round"/>
+</svg>

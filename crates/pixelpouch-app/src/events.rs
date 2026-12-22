@@ -77,6 +77,8 @@ pub enum Event {
     Upkeep(News),
     /// Copying or saving screenshots in the background is done.
     Shared(Done),
+    /// Looking for a newer version got further.
+    Updates(crate::updates::Status),
     /// Moving the library to another folder got further.
     Move(Box<MoveNews>),
 }

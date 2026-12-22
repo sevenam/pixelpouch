@@ -6,6 +6,10 @@ pub mod settings;
 /// Human-readable application name.
 pub const APP_NAME: &str = "PixelPouch";
 
+/// Identifies the application to the desktop: its bundle identifier on macOS, and the name of its
+/// `.desktop` file on Linux.
+pub const APP_ID: &str = "io.github.sevenam.pixelpouch";
+
 /// Application version, taken from the workspace manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -133,3 +137,16 @@ pub enum Error {
 
 /// Convenience result alias using [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installers_use_the_same_names() {
+        let packaging = include_str!("../../../packaging/app.env");
+        for line in [format!("APP_NAME={APP_NAME}"), format!("APP_ID={APP_ID}")] {
+            assert!(packaging.lines().any(|l| l == line), "{line}");
+        }
+    }
+}

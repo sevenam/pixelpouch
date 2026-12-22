@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=@APP_NAME@
+GenericName=Screenshot tool
+Comment=@APP_SUMMARY@
+Exec=@APP_BIN@
+Icon=@APP_ID@
+Terminal=false
+Categories=Utility;Graphics;
+Keywords=screenshot;capture;screen;annotate;
+StartupWMClass=@APP_ID@
+Actions=region;window;fullscreen;
+
+[Desktop Action region]
+Name=Capture region
+Exec=@APP_BIN@ --capture-region
+
+[Desktop Action window]
+Name=Capture window
+Exec=@APP_BIN@ --capture-window
+
+[Desktop Action fullscreen]
+Name=Capture full screen
+Exec=@APP_BIN@ --capture-fullscreen
