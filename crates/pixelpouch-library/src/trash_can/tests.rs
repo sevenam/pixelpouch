@@ -43,6 +43,7 @@ fn deleting_can_be_undone() {
         }]],
     };
     lib.set_recognized_text(ids[0], &text).expect("text");
+    lib.set_note(ids[0], "keep this").expect("note");
     let before = lib.get(ids[0]).expect("get");
     let bytes = fs::read(lib.file_path(&before)).expect("read");
 
@@ -75,6 +76,8 @@ fn deleting_can_be_undone() {
     assert_eq!(fs::read(lib.file_path(&after)).expect("read"), bytes);
     assert_eq!(lib.tags_of(&back).expect("tags")[&back[0]], [tag]);
     assert_eq!(lib.recognized_text(back[0]).expect("text"), Some(text));
+    let note = lib.note(back[0]).expect("note");
+    assert_eq!(note.as_deref(), Some("keep this"));
     assert!(lib.scan(&Task::QUIET).expect("scan").is_unchanged());
 }
 

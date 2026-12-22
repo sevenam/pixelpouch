@@ -1,6 +1,6 @@
 //! What is known about the screenshot in the editor, in a panel at its
-//! right: when and where it was taken, its category and tags, which can be
-//! changed there, and what can be done with it and the text in it.
+//! right: when and where it was taken, its category, tags and note, which can
+//! be changed there, and what can be done with it and the text in it.
 
 use std::ops::Range;
 
@@ -8,6 +8,7 @@ use eframe::egui;
 use pixelpouch_library::search::Field;
 use pixelpouch_library::{Kind, Library, Screenshot, Search};
 
+use crate::editor_note::Note;
 use crate::icons::{Icon, icon};
 use crate::library_actions::Command;
 use crate::library_grid;
@@ -104,6 +105,7 @@ impl DetailsPanel {
         library: &Library,
         labels: &Labels,
         search: &Search,
+        note: &mut Note,
     ) -> Option<Command> {
         let of = (s.id, labels.generation);
         let known = self
@@ -118,7 +120,7 @@ impl DetailsPanel {
             .default_size(240.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .show(ui, |ui| details(ui, s, labels, known, entry))
+                    .show(ui, |ui| details(ui, s, labels, known, entry, note))
                     .inner
             })
             .inner
@@ -175,14 +177,15 @@ pub fn star_button(ui: &mut egui::Ui, favourite: bool) -> egui::Response {
     })
 }
 
-/// The details panel: when, where from, how big, and its category and
-/// tags, which can be changed here. What the search matched is marked.
+/// The details panel: when, where from, how big, and its category, tags and
+/// note, which can be changed here. What the search matched is marked.
 fn details(
     ui: &mut egui::Ui,
     s: &Screenshot,
     labels: &Labels,
     known: &Details,
     entry: &mut TagEntry,
+    note: &mut Note,
 ) -> Option<Command> {
     let mut action = None;
     ui.add_space(4.0);
@@ -262,6 +265,9 @@ fn details(
     if let Some(name) = entry.show(ui, egui::Id::unique("editor-tag-entry"), &labels.tags, tags) {
         action = Some(Command::AddTag(vec![s.id], name));
     }
+    ui.add_space(10.0);
+    ui.strong("Note");
+    note.show(ui, s.id, &known.search);
     ui.add_space(8.0);
     file_buttons(ui, s, known.text.as_deref()).or(action)
 }

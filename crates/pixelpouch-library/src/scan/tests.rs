@@ -95,6 +95,8 @@ fn fill(lib: &mut Library) -> Vec<Screenshot> {
     lib.set_favourite(shots[1].id, true).expect("star");
     lib.set_annotation_text(shots[2].id, Some("look over here"))
         .expect("annotate");
+    lib.set_note(shots[1].id, "Ask Kim\nabout this")
+        .expect("note");
     lib.conn
         .execute(
             "UPDATE screenshots SET edited_at = 1790000009123, in_sidecar = 0 WHERE id = ?1",
@@ -154,6 +156,7 @@ fn a_deleted_index_comes_back_from_the_files() {
     assert_eq!(labels(&lib), labels_before);
     assert_eq!(lib.rules().expect("rules").len(), 1);
     assert_eq!(finds(&lib, "over here"), 1);
+    assert_eq!(finds(&lib, "ask kim"), 1);
     assert!(scan(&mut lib).is_unchanged());
 }
 
@@ -171,6 +174,7 @@ fn rebuilding_restores_everything() {
     assert_eq!(report.screenshots, 3);
     assert_eq!(contents(&lib), before);
     assert_eq!(finds(&lib, "over here"), 1);
+    assert_eq!(finds(&lib, "ask kim"), 1);
     assert!(scan(&mut lib).is_unchanged());
 }
 

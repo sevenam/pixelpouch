@@ -49,7 +49,7 @@ pixelpouch --capture-region     # the same, as one flag (also --capture-window, 
 
 ### Searching the library
 
-The search box above the library (`Ctrl+F`) finds screenshots by their tags, category, app, window title and file name as you type. Words match from their beginning (`chro` finds "Chrome"), and `"in quotes"` they match as a phrase. The best matches come first, then the newest.
+The search box above the library (`Ctrl+F`) finds screenshots by their tags, category, app, window title, file name and note as you type. Words match from their beginning (`chro` finds "Chrome"), and `"in quotes"` they match as a phrase. The best matches come first, then the newest.
 
 Filters can be typed, or picked from the **Filter** and **Dates** menus, and combine with words and each other:
 
@@ -68,7 +68,7 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 Double-click a screenshot in the library, or press `Enter`, to open it in the editor. `Page Up` and `Page Down` step to the ones before and after it, in the order of the library.
 
-The panel at the right shows its details. Its category and tags can be changed there, and **Copy text** copies the text in the screenshot. **Details** in the toolbar hides the panel.
+The panel at the right shows its details. Its category and tags can be changed there, a note can be written about it (which saves by itself, and isn't on the image or in copies of it), and **Copy text** copies the text in the screenshot. **Details** in the toolbar hides the panel.
 
 The strip at the bottom has the 100 newest screenshots, whatever the library is filtered by. Click one to open it, and scroll with the mouse wheel for older ones. **Recent** in the toolbar hides the strip.
 
@@ -123,7 +123,7 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 - **Importing:** **Import folder…** copies the images in a folder into the library and leaves out those it has already.
 - **Deleting** moves files to the trash or Recycle Bin. **Undo** (`Ctrl+Z`) brings back what was deleted last.
 - **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
-- **Backups:** each image has a `.json` file next to it with its tags, category, annotations and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
+- **Backups:** each image has a `.json` file next to it with its tags, category, note, annotations and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
 
 ### Wayland
 

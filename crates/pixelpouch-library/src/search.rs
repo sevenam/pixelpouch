@@ -2,8 +2,8 @@
 //! full-text index that answers it.
 //!
 //! A search is words and filters. Words match the start of any word in a
-//! screenshot's tags, category, app, window title, file name, annotations
-//! or recognised text; `"in quotes"` they match as a phrase, whole. Filters
+//! screenshot's tags, category, app, window title, file name, annotations,
+//! note or recognised text; `"in quotes"` they match as a phrase, whole. Filters
 //! are written `app:chrome`, `tag:"to do"`, `category:work`,
 //! `is:favourite`, `is:edited`, `before:2026-11-01` and `after:2026-11`.
 //! A screenshot has to match all of it, except that of several apps, or
@@ -28,7 +28,7 @@ const TOKENIZER: &str = "unicode61 remove_diacritics 2";
 
 /// How well a screenshot matches, best (lowest) first. The weights are of
 /// the index's columns, in order: tags, category, app, window title, file
-/// name, annotations, recognised text. What the user wrote on purpose
+/// name, annotations and note, recognised text. What the user wrote on purpose
 /// counts most; recognised text is long and full of chance matches.
 /// Rounded, so a slightly longer title doesn't outweigh the date.
 pub(crate) const RELEVANCE: &str =
@@ -206,7 +206,7 @@ pub enum Field {
     Tag,
     Category,
     App,
-    /// Anything only words search: window title, file name.
+    /// Anything only words search: window title, file name, note.
     Other,
 }
 

@@ -195,7 +195,7 @@ impl Library {
         )?
         .ok_or_else(|| Error::Database("the screenshot was not indexed".into()))?;
         labels::restore_some(&tx, &self.root, &[id])?;
-        scan::restore_annotation_text(&tx, &self.root, id, &record.path)?;
+        scan::restore_texts(&tx, &self.root, id, &record.path)?;
         tx.commit().map_err(db_err)?;
         if let Some(text) = &kept.text {
             self.set_recognized_text(id, text)?;

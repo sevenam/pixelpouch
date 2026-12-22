@@ -428,6 +428,15 @@ pub fn highlighted(ui: &egui::Ui, text: &str, ranges: &[Range<usize>]) -> egui::
     if ranges.is_empty() {
         return text.into();
     }
+    highlighted_job(ui, text, ranges).into()
+}
+
+/// [`highlighted`], for a text that is laid out by the caller.
+pub fn highlighted_job(
+    ui: &egui::Ui,
+    text: &str,
+    ranges: &[Range<usize>],
+) -> egui::text::LayoutJob {
     let visuals = ui.visuals();
     let plain = egui::TextFormat {
         font_id: egui::TextStyle::Body.resolve(ui.style()),
@@ -447,7 +456,7 @@ pub fn highlighted(ui: &egui::Ui, text: &str, ranges: &[Range<usize>]) -> egui::
         at = range.end;
     }
     job.append(&text[at..], 0.0, plain);
-    job.into()
+    job
 }
 
 #[cfg(test)]
