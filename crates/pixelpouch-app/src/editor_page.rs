@@ -12,6 +12,7 @@ use eframe::egui;
 use pixelpouch_core::settings::AnnotationLooks;
 use pixelpouch_editor::document::BLOCKS;
 use pixelpouch_editor::editor::main_color;
+use pixelpouch_editor::render::flatten;
 use pixelpouch_editor::text::SIZES;
 use pixelpouch_editor::{
     Change, Color, Document, Editor, Ends, Handle, Head, Hover, Lettering, Look, Point, Shape,
@@ -21,6 +22,8 @@ use pixelpouch_library::image::RgbaImage;
 use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
 
 use crate::editor_canvas::Canvas;
+use crate::library_actions;
+use crate::share::{CAN_DRAG, SAVE_AS, Share};
 use crate::zoom::{Moves, View, ZOOM_STEP, Zoom};
 
 /// Changes are saved once there were none for this long.
@@ -166,10 +169,21 @@ impl Open {
     }
 }
 
+/// What the editor leaves to the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Go back to the library.
+    Close,
+    /// Copy the screenshot as it is now, or save a copy.
+    Share(Share),
+    /// Drag it into another app; the mouse button is down.
+    DragOut,
+}
+
 /// Something chosen in the toolbar or by a key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
-    Close,
+    Ask(Asked),
     Tool(Tool),
     Undo,
     Redo,
@@ -233,6 +247,21 @@ impl EditorPage {
 
     pub fn screenshot(&self) -> &Screenshot {
         &self.screenshot
+    }
+
+    /// What the screenshot looks like now. `None` while it isn't open.
+    pub fn flattened(&self) -> Option<RgbaImage> {
+        let State::Open(open) = &self.state else {
+            return None;
+        };
+        let mut image = open.canvas.base().clone();
+        flatten(&mut image, open.editor.objects());
+        Some(image)
+    }
+
+    /// Whether there is anything on the screenshot.
+    pub fn is_annotated(&self) -> bool {
+        matches!(&self.state, State::Open(open) if !open.editor.objects().is_empty())
     }
 
     fn receive(&mut self, ctx: &egui::Context, looks: &AnnotationLooks) {
@@ -336,8 +365,13 @@ impl EditorPage {
 
     /// Draws the page. `keys` is whether it may take keyboard input, and
     /// `looks` how new annotations look, which is changed here. Returns
-    /// whether to go back to the library.
-    pub fn show(&mut self, ui: &mut egui::Ui, keys: bool, looks: &mut AnnotationLooks) -> bool {
+    /// what was asked of the app.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        keys: bool,
+        looks: &mut AnnotationLooks,
+    ) -> Option<Asked> {
         self.receive(ui.ctx(), looks);
         let mut actions = Vec::new();
         self.toolbar(ui, &mut actions);
@@ -350,7 +384,7 @@ impl EditorPage {
             State::Open(open) => open,
             State::Loading(_) => {
                 ui.centered_and_justified(|ui| ui.weak(format!("Opening {}…", screenshot.path)));
-                return actions.contains(&Action::Close);
+                return asked(&actions);
             }
             State::Failed(error) => {
                 ui.add_space(8.0);
@@ -358,7 +392,7 @@ impl EditorPage {
                     ui.visuals().error_fg_color,
                     format!("{} can't be edited: {error}.", screenshot.path),
                 );
-                return actions.contains(&Action::Close);
+                return asked(&actions);
             }
         };
         if open.editor.is_typing() {
@@ -372,7 +406,7 @@ impl EditorPage {
         let editor = &mut open.editor;
         for action in &actions {
             match *action {
-                Action::Close => {}
+                Action::Ask(_) => {}
                 Action::Tool(tool) => editor.choose(tool),
                 Action::Undo => editor.undo(),
                 Action::Redo => editor.redo(),
@@ -409,7 +443,7 @@ impl EditorPage {
             open.seen = open.editor.document().clone();
             open.since = Instant::now();
         }
-        actions.contains(&Action::Close)
+        asked(&actions)
     }
 
     fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -431,7 +465,7 @@ impl EditorPage {
                 false,
                 "‹ Library",
                 "Back to the library",
-                Action::Close,
+                Action::Ask(Asked::Close),
             );
             let State::Open(open) = &self.state else {
                 return;
@@ -505,6 +539,8 @@ impl EditorPage {
                 button(ui, true, chosen, label, hint, action);
             }
             ui.separator();
+            share_bar(ui, actions);
+            ui.separator();
             open.status(ui);
         });
         if let State::Open(open) = &self.state {
@@ -512,6 +548,64 @@ impl EditorPage {
             ui.horizontal_wrapped(|ui| style_bar(ui, &open.editor, actions));
         }
         ui.add_space(4.0);
+    }
+}
+
+/// What was asked of the app, if anything.
+fn asked(actions: &[Action]) -> Option<Asked> {
+    actions.iter().find_map(|action| match action {
+        Action::Ask(asked) => Some(*asked),
+        _ => None,
+    })
+}
+
+/// The ways to get the screenshot out.
+fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let copy = ui
+        .button("Copy")
+        .on_hover_text("Copy the screenshot with everything on it (Ctrl+C)");
+    if copy.clicked() {
+        // Or the keys would go to the button from now on.
+        copy.surrender_focus();
+        actions.push(Action::Ask(Asked::Share(Share::Copy)));
+    }
+    let save_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
+    ui.menu_button("Export", |ui| {
+        for (label, shortcut, hint, share) in [
+            (
+                "Save as…",
+                save_shortcut.as_str(),
+                "Save a copy as PNG, JPEG or WebP",
+                Share::SaveAs,
+            ),
+            (
+                "Copy as file",
+                "",
+                "To paste into a folder or an app that takes files",
+                Share::CopyFile,
+            ),
+            ("Copy path", "", "Copy where that file is", Share::CopyPath),
+        ] {
+            let entry = egui::Button::new(label).shortcut_text(shortcut);
+            if ui.add(entry).on_hover_text(hint).clicked() {
+                actions.push(Action::Ask(Asked::Share(share)));
+            }
+        }
+    });
+    if CAN_DRAG {
+        drag_button(ui, actions);
+    }
+}
+
+/// Something to take hold of the screenshot by: dragging on it draws.
+fn drag_button(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let button = egui::Button::new("Drag out").sense(egui::Sense::DRAG);
+    let response = ui
+        .add(button)
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag from here into another app or a folder");
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        actions.push(Action::Ask(Asked::DragOut));
     }
 }
 
@@ -846,6 +940,9 @@ fn typing_key(editor: &mut Editor, key: egui::Key, modifiers: egui::Modifiers, i
 
 fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
     use egui::{Key, Modifiers};
+    if library_actions::copy_requested(ui) {
+        actions.push(Action::Ask(Asked::Share(Share::Copy)));
+    }
     // Shift makes other keys of the brackets.
     let bracket = |i: &mut egui::InputState, shortcut: egui::KeyboardShortcut, shifted| {
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -867,6 +964,7 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
             (BACKWARD, Action::Backward),
             (DUPLICATE, Action::Duplicate),
             (SELECT_ALL, Action::SelectAll),
+            (SAVE_AS, Action::Ask(Asked::Share(Share::SaveAs))),
         ] {
             if i.consume_shortcut(&shortcut) {
                 actions.push(action);

@@ -61,7 +61,7 @@ Pixelating hides what is under it in thumbnails and copies, but the original fil
 
 With **Text**, click where to write and type; `Enter` starts a new line, and `Esc` or a click elsewhere ends typing. Drag a corner to change the font size, or a side to break lines there. An outline or background keeps text readable on a busy screenshot. Latin, Greek and Cyrillic use a bundled font and look the same on every computer; other scripts and emoji use the fonts of the system. Searching the library finds screenshots by the text written on them.
 
-Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer and copied images show the annotations.
+Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer, and everything that is copied or exported show the annotations.
 
 | | |
 | --- | --- |
@@ -71,10 +71,22 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | Double-click or `Enter` on text | Change what it says |
 | Arrow keys, with `Shift` | Move by 1 or 10 pixels |
 | `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
+| `Ctrl+C`, `Ctrl+S` | Copy the screenshot with everything on it; save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
 | `Esc` | Cancel the drag, put the tool away, or deselect |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
 | `Space`+drag, or drag with the middle button | Pan |
+
+### Copying and exporting
+
+`Ctrl+C` in the editor, the viewer or the library copies the screenshot with its annotations, at its full size, to paste into any app. The other ways are in the editor's **Export** menu, the viewer's details and the library's context menu:
+
+- **Save as…** (`Ctrl+S`) saves a copy as PNG, JPEG or WebP. With several screenshots selected in the library, it asks for a folder and uses the format from the settings.
+- **Copy as file** is for pasting into a folder, or into an app that takes files. Copying several screenshots at once always does this.
+- **Copy path** copies where that file is, as text.
+- **Drag out** in the editor (Windows and macOS): drag from that button into another app or a folder.
+
+As the file in the library doesn't have the annotations, an annotated screenshot is copied to a file in PixelPouch's cache folder for this. Those copies are removed when PixelPouch starts, once they are a week old. A screenshot without annotations is copied as the file in the library itself.
 
 ### The library folder
 

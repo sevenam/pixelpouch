@@ -40,6 +40,12 @@ ashpd = { workspace = true, features = ["global_shortcuts"] }
 pollster.workspace = true
 futures-util.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+clipboard-win.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+drag.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

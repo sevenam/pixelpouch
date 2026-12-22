@@ -19,6 +19,10 @@ serde_json.workspace = true
 fast_image_resize.workspace = true
 jiff.workspace = true
 jpeg-encoder.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
+simd-adler32.workspace = true
+rayon.workspace = true
 trash.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 

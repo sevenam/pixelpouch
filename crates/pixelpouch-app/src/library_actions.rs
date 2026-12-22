@@ -9,6 +9,7 @@ use eframe::egui;
 use pixelpouch_library::{Kind, Rgb, Screenshot};
 
 use crate::library_labels::{self, CategoryPick, Labels};
+use crate::share::Share;
 
 /// Undoes the last delete.
 pub const UNDO: egui::KeyboardShortcut =
@@ -20,7 +21,8 @@ pub enum Command {
     /// Open the screenshot with this id in the viewer.
     View(i64),
     OpenInEditor(Screenshot),
-    Copy(Vec<Screenshot>),
+    /// Copy them, or save copies.
+    Share(Share, Vec<Screenshot>),
     /// Copy the text recognised in the screenshot with this id.
     CopyText(i64),
     Reveal(Vec<Screenshot>),
@@ -70,7 +72,7 @@ pub enum LabelAction {
 pub enum MenuItem {
     View,
     Editor,
-    Copy,
+    Share(Share),
     Reveal,
     Favourite,
     /// Put them in this category, or none.
@@ -87,7 +89,7 @@ impl MenuItem {
         match self {
             Self::View => Command::View(clicked.id),
             Self::Editor => Command::OpenInEditor(clicked.clone()),
-            Self::Copy => Command::Copy(selected),
+            Self::Share(share) => Command::Share(share, selected),
             Self::Reveal => Command::Reveal(selected),
             Self::Delete => Command::Delete(selected),
             // As the entry says, which goes by the one clicked.
@@ -118,8 +120,15 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
         picked = Some(MenuItem::Editor);
     }
     ui.separator();
-    if entry(ui, "Copy", "Ctrl+C") {
-        picked = Some(MenuItem::Copy);
+    for (label, shortcut, share) in [
+        ("Copy", "Ctrl+C", Share::Copy),
+        ("Copy as file", "", Share::CopyFile),
+        ("Copy path", "", Share::CopyPath),
+        ("Save as…", "Ctrl+S", Share::SaveAs),
+    ] {
+        if entry(ui, label, shortcut) {
+            picked = Some(MenuItem::Share(share));
+        }
     }
     if entry(ui, reveal_label(), "") {
         picked = Some(MenuItem::Reveal);

@@ -18,6 +18,7 @@ use pixelpouch_library::{GroupBy, Library, Order, Screenshot, Search, ViewQuery}
 
 use crate::library_actions::{self, Command};
 use crate::library_labels::{self, Dragged, Labels};
+use crate::share::{SAVE_AS, Share};
 use crate::thumbnails::Thumbnails;
 
 const GAP: f32 = 8.0;
@@ -569,7 +570,11 @@ impl Grid {
         }
         if library_actions::copy_requested(ui) {
             let selected = self.selected(library);
-            return (!selected.is_empty()).then_some(Command::Copy(selected));
+            return (!selected.is_empty()).then_some(Command::Share(Share::Copy, selected));
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SAVE_AS)) {
+            let selected = self.selected(library);
+            return (!selected.is_empty()).then_some(Command::Share(Share::SaveAs, selected));
         }
         if pressed(Key::Delete) {
             let selected = self.selected(library);

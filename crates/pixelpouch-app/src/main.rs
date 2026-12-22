@@ -20,6 +20,7 @@ mod library_viewer;
 mod portal_shortcuts;
 mod region_overlay;
 mod settings_ui;
+mod share;
 mod text_reader;
 mod thumbnails;
 mod tray;

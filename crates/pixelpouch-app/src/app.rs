@@ -11,11 +11,11 @@ use pixelpouch_capture::{
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_library::{
     CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, RebuildReport,
-    SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, move_to_trash,
+    SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, layout, move_to_trash,
 };
 
 use crate::clipboard::Clipboard;
-use crate::editor_page::EditorPage;
+use crate::editor_page::{Asked, EditorPage};
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
@@ -28,6 +28,7 @@ use crate::library_upkeep::{Activity, News, Upkeep};
 use crate::library_viewer::{self, Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
+use crate::share::{self, Done, Item, Share};
 use crate::text_reader::{self, TextReader};
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
@@ -684,6 +685,17 @@ fn show_notice(ctx: &egui::Context, notice: &mut Option<Notice>) -> bool {
         .inner
 }
 
+/// Says that something was copied, or why not.
+fn copied(result: Result<(), String>, what: &str) -> Notice {
+    match result {
+        Ok(()) => Notice::new(what, false),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not copy");
+            Notice::new(format!("Could not copy: {e}"), true)
+        }
+    }
+}
+
 /// How a finished capture was taken, as the library records it.
 fn capture_mode(kind: CaptureKind, capture: &Capture) -> CaptureMode {
     if capture.window.is_some() {
@@ -792,6 +804,9 @@ pub struct PixelPouchApp {
     /// The last result of updating the start-at-login entry.
     autostart_error: Option<String>,
     clipboard: Clipboard,
+    /// Tell egui that the mouse button is up, after something was dragged
+    /// into another app.
+    release_pointer: bool,
     /// Quit was chosen, so a close request must not be turned into a hide.
     quitting: bool,
     /// Wayland: captures go through the desktop portal, and the window can
@@ -868,6 +883,7 @@ impl PixelPouchApp {
             }
         }
 
+        share::clean_up();
         let saved = settings.clone();
         let library = open_library(ctx, &mut settings, &sender);
 
@@ -899,6 +915,7 @@ impl PixelPouchApp {
             hotkeys,
             autostart_error,
             clipboard: Clipboard::default(),
+            release_pointer: false,
             quitting: false,
             wayland,
         }
@@ -923,6 +940,11 @@ impl PixelPouchApp {
                 }
                 Event::Upkeep(news) => {
                     self.upkeep_news(ctx, news);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::Shared(done) => {
+                    self.shared(done);
                     ctx.request_repaint();
                     None
                 }
@@ -1932,27 +1954,9 @@ impl PixelPouchApp {
                 }
                 self.section = Section::Editor;
             }
-            Command::Copy(items) => {
-                let result = if let [one] = items.as_slice() {
-                    // The image as it looks, annotations and all (#24).
-                    pixelpouch_library::thumbs::render_source(&reader.file_path(one))
-                        .map_err(|e| e.to_string())
-                        .and_then(|image| self.clipboard.copy_image(&image))
-                } else {
-                    let files: Vec<_> = items.iter().map(|s| reader.file_path(s)).collect();
-                    self.clipboard.copy_files(&files)
-                };
-                self.library.notice = Some(match result {
-                    Ok(()) if items.len() == 1 => Notice::new("Copied the image.", false),
-                    Ok(()) => Notice::new(
-                        format!("Copied {} as files.", screenshots(items.len())),
-                        false,
-                    ),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not copy");
-                        Notice::new(format!("Could not copy: {e}"), true)
-                    }
-                });
+            Command::Share(share, items) => {
+                let items = items.iter().map(|s| Item::new(reader, s)).collect();
+                self.share(share, items, Instant::now());
             }
             Command::CopyText(id) => {
                 let notice = match reader.recognized_text(id).map(|t| t.map(|t| t.text())) {
@@ -2004,6 +2008,82 @@ impl PixelPouchApp {
             Command::Label(action) => self.label_action(action),
         }
         ctx.request_repaint();
+    }
+
+    /// Copies screenshots, or saves copies, as `asked` for then.
+    fn share(&mut self, share: Share, items: Vec<Item>, asked: Instant) {
+        match (share, items.as_slice()) {
+            (Share::Copy, [one]) => {
+                let result = one
+                    .render()
+                    .and_then(|image| self.clipboard.copy_image(&image));
+                tracing::debug!(elapsed = ?asked.elapsed(), "copied an image");
+                self.library.notice = Some(copied(result, "Copied the image."));
+            }
+            (Share::Copy | Share::CopyFile, _) => share::prepare_files(&self.sender, items, false),
+            (Share::CopyPath, _) => share::prepare_files(&self.sender, items, true),
+            (Share::SaveAs, _) => {
+                share::save_as(&self.sender, items, self.settings.image_format);
+            }
+        }
+    }
+
+    /// Something shared in the background is ready.
+    fn shared(&mut self, done: Done) {
+        self.library.notice = Some(match done {
+            Done::Files { files, as_text } => {
+                let count = files.len();
+                if as_text {
+                    let paths: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+                    let result = self.clipboard.copy_text(paths.join("\n"));
+                    copied(
+                        result,
+                        if count == 1 {
+                            "Copied the path."
+                        } else {
+                            "Copied the paths."
+                        },
+                    )
+                } else {
+                    let result = self.clipboard.copy_files(&files);
+                    let what = if count == 1 { "a file" } else { "files" };
+                    copied(result, &format!("Copied {} as {what}.", screenshots(count)))
+                }
+            }
+            Done::Saved { count: 1, first } => {
+                Notice::new(format!("Saved {}.", first.display()), false)
+            }
+            Done::Saved { count, first } => {
+                let folder = first.parent().unwrap_or(&first).display();
+                Notice::new(format!("Saved {} in {folder}.", screenshots(count)), false)
+            }
+            Done::Failed(error) => {
+                tracing::warn!(error, "could not share");
+                Notice::new(error, true)
+            }
+        });
+    }
+
+    /// The screenshot in the editor as it is now, saved or not.
+    fn edited_item(&self) -> Option<Item> {
+        let editor = self.editor.as_ref()?;
+        let path = &editor.screenshot().path;
+        let file = layout::absolute(&self.settings.library_dir, path);
+        let image = editor.flattened()?;
+        Some(Item::edited(file, editor.is_annotated(), image))
+    }
+
+    /// Lets the user drop what is in the editor in another app.
+    fn drag_out(&mut self, frame: &eframe::Frame) {
+        let Some(item) = self.edited_item() else {
+            return;
+        };
+        if let Err(e) = share::drag(frame, &item) {
+            tracing::warn!(error = %e, "could not drag");
+            self.library.notice = Some(Notice::new(format!("Could not drag it: {e}"), true));
+        }
+        // The system took over the mouse, so egui never hears of this.
+        self.release_pointer = true;
     }
 
     /// Puts screenshots in a category, or none.
@@ -2276,7 +2356,7 @@ impl PixelPouchApp {
         }
     }
 
-    fn editor_ui(&mut self, ui: &mut egui::Ui) {
+    fn editor_ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let keys =
             self.location_prompt.is_none() && self.mover.is_none() && !self.library.confirm_rebuild;
         let Some(editor) = &mut self.editor else {
@@ -2294,8 +2374,19 @@ impl PixelPouchApp {
                 "The library isn't available. Changes are saved when it is back.",
             );
         }
-        if editor.show(ui, keys, &mut self.settings.annotations) {
-            self.section = Section::Library;
+        match editor.show(ui, keys, &mut self.settings.annotations) {
+            None => {}
+            Some(Asked::Close) => self.section = Section::Library,
+            Some(Asked::Share(share)) => {
+                let start = Instant::now();
+                if let Some(item) = self.edited_item() {
+                    self.share(share, vec![item], start);
+                }
+            }
+            Some(Asked::DragOut) => self.drag_out(frame),
+        }
+        if show_notice(ui.ctx(), &mut self.library.notice) {
+            self.run_library_command(ui.ctx(), Command::UndoDelete);
         }
     }
 
@@ -2347,7 +2438,7 @@ impl eframe::App for PixelPouchApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if std::mem::take(&mut self.window.hide_after_first_frame) {
             let command = if self.wayland {
                 egui::ViewportCommand::Minimized(true)
@@ -2367,13 +2458,25 @@ impl eframe::App for PixelPouchApp {
             ui.add_space(4.0);
             match self.section {
                 Section::Library => self.library_ui(ui),
-                Section::Editor => self.editor_ui(ui),
+                Section::Editor => self.editor_ui(ui, frame),
                 Section::Settings => self.settings_ui(ui),
             }
         });
 
         self.location_dialogs(ui.ctx());
         self.apply_changes(ui.ctx());
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if std::mem::take(&mut self.release_pointer) {
+            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            raw_input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
     }
 
     fn on_exit(&mut self) {

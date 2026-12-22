@@ -92,6 +92,11 @@ impl Canvas {
         egui::vec2(self.base.width() as f32, self.base.height() as f32)
     }
 
+    /// The image without any objects.
+    pub fn base(&self) -> &RgbaImage {
+        &self.base
+    }
+
     /// Shows the image with `objects` on it, placed as `view` says.
     pub fn paint(&mut self, painter: &egui::Painter, view: &View, objects: &[Object]) {
         for object in changed(&self.drawn, objects) {
