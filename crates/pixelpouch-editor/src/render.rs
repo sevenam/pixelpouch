@@ -179,7 +179,8 @@ fn layers(object: &Object) -> Vec<Layer> {
         }
         Shape::Box { rect, look } => {
             let frame = Frame::new(rect, width, look);
-            let fill = look.fill.and_then(|color| {
+            let fill = look.fill.filter(|_| !frame.middle.is_empty());
+            let fill = fill.and_then(|color| {
                 let mut path = PathBuilder::new();
                 frame.middle.push(&mut path);
                 Some(Layer::Fill(path.finish()?, FillRule::Winding, color))
