@@ -411,7 +411,7 @@ impl Grid {
     }
 
     /// Makes `id` the only selected screenshot, with the focus on it; for
-    /// when the viewer moves to it.
+    /// when the editor moves to it.
     pub fn select_only(&mut self, id: i64) {
         let s = &mut self.selection;
         s.ids.clear();
@@ -593,7 +593,7 @@ impl Grid {
         }
         let focus = self.selection.focus.and_then(|f| self.index_of(f));
         if pressed(Key::Enter) {
-            return focus.and_then(|i| self.id_at(i)).map(Command::View);
+            return focus.and_then(|i| self.id_at(i)).map(Command::Open);
         }
         if pressed(Key::Space) {
             if let Some(id) = focus.and_then(|i| self.id_at(i)) {
@@ -743,7 +743,7 @@ impl Grid {
         match output.inner {
             Some(GridAction::Cell(index, action)) => match action {
                 CellAction::Click(modifiers) => self.click(index, modifiers),
-                CellAction::Open => command = self.id_at(index).map(Command::View),
+                CellAction::Open => command = self.id_at(index).map(Command::Open),
                 CellAction::Star => {
                     command = self
                         .get(library, index)

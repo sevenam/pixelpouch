@@ -1,5 +1,5 @@
 //! What can be done to screenshots in the library, from the grid's context
-//! menu, the viewer or the keyboard.
+//! menu, the editor or the keyboard.
 
 #[cfg(not(any(target_os = "macos", windows)))]
 use std::path::Path;
@@ -18,9 +18,8 @@ pub const UNDO: egui::KeyboardShortcut =
 /// Something the user asked of one or more screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Open the screenshot with this id in the viewer.
-    View(i64),
-    OpenInEditor(Screenshot),
+    /// Open the screenshot with this id in the editor.
+    Open(i64),
     /// Copy them, or save copies.
     Share(Share, Vec<Screenshot>),
     /// Copy the text recognised in the screenshot with this id.
@@ -70,8 +69,7 @@ pub enum LabelAction {
 /// An entry of the context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
-    View,
-    Editor,
+    Open,
     Share(Share),
     Reveal,
     Favourite,
@@ -87,8 +85,7 @@ impl MenuItem {
     /// screenshot the menu was opened on, which is in `selected`.
     pub fn command(self, clicked: &Screenshot, selected: Vec<Screenshot>) -> Command {
         match self {
-            Self::View => Command::View(clicked.id),
-            Self::Editor => Command::OpenInEditor(clicked.clone()),
+            Self::Open => Command::Open(clicked.id),
             Self::Share(share) => Command::Share(share, selected),
             Self::Reveal => Command::Reveal(selected),
             Self::Delete => Command::Delete(selected),
@@ -114,10 +111,7 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
     };
     let mut picked = None;
     if entry(ui, "Open", "Enter") {
-        picked = Some(MenuItem::View);
-    }
-    if entry(ui, "Open in editor", "") {
-        picked = Some(MenuItem::Editor);
+        picked = Some(MenuItem::Open);
     }
     ui.separator();
     for (label, shortcut, share) in [

@@ -1,4 +1,4 @@
-//! Zooming and panning an image in a view, for the viewer and the editor.
+//! Zooming and panning an image in a view.
 
 use eframe::egui;
 

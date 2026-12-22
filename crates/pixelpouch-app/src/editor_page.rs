@@ -1,11 +1,11 @@
 //! The editor: one screenshot with its annotations, a toolbar, and saving
-//! what was changed by itself.
+//! what was changed by itself. It also steps to the other screenshots in the
+//! library, and shows the details of this one at the right.
 //!
 //! What the pointer and keys do to the annotations is in
 //! [`pixelpouch_editor::Editor`]; this hands it their input, and shows the
 //! result.
 
-use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
@@ -19,11 +19,16 @@ use pixelpouch_editor::{
     Step, Tool,
 };
 use pixelpouch_library::image::RgbaImage;
-use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
+use pixelpouch_library::{Library, Screenshot, annotations};
 
 use crate::editor_canvas::Canvas;
-use crate::library_actions;
+use crate::editor_details::{self, COPY_TEXT, DetailsPanel};
+use crate::image_loader::ImageLoader;
+use crate::library_actions::{self, Command};
+use crate::library_grid::Grid;
+use crate::library_labels::Labels;
 use crate::share::{CAN_DRAG, SAVE_AS, Share};
+use crate::thumbnails::Thumbnails;
 use crate::zoom::{Moves, View, ZOOM_STEP, Zoom};
 
 /// Changes are saved once there were none for this long.
@@ -115,8 +120,6 @@ const PALETTE: [(&str, [u8; 3]); 7] = [
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2f, 0x80, 0xed);
 
-type Loaded = Result<(RgbaImage, Document), Error>;
-
 /// The screenshot and its annotations, once they are read.
 #[derive(Debug)]
 struct Open {
@@ -133,7 +136,7 @@ struct Open {
 
 #[derive(Debug)]
 enum State {
-    Loading(mpsc::Receiver<Loaded>),
+    Loading,
     Open(Box<Open>),
     Failed(String),
 }
@@ -144,6 +147,70 @@ pub struct EditorPage {
     screenshot: Screenshot,
     state: State,
     zoom: Zoom,
+    /// Go between fitting the view and actual size, about this point.
+    toggle_zoom_at: Option<egui::Pos2>,
+    /// Where the screenshot is in the grid's order, or was before it no
+    /// longer matched the search and filters.
+    index: usize,
+    details: DetailsPanel,
+    /// A text field or menu had the keyboard in the last frame. An Esc now
+    /// is for that.
+    keys_elsewhere: bool,
+}
+
+/// The library around the screenshot in the editor.
+#[derive(Debug)]
+pub struct Around<'a> {
+    pub library: &'a Library,
+    /// In the order of this, others are stepped to.
+    pub grid: &'a mut Grid,
+    pub labels: &'a Labels,
+    pub thumbs: &'a mut Thumbnails,
+    pub loader: &'a mut ImageLoader,
+}
+
+/// Where the screenshot is among the others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Place {
+    /// `None` if it isn't among them, as it doesn't match the search.
+    index: Option<usize>,
+    count: usize,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
+impl Place {
+    /// `last` is where it was when it was last there.
+    fn new(index: Option<usize>, last: usize, count: usize) -> Self {
+        let at = index.unwrap_or(last).min(count);
+        // What came after it is now in its place.
+        let next = at + usize::from(index.is_some());
+        Self {
+            index,
+            count,
+            previous: at.checked_sub(1),
+            next: (next < count).then_some(next),
+        }
+    }
+
+    fn target(self, to: Go) -> Option<usize> {
+        let target = match to {
+            Go::Previous => self.previous,
+            Go::Next => self.next,
+            Go::First => (self.count > 0).then_some(0),
+            Go::Last => self.count.checked_sub(1),
+        };
+        target.filter(|t| self.index != Some(*t))
+    }
+}
+
+/// Another screenshot to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Go {
+    Previous,
+    Next,
+    First,
+    Last,
 }
 
 impl Open {
@@ -170,7 +237,7 @@ impl Open {
 }
 
 /// What the editor leaves to the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
     /// Go back to the library.
     Close,
@@ -178,12 +245,18 @@ pub enum Asked {
     Share(Share),
     /// Drag it into another app; the mouse button is down.
     DragOut,
+    /// Something else done to a screenshot in the library.
+    Command(Command),
 }
 
 /// Something chosen in the toolbar or by a key.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Action {
     Ask(Asked),
+    Go(Go),
+    Favourite,
+    ToggleDetails,
+    CopyText,
     Tool(Tool),
     Undo,
     Redo,
@@ -220,28 +293,16 @@ const BACKWARD: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::OpenBracket);
 
 impl EditorPage {
-    /// Opens a screenshot of `library`; it is read in the background.
-    pub fn open(ctx: &egui::Context, library: &Library, screenshot: Screenshot) -> Self {
-        let file = library.file_path(&screenshot);
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("editor-open".into())
-            .spawn(move || {
-                let read = annotations::read(&file)
-                    .and_then(|document| Ok((thumbs::read_image(&file)?, document)));
-                // Fails if it was closed meanwhile.
-                let _ = tx.send(read);
-                ctx.request_repaint();
-            });
-        let state = match spawned {
-            Ok(_) => State::Loading(rx),
-            Err(e) => State::Failed(e.to_string()),
-        };
+    /// Opens a screenshot, which is read in the background once it is shown.
+    pub fn open(screenshot: Screenshot) -> Self {
         Self {
             screenshot,
-            state,
+            state: State::Loading,
             zoom: Zoom::Fit,
+            toggle_zoom_at: None,
+            index: 0,
+            details: DetailsPanel::default(),
+            keys_elsewhere: false,
         }
     }
 
@@ -259,33 +320,91 @@ impl EditorPage {
         Some(image)
     }
 
+    /// Why changes to it could not be saved, if there are any left to save.
+    pub fn unsaved(&self) -> Option<&str> {
+        match &self.state {
+            State::Open(open) if open.is_unsaved() => {
+                Some(open.failed.as_ref().map_or("", |(error, _)| error))
+            }
+            _ => None,
+        }
+    }
+
+    /// The text in the screenshot with this id was read just now.
+    pub fn text_read(&mut self, id: i64) {
+        if self.screenshot.id == id {
+            self.details.text_read();
+        }
+    }
+
+    /// Reads what is known about the screenshot again, after that may have
+    /// changed.
+    pub fn refresh(&mut self, library: &Library) {
+        if let Ok(s) = library.get(self.screenshot.id)
+            && s.content_hash == self.screenshot.content_hash
+        {
+            self.screenshot = s;
+        }
+    }
+
     /// Whether there is anything on the screenshot.
     pub fn is_annotated(&self) -> bool {
         matches!(&self.state, State::Open(open) if !open.editor.objects().is_empty())
     }
 
-    fn receive(&mut self, ctx: &egui::Context, looks: &AnnotationLooks) {
-        let State::Loading(rx) = &self.state else {
-            return;
-        };
-        self.state = match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => State::Failed("it could not be read".into()),
-            Ok(Err(e)) => State::Failed(e.to_string()),
-            Ok(Ok((image, document))) => {
-                let (width, height) = image.dimensions();
-                let mut editor = Editor::new(document.clone(), width, height);
-                editor.set_looks(looks.clone());
-                State::Open(Box::new(Open {
-                    canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
-                    editor,
-                    saved: document.clone(),
-                    seen: document,
-                    since: Instant::now(),
-                    failed: None,
-                }))
-            }
-        };
+    /// Opens it once its image is read, and has its neighbours read ahead.
+    fn load(&mut self, ctx: &egui::Context, around: &mut Around<'_>, looks: &AnnotationLooks) {
+        let Around {
+            library,
+            grid,
+            loader,
+            ..
+        } = around;
+        if matches!(self.state, State::Loading)
+            && let Some(image) = loader.take(self.screenshot.id)
+        {
+            // The annotations are never read ahead, as they may change.
+            let file = library.file_path(&self.screenshot);
+            let read = image.and_then(|image| {
+                let document = annotations::read(&file).map_err(|e| e.to_string())?;
+                Ok((image, document))
+            });
+            self.state = match read {
+                Err(e) => State::Failed(e),
+                Ok((image, document)) => {
+                    let (width, height) = image.dimensions();
+                    let mut editor = Editor::new(document.clone(), width, height);
+                    editor.set_looks(looks.clone());
+                    State::Open(Box::new(Open {
+                        canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
+                        editor,
+                        saved: document.clone(),
+                        seen: document,
+                        since: Instant::now(),
+                        failed: None,
+                    }))
+                }
+            };
+        }
+        let place = self.place(grid, library);
+        let neighbours: Vec<Screenshot> = [place.next, place.previous]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| grid.get(library, i).cloned())
+            .collect();
+        let mut wanted: Vec<&Screenshot> = neighbours.iter().collect();
+        if matches!(self.state, State::Loading) {
+            wanted.insert(0, &self.screenshot);
+        }
+        loader.want(library, &wanted);
+    }
+
+    /// Finds the screenshot in the grid's order.
+    fn place(&mut self, grid: &mut Grid, library: &Library) -> Place {
+        let count = grid.len(library);
+        let index = grid.index_of(self.screenshot.id);
+        self.index = index.unwrap_or(self.index);
+        Place::new(index, self.index, count)
     }
 
     /// Saves changes if it is time to, or with `now` right away. Returns
@@ -337,7 +456,7 @@ impl EditorPage {
 
     /// Finds the screenshot in `library` again after that was opened anew,
     /// rebuilt or rescanned. `false` if it isn't there any more.
-    pub fn follow(&mut self, ctx: &egui::Context, library: &Library) -> bool {
+    pub fn follow(&mut self, library: &Library) -> bool {
         let known = &self.screenshot;
         // By its id if it was renamed; by its path if the ids changed.
         let same = |s: &Screenshot| s.content_hash == known.content_hash;
@@ -358,56 +477,145 @@ impl EditorPage {
             }
         } else {
             // The file was replaced by another image.
-            *self = Self::open(ctx, library, found);
+            *self = Self::open(found);
         }
         true
     }
 
-    /// Draws the page. `keys` is whether it may take keyboard input, and
-    /// `looks` how new annotations look, which is changed here. Returns
-    /// what was asked of the app.
+    /// Draws the page. `around` is `None` while the library isn't there.
+    /// `keys` is whether it may take keyboard input, and `looks` how new
+    /// annotations look, which is changed here. Returns what was asked of
+    /// the app.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        mut around: Option<Around<'_>>,
+        show_details: &mut bool,
         keys: bool,
         looks: &mut AnnotationLooks,
     ) -> Option<Asked> {
-        self.receive(ui.ctx(), looks);
+        let mut place = Place::default();
+        if let Some(around) = &mut around {
+            self.load(ui.ctx(), around, looks);
+            place = self.place(around.grid, around.library);
+        }
         let mut actions = Vec::new();
-        self.toolbar(ui, &mut actions);
+        self.toolbar(ui, place, *show_details, &mut actions);
+        // What is typed on the image is not for the page.
+        let is_typing = matches!(&self.state, State::Open(open) if open.editor.is_typing());
+        if keys && !is_typing && !ui.ctx().egui_wants_keyboard_input() {
+            page_keyboard(ui, &mut actions);
+            // Left for the menu that it closes, if there is one.
+            let escape = !self.keys_elsewhere
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            match &self.state {
+                State::Open(open) => {
+                    keyboard(ui, open.editor.has_selection(), &mut actions);
+                    if escape {
+                        actions.push(Action::Cancel);
+                    }
+                }
+                _ if escape => actions.push(Action::Ask(Asked::Close)),
+                _ => {}
+            }
+        }
+        if actions.contains(&Action::ToggleDetails) {
+            *show_details = !*show_details;
+        }
+        let mut asked = None;
+        if let Some(around) = &mut around {
+            asked = self.asked_of_library(&actions, place, around);
+            if *show_details {
+                let Around {
+                    library,
+                    grid,
+                    labels,
+                    ..
+                } = around;
+                let s = &self.screenshot;
+                let command = self.details.show(ui, s, library, labels, grid.search());
+                asked = command.map(Asked::Command).or(asked);
+            }
+        }
+        let on_image = self.image(ui, around, keys && is_typing, &actions, looks);
+        let ctx = ui.ctx();
+        self.keys_elsewhere = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
+        on_image.or(asked)
+    }
+
+    /// The first of `actions` that is about the screenshot in the library.
+    fn asked_of_library(
+        &self,
+        actions: &[Action],
+        place: Place,
+        around: &mut Around<'_>,
+    ) -> Option<Asked> {
+        let s = &self.screenshot;
+        let command = actions.iter().find_map(|action| match action {
+            Action::Go(to) => {
+                let target = around.grid.get(around.library, place.target(*to)?)?;
+                Some(Command::Open(target.id))
+            }
+            Action::Favourite => Some(Command::Favourite(vec![s.clone()], !s.favourite)),
+            Action::CopyText => Some(Command::CopyText(s.id)),
+            _ => None,
+        });
+        command.map(Asked::Command)
+    }
+
+    /// The image, filling the rest of `ui`, after doing `actions` to what is
+    /// on it. `takes_typing` is whether what is typed goes there.
+    fn image(
+        &mut self,
+        ui: &mut egui::Ui,
+        around: Option<Around<'_>>,
+        takes_typing: bool,
+        actions: &[Action],
+        looks: &mut AnnotationLooks,
+    ) -> Option<Asked> {
         let Self {
             screenshot,
             state,
             zoom,
+            toggle_zoom_at,
+            ..
         } = self;
+        let mut asked = actions.iter().find_map(|action| match action {
+            Action::Ask(asked) => Some(asked.clone()),
+            _ => None,
+        });
         let open = match state {
             State::Open(open) => open,
-            State::Loading(_) => {
-                ui.centered_and_justified(|ui| ui.weak(format!("Opening {}…", screenshot.path)));
-                return asked(&actions);
+            State::Loading => {
+                preview(ui, screenshot, around.map(|a| a.thumbs), zoom);
+                return asked;
             }
             State::Failed(error) => {
                 ui.add_space(8.0);
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("{} can't be edited: {error}.", screenshot.path),
+                    format!("{} can't be opened: {error}.", screenshot.path),
                 );
-                return asked(&actions);
+                return asked;
             }
         };
-        if open.editor.is_typing() {
-            if keys {
-                typing(ui, &mut open.editor);
-            }
-        } else if keys && !ui.ctx().egui_wants_keyboard_input() {
-            keyboard(ui, &mut actions);
+        if takes_typing {
+            typing(ui, &mut open.editor);
         }
         let mut zoom_by = None;
         let editor = &mut open.editor;
-        for action in &actions {
+        for action in actions {
             match *action {
-                Action::Ask(_) => {}
+                Action::Ask(_)
+                | Action::Go(_)
+                | Action::Favourite
+                | Action::ToggleDetails
+                | Action::CopyText => {}
                 Action::Tool(tool) => editor.choose(tool),
+                Action::Undo if !editor.can_undo() => {
+                    // Perhaps of deleting the screenshot before this one.
+                    asked = Some(Asked::Command(Command::UndoDelete));
+                }
                 Action::Undo => editor.undo(),
                 Action::Redo => editor.redo(),
                 Action::ZoomBy(by) => zoom_by = Some(by),
@@ -422,7 +630,9 @@ impl EditorPage {
                 Action::EditText => editor.edit_selected(),
                 Action::Nudge(x, y) => editor.nudge(x, y),
                 Action::Cancel => {
-                    editor.cancel();
+                    if !editor.cancel() {
+                        asked = Some(Asked::Close);
+                    }
                 }
                 Action::Restyle(change) => editor.restyle(change),
             }
@@ -438,38 +648,80 @@ impl EditorPage {
         if !held.0 && editor.looks() != looks {
             looks.clone_from(editor.looks());
         }
-        canvas(ui, open, zoom, zoom_by);
+        canvas(ui, open, zoom, zoom_by, toggle_zoom_at);
         if *open.editor.document() != open.seen {
             open.seen = open.editor.document().clone();
             open.since = Instant::now();
         }
-        asked(&actions)
+        asked
     }
 
-    fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    /// The buttons to go back to the library or to others in it, and for the
+    /// screenshot as a whole.
+    fn library_bar(
+        &self,
+        ui: &mut egui::Ui,
+        place: Place,
+        show_details: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut button = tool_button(actions);
+        button(
+            ui,
+            true,
+            false,
+            "‹ Library",
+            "Back to the library (Esc, when nothing is selected)",
+            Action::Ask(Asked::Close),
+        );
+        ui.separator();
+        let position = match place.index {
+            Some(index) => format!("{} of {}", index + 1, place.count),
+            None => format!("– of {}", place.count),
+        };
+        for (label, key, to) in [("‹", "Page Up", Go::Previous), ("›", "Page Down", Go::Next)] {
+            let (name, arrow) = if to == Go::Previous {
+                ("Previous", "Left")
+            } else {
+                ui.label(&position);
+                ("Next", "Right")
+            };
+            let hint =
+                format!("{name} screenshot ({key}, or {arrow} arrow when nothing is selected)");
+            let there_is = place.target(to).is_some();
+            button(ui, there_is, false, label, &hint, Action::Go(to));
+        }
+        ui.separator();
+        drop(button);
+        let star = editor_details::star_button(ui, self.screenshot.favourite);
+        if star.clicked() {
+            star.surrender_focus();
+            actions.push(Action::Favourite);
+        }
+        let hint = "Show details, category, tags and the text in it (I)";
+        tool_button(actions)(
+            ui,
+            true,
+            show_details,
+            "Details",
+            hint,
+            Action::ToggleDetails,
+        );
+    }
+
+    fn toolbar(
+        &self,
+        ui: &mut egui::Ui,
+        place: Place,
+        show_details: bool,
+        actions: &mut Vec<Action>,
+    ) {
         ui.horizontal_wrapped(|ui| {
-            let mut button =
-                |ui: &mut egui::Ui, enabled, chosen, label: &str, hint: &str, action| {
-                    let response = ui
-                        .add_enabled(enabled, egui::Button::selectable(chosen, label).frame(true))
-                        .on_hover_text(hint);
-                    if response.clicked() {
-                        // Or the keys would go to the button from now on.
-                        response.surrender_focus();
-                        actions.push(action);
-                    }
-                };
-            button(
-                ui,
-                true,
-                false,
-                "‹ Library",
-                "Back to the library",
-                Action::Ask(Asked::Close),
-            );
+            self.library_bar(ui, place, show_details, actions);
             let State::Open(open) = &self.state else {
                 return;
             };
+            let mut button = tool_button(actions);
             ui.separator();
             for (tool, label, key, hint) in TOOLS {
                 let chosen = open.editor.tool == tool;
@@ -539,24 +791,71 @@ impl EditorPage {
                 button(ui, true, chosen, label, hint, action);
             }
             ui.separator();
+            drop(button);
             share_bar(ui, actions);
-            ui.separator();
-            open.status(ui);
         });
         if let State::Open(open) = &self.state {
             ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| style_bar(ui, &open.editor, actions));
+            ui.horizontal_wrapped(|ui| {
+                style_bar(ui, &open.editor, actions);
+                // Not in the row above: where that is full, it would add a
+                // row as it comes and goes, and move the image.
+                ui.separator();
+                open.status(ui);
+            });
         }
         ui.add_space(4.0);
     }
 }
 
-/// What was asked of the app, if anything.
-fn asked(actions: &[Action]) -> Option<Asked> {
-    actions.iter().find_map(|action| match action {
-        Action::Ask(asked) => Some(*asked),
-        _ => None,
-    })
+/// Draws buttons of the toolbar, which add an action when clicked.
+fn tool_button(
+    actions: &mut Vec<Action>,
+) -> impl FnMut(&mut egui::Ui, bool, bool, &str, &str, Action) {
+    |ui, enabled, chosen, label, hint, action| {
+        let response = ui
+            .add_enabled(enabled, egui::Button::selectable(chosen, label).frame(true))
+            .on_hover_text(hint);
+        if response.clicked() {
+            // Or the keys would go to the button from now on.
+            response.surrender_focus();
+            actions.push(action);
+        }
+    }
+}
+
+/// The thumbnail in place of the image, until that is read.
+fn preview(
+    ui: &mut egui::Ui,
+    screenshot: &Screenshot,
+    thumbs: Option<&mut Thumbnails>,
+    zoom: &mut Zoom,
+) {
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    if rect.width() <= 2.0 * MARGIN || rect.height() <= 2.0 * MARGIN {
+        return;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let size = egui::vec2(
+        screenshot.width.max(1) as f32,
+        screenshot.height.max(1) as f32,
+    );
+    let view = zoom.update(ui, rect.shrink(MARGIN), size, &Moves::default());
+    if let Some(Ok(Some(thumb))) = thumbs.map(|t| t.get(screenshot)) {
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        painter.image(thumb.id(), view.image, uv, egui::Color32::WHITE);
+    } else {
+        painter.rect_filled(view.image, 0.0, ui.visuals().faint_bg_color);
+    }
+    painter.text(
+        rect.right_bottom() - egui::vec2(8.0, 8.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "Loading…",
+        egui::FontId::proportional(12.0),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 /// The ways to get the screenshot out.
@@ -938,8 +1237,44 @@ fn typing_key(editor: &mut Editor, key: egui::Key, modifiers: egui::Modifiers, i
     editor.go(step, modifiers.shift);
 }
 
-fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
+/// The keys for the screenshot as a whole: Page Up and Down, Home and End go
+/// to others; F stars it, I shows its details, Ctrl+Shift+C copies its text.
+fn page_keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
+    use egui::Key;
+    ui.input_mut(|i| {
+        if i.consume_shortcut(&COPY_TEXT) {
+            // It may count as copying the image as well.
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            actions.push(Action::CopyText);
+        }
+        for (key, action) in [
+            (Key::PageUp, Action::Go(Go::Previous)),
+            (Key::PageDown, Action::Go(Go::Next)),
+            (Key::Home, Action::Go(Go::First)),
+            (Key::End, Action::Go(Go::Last)),
+            (Key::F, Action::Favourite),
+            (Key::I, Action::ToggleDetails),
+        ] {
+            if i.consume_key(egui::Modifiers::NONE, key) {
+                actions.push(action);
+            }
+        }
+    });
+}
+
+/// The keys for what is on the image. With nothing selected to move, Left
+/// and Right go to other screenshots.
+fn keyboard(ui: &egui::Ui, has_selection: bool, actions: &mut Vec<Action>) {
     use egui::{Key, Modifiers};
+    if !has_selection {
+        ui.input_mut(|i| {
+            for (key, to) in [(Key::ArrowLeft, Go::Previous), (Key::ArrowRight, Go::Next)] {
+                if i.consume_key(Modifiers::NONE, key) {
+                    actions.push(Action::Go(to));
+                }
+            }
+        });
+    }
     if library_actions::copy_requested(ui) {
         actions.push(Action::Ask(Asked::Share(Share::Copy)));
     }
@@ -988,7 +1323,6 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
         for (key, action) in [
             (Key::Delete, Action::Delete),
             (Key::Backspace, Action::Delete),
-            (Key::Escape, Action::Cancel),
             (Key::Enter, Action::EditText),
             (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
             (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
@@ -1004,7 +1338,14 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
 }
 
 /// The image with its annotations and what is selected, filling `ui`.
-fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f32>) {
+/// A double click where nothing is sets `toggle_zoom_at`, for the next frame.
+fn canvas(
+    ui: &mut egui::Ui,
+    open: &mut Open,
+    zoom: &mut Zoom,
+    zoom_by: Option<f32>,
+    toggle_zoom_at: &mut Option<egui::Pos2>,
+) {
     // Not focusable, so the keys keep working after a click.
     let (rect, response) =
         ui.allocate_exact_size(ui.available_size(), egui::Sense::CLICK | egui::Sense::DRAG);
@@ -1025,7 +1366,7 @@ fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f
         &Moves {
             hover: response.hover_pos(),
             zoom_by,
-            toggle_at: None,
+            toggle_at: toggle_zoom_at.take(),
             pan_by: if pans {
                 response.drag_delta()
             } else {
@@ -1034,7 +1375,10 @@ fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f
         },
     );
     let per_point = open.canvas.size().x / view.image.width();
-    pointer(ui, &response, &mut open.editor, &view, per_point, space);
+    *toggle_zoom_at = pointer(ui, &response, &mut open.editor, &view, per_point, space);
+    if toggle_zoom_at.is_some() {
+        ui.ctx().request_repaint();
+    }
     if pans {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if space && view.can_pan && response.hovered() {
@@ -1054,7 +1398,8 @@ fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f
 }
 
 /// Hands the editor what the pointer does. `per_point` is how many pixels of
-/// the image are in a point on screen.
+/// the image are in a point on screen. Returns where it double-clicked, if
+/// nothing was there.
 fn pointer(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -1062,7 +1407,7 @@ fn pointer(
     view: &View,
     per_point: f32,
     pans: bool,
-) {
+) -> Option<egui::Pos2> {
     let to_image = |p: egui::Pos2| {
         let p = (p - view.image.min) * per_point;
         Point::new(p.x, p.y)
@@ -1099,10 +1444,17 @@ fn pointer(
             editor.pointer_up();
         }
     }
+    let mut on_nothing = None;
     if response.double_clicked()
         && !pans
         && let Some(p) = at
     {
+        if editor.tool == Tool::Select
+            && !editor.is_typing()
+            && editor.hover(to_image(p), reach) == Hover::Nothing
+        {
+            on_nothing = Some(p);
+        }
         editor.double_click(to_image(p), reach);
     }
     if let Some(p) = response.hover_pos() {
@@ -1119,6 +1471,7 @@ fn pointer(
         };
         ui.ctx().set_cursor_icon(icon);
     }
+    on_nothing
 }
 
 /// Shows the cursor and what is selected in the text being typed, and tells
@@ -1202,5 +1555,39 @@ fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f
             line,
             egui::StrokeKind::Inside,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_through_the_library() {
+        let first = Place::new(Some(0), 0, 3);
+        assert_eq!(first.target(Go::Previous), None);
+        assert_eq!(first.target(Go::First), None);
+        assert_eq!(first.target(Go::Next), Some(1));
+        assert_eq!(first.target(Go::Last), Some(2));
+        let last = Place::new(Some(2), 2, 3);
+        assert_eq!(last.target(Go::Previous), Some(1));
+        assert_eq!(last.target(Go::Next), None);
+        assert_eq!(last.target(Go::Last), None);
+    }
+
+    #[test]
+    fn steps_on_from_one_that_no_longer_matches() {
+        // It was the second; what was the third is that now.
+        let gone = Place::new(None, 1, 3);
+        assert_eq!(gone.target(Go::Previous), Some(0));
+        assert_eq!(gone.target(Go::Next), Some(1));
+        // It was the last.
+        let gone = Place::new(None, 3, 3);
+        assert_eq!(gone.target(Go::Previous), Some(2));
+        assert_eq!(gone.target(Go::Next), None);
+        let empty = Place::new(None, 5, 0);
+        for to in [Go::Previous, Go::Next, Go::First, Go::Last] {
+            assert_eq!(empty.target(to), None);
+        }
     }
 }

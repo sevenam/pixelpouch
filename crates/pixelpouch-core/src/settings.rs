@@ -222,7 +222,7 @@ where
 pub struct LibraryView {
     /// Width of a grid thumbnail, in points; see [`LibraryView::THUMBNAIL_SIZES`].
     pub thumbnail_size: u32,
-    /// The image viewer shows its details panel.
+    /// The editor shows its details panel.
     pub show_details: bool,
     /// What the grid is ordered by.
     #[serde(deserialize_with = "known_or_default")]
