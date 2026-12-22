@@ -448,27 +448,25 @@ impl Library {
     /// Makes the text of a screenshot's annotations searchable, instead of
     /// what was there before; `None` if it has none (any more).
     pub fn set_annotation_text(&self, id: i64, text: Option<&str>) -> Result<()> {
-        self.set_text("annotations", id, text)
-    }
-
-    /// Makes the text recognised in a screenshot searchable, instead of
-    /// what was there before.
-    pub fn set_ocr_text(&self, id: i64, text: Option<&str>) -> Result<()> {
-        self.set_text("ocr", id, text)
-    }
-
-    fn set_text(&self, column: &str, id: i64, text: Option<&str>) -> Result<()> {
         // Fails if there is no such screenshot.
         self.get(id)?;
-        self.conn
-            .execute(
-                &format!(
-                    "INSERT INTO screenshot_texts (screenshot_id, {column}) VALUES (?1, ?2) \
-                     ON CONFLICT (screenshot_id) DO UPDATE SET {column} = excluded.{column}"
-                ),
-                params![id, text],
-            )
-            .map_err(db_err)?;
+        Self::set_text(&self.conn, "annotations", id, text)
+    }
+
+    pub(crate) fn set_text(
+        conn: &Connection,
+        column: &str,
+        id: i64,
+        text: Option<&str>,
+    ) -> Result<()> {
+        conn.execute(
+            &format!(
+                "INSERT INTO screenshot_texts (screenshot_id, {column}) VALUES (?1, ?2) \
+                 ON CONFLICT (screenshot_id) DO UPDATE SET {column} = excluded.{column}"
+            ),
+            params![id, text],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 }

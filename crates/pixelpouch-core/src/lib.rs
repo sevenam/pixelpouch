@@ -1,5 +1,6 @@
 //! Shared types and configuration used across PixelPouch crates.
 
+pub mod ocr;
 pub mod settings;
 
 /// Human-readable application name.
@@ -67,6 +68,14 @@ pub enum Error {
     /// An image could not be encoded or decoded.
     #[error("image error: {0}")]
     Image(String),
+
+    /// There is no text recognition on this system; says what is missing.
+    #[error("{0}")]
+    NoOcrEngine(String),
+
+    /// The text in an image could not be recognised.
+    #[error("text recognition failed: {0}")]
+    Ocr(String),
 
     /// No screenshot with this id is in the library.
     #[error("screenshot {0} not found")]

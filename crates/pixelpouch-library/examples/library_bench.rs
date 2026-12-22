@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
 use pixelpouch_library::{
-    CaptureMode, CategoryFilter, GroupBy, Kind, Library, NewCapture, PageQuery, Record, Search,
-    SortBy, ViewQuery,
+    CaptureMode, CategoryFilter, GroupBy, Kind, Library, NewCapture, PageQuery, RecognizedText,
+    RecognizedWord, Record, Search, SortBy, ViewQuery,
 };
 
 const APPS: [&str; 7] = [
@@ -140,7 +140,7 @@ fn main() -> pixelpouch_library::Result<()> {
     println!("categorise 40,000 screenshots: {:?}", start.elapsed());
     time_bulk(&mut lib, &ids)?;
 
-    time_searches(&lib)?;
+    time_searches(&mut lib)?;
     time_orders(&lib, categories[0])
 }
 
@@ -168,14 +168,20 @@ fn made_up_word(n: usize) -> String {
 
 /// #16: each keystroke of a few searches, with the first screenful. OCR
 /// text on a tenth of the library stands in for #17.
-fn time_searches(lib: &Library) -> pixelpouch_library::Result<()> {
+fn time_searches(lib: &mut Library) -> pixelpouch_library::Result<()> {
     let ids = lib.order(&ViewQuery::default())?.ids;
     let start = Instant::now();
     for (n, id) in ids.iter().enumerate().step_by(10) {
-        let text = (0..60)
-            .map(|w| made_up_word(n * 7919 + w * w * 104_729) + " ")
-            .collect::<String>();
-        lib.set_ocr_text(*id, Some(&text))?;
+        let words = (0..60)
+            .map(|w| RecognizedWord {
+                text: made_up_word(n * 7919 + w * w * 104_729),
+                left: 100,
+                top: 100,
+                width: 50,
+                height: 15,
+            })
+            .collect();
+        lib.set_recognized_text(*id, &RecognizedText { lines: vec![words] })?;
     }
     println!("index the text of 5,000 screenshots: {:?}", start.elapsed());
     let mut worst = (Duration::ZERO, String::new());

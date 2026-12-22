@@ -14,7 +14,8 @@
 //! index rebuild.
 //!
 //! [`search`] finds screenshots by words and filters, through a full-text
-//! index in the same database.
+//! index in the same database. That includes the text recognised in a
+//! screenshot, once [`Library::set_recognized_text`] has stored it.
 //!
 //! [`Library`] is the synchronous API. [`Writer`] runs saves on a
 //! background thread so a capture never blocks the UI. [`thumbs`] keeps a
@@ -23,6 +24,7 @@
 
 pub mod labels;
 pub mod layout;
+mod ocr;
 mod schema;
 pub mod search;
 pub mod sidecar;
@@ -39,6 +41,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub use image;
 pub use labels::{Kind, Label, PALETTE, RestoreReport, Rgb, Rule};
+pub use pixelpouch_core::ocr::{RecognizedText, RecognizedWord};
 pub use pixelpouch_core::settings::{GroupBy, SortBy};
 pub use pixelpouch_core::{Error, Result};
 pub use schema::SCHEMA_VERSION;

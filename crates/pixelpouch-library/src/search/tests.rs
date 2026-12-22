@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime};
 
 use super::*;
-use crate::{CaptureMode, GroupBy, Record, SortBy, ViewQuery};
+use crate::{CaptureMode, GroupBy, RecognizedText, RecognizedWord, Record, SortBy, ViewQuery};
 
 fn record(name: &str, day: u64, app: Option<&str>, title: Option<&str>) -> Record {
     Record {
@@ -38,6 +38,20 @@ fn library() -> (tempfile::TempDir, Library) {
     records[3].favourite = true;
     lib.insert_batch(&records).expect("insert");
     (dir, lib)
+}
+
+/// Text on one line, with the words 10 pixels apart.
+fn recognized(text: &str) -> RecognizedText {
+    let word = |(i, text): (u32, &str)| RecognizedWord {
+        text: text.to_owned(),
+        left: i * 10,
+        top: 5,
+        width: 9,
+        height: 12,
+    };
+    RecognizedText {
+        lines: vec![(0..).zip(text.split(' ')).map(word).collect()],
+    }
 }
 
 /// What a search finds, newest first.
@@ -354,14 +368,15 @@ fn index_follows_every_change() {
     assert_in_sync(&lib);
 
     lib.set_annotation_text(3, Some("look here")).expect("text");
-    lib.set_ocr_text(3, Some("total 99")).expect("text");
+    lib.set_recognized_text(3, &recognized("total 99"))
+        .expect("text");
     assert_eq!(find(&lib, "look total"), [3]);
     lib.set_annotation_text(3, Some("no, there")).expect("text");
     assert_eq!(find(&lib, "look"), none);
     assert_eq!(find(&lib, "there total"), [3]);
     lib.set_annotation_text(3, None).expect("text");
     assert_eq!(find(&lib, "there"), none);
-    assert!(lib.set_ocr_text(99, Some("x")).is_err());
+    assert!(lib.set_recognized_text(99, &recognized("x")).is_err());
     assert_in_sync(&lib);
 
     let tag = lib.create_label(Kind::Tag, "last", None).expect("tag");
@@ -394,4 +409,40 @@ fn highlights_what_matched() {
     assert!(marks("app:chrome", Field::Other, "Google Chrome").is_empty());
     assert_eq!(marks("tag:bug", Field::Tag, "bug"), ["bug"]);
     assert!(marks("", Field::App, "Google Chrome").is_empty());
+}
+
+#[test]
+fn recognised_text_is_kept_with_its_places() {
+    let (_dir, mut lib) = library();
+    assert_eq!(
+        lib.without_recognized_text().expect("pending"),
+        [5, 4, 3, 2, 1]
+    );
+    let invoice = recognized("Invoice 4127");
+    lib.set_recognized_text(4, &invoice).expect("store");
+    lib.set_recognized_text(2, &RecognizedText::default())
+        .expect("store");
+    assert_eq!(lib.without_recognized_text().expect("pending"), [5, 3, 1]);
+    assert_eq!(lib.recognized_text(4).expect("read"), Some(invoice));
+    assert_eq!(
+        lib.recognized_text(2).expect("read"),
+        Some(RecognizedText::default()),
+        "read, and without text"
+    );
+    assert_eq!(lib.recognized_text(3).expect("read"), None);
+
+    let search = Search::parse("invoice 41 is:edited");
+    assert!(lib.has_words_of(4, &search).expect("match"));
+    assert!(!lib.has_words_of(2, &search).expect("match"));
+    assert!(!lib.has_words_of(4, &Search::default()).expect("match"));
+
+    lib.set_recognized_text(4, &recognized("Receipt"))
+        .expect("store");
+    assert!(find(&lib, "4127").is_empty(), "replaced");
+    assert_eq!(find(&lib, "receipt"), [4]);
+    assert_in_sync(&lib);
+
+    lib.delete(4).expect("delete");
+    assert_eq!(lib.recognized_text(4).expect("read"), None);
+    assert!(find(&lib, "receipt").is_empty());
 }

@@ -4,6 +4,7 @@ use eframe::egui;
 use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
+use crate::text_reader;
 
 /// How the parts of the app that talk to the OS are doing.
 #[derive(Debug)]
@@ -11,12 +12,17 @@ pub struct SystemStatus<'a> {
     pub hotkeys: &'a HotkeyService,
     pub tray_error: Option<&'a str>,
     pub autostart_error: Option<&'a str>,
+    /// `None` when reading text is turned off.
+    pub text_reader: Option<text_reader::Status>,
 }
 
 /// Draws the settings form, editing `settings` in place.
 pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(ui, "Library", |ui| library(ui, settings));
+        section(ui, "Text in screenshots", |ui| {
+            text(ui, settings, status.text_reader.as_ref());
+        });
         section(ui, "Captures", |ui| captures(ui, settings));
         section(ui, "Hotkeys", |ui| {
             hotkeys(ui, &mut settings.hotkeys, status.hotkeys);
@@ -84,6 +90,40 @@ fn library(ui: &mut egui::Ui, settings: &mut Settings) {
         {
             settings.library_dir = default_dir;
         }
+    });
+}
+
+fn text(ui: &mut egui::Ui, settings: &mut Settings, status: Option<&text_reader::Status>) {
+    ui.checkbox(
+        &mut settings.recognize_text,
+        "Find screenshots by the text in them",
+    )
+    .on_hover_text(
+        "PixelPouch reads the text in the background, on this computer. Text that was already \
+         read can still be found when this is off.",
+    );
+    match status {
+        None | Some(text_reader::Status::Starting) => {}
+        Some(text_reader::Status::Ready {
+            progress: Some(progress),
+            ..
+        }) => text_progress(ui, *progress),
+        Some(text_reader::Status::Ready { engine, .. }) => {
+            ui.weak(format!("Up to date. Text recognition by {engine}."));
+        }
+        Some(text_reader::Status::Stopped(why)) => {
+            ui.colored_label(ui.visuals().warn_fg_color, why);
+        }
+    }
+}
+
+/// How far reading the text in the library is.
+pub fn text_progress(ui: &mut egui::Ui, (done, total): (usize, usize)) {
+    ui.horizontal(|ui| {
+        #[allow(clippy::cast_precision_loss)]
+        let part = done as f32 / total.max(1) as f32;
+        ui.add(egui::ProgressBar::new(part).desired_width(120.0));
+        ui.weak(format!("Reading text in screenshots: {done} of {total}"));
     });
 }
 
