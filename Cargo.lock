@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-app"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3917,7 +3917,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-capture"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "ashpd",
  "image",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-core"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "directories",
  "serde",
@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-editor"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "image",
@@ -3957,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-library"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-ocr"
-version = "0.1.0-rc.1"
+version = "0.1.0"
 dependencies = [
  "image",
  "objc2 0.6.5",
