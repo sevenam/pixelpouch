@@ -1,7 +1,7 @@
 //! What can be done to screenshots in the library, from the grid's context
 //! menu, the editor or the keyboard.
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -212,10 +212,24 @@ fn reveal_blocking(files: &[PathBuf]) -> std::io::Result<()> {
 fn reveal_blocking(files: &[PathBuf]) -> std::io::Result<()> {
     // Explorer selects one file per window; show the first. Its exit code
     // is 1 even when it worked, so it isn't checked.
-    let mut arg = std::ffi::OsString::from("/select,");
-    arg.push(&files[0]);
-    std::process::Command::new("explorer").arg(arg).status()?;
+    use std::os::windows::process::CommandExt as _;
+    std::process::Command::new("explorer")
+        .raw_arg(select_arg(&files[0]))
+        .status()?;
     Ok(())
+}
+
+/// Explorer's argument for selecting `file`. Only the path may be quoted:
+/// `Command::arg` would quote all of it when the path has a space, and then
+/// Explorer opens the Documents folder instead. It does that for paths with
+/// forward slashes too.
+#[cfg(windows)]
+fn select_arg(file: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    // Collecting the components turns every separator into a backslash.
+    arg.push(file.components().collect::<PathBuf>());
+    arg.push("\"");
+    arg
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -269,6 +283,19 @@ mod tests {
         assert_eq!(
             file_uri(Path::new("/home/a b/2026/x,y_é.png")),
             "file:///home/a%20b/2026/x%2Cy_%C3%A9.png"
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_gets_only_the_path_quoted() {
+        assert_eq!(
+            select_arg(Path::new(r"C:\Users\A B/Pictures\x,y.png")),
+            r#"/select,"C:\Users\A B\Pictures\x,y.png""#
         );
     }
 }
