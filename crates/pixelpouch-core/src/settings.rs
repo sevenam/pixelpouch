@@ -312,6 +312,10 @@ pub struct Settings {
     /// gone, its drive may not be connected, so no new library is made there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_library: Option<PathBuf>,
+    /// The screenshot that was in the editor last, as its path in the
+    /// library, to open there again at the next start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_viewed: Option<String>,
     /// Format for newly saved captures.
     pub image_format: ImageFormat,
     /// Global hotkeys.
@@ -336,6 +340,7 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             library_dir: default_library_dir(),
             last_library: None,
+            last_viewed: None,
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,
