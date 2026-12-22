@@ -24,14 +24,8 @@ use crate::library_grid::{self, Grid};
 use crate::library_labels::{self, CategoryPick, Labels, TagEntry};
 use crate::library_search::highlighted;
 use crate::thumbnails::Thumbnails;
+use crate::zoom::{Moves, ZOOM_STEP, Zoom};
 
-/// Zoom limits, as a multiple of the image's own size.
-const MIN_ZOOM: f32 = 0.02;
-const MAX_ZOOM: f32 = 32.0;
-/// Each zoom step (keys, buttons) multiplies or divides by this.
-const ZOOM_STEP: f32 = 1.25;
-/// How many points of mouse wheel scroll double the zoom.
-const WHEEL_POINTS_PER_DOUBLING: f32 = 240.0;
 /// How many smaller copies to make: 1/2, 1/4.
 const LEVELS: u32 = 2;
 /// Copies the text in the screenshot.
@@ -115,6 +109,11 @@ impl Loader {
     /// Forgets what was decoded, for when files changed.
     pub fn reset(&mut self) {
         self.slots.clear();
+    }
+
+    /// Forgets one that looks different now.
+    pub fn forget(&mut self, id: i64) {
+        self.slots.remove(&id);
     }
 
     /// Asks for these screenshots, most wanted first, and forgets the
@@ -290,23 +289,6 @@ fn upload(
         ..egui::TextureOptions::LINEAR
     };
     ctx.load_texture(format!("viewer-{id}-{level}"), color, options)
-}
-
-/// How the image is placed in the view.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Zoom {
-    /// As large as fits, but never larger than its own size.
-    Fit,
-    /// Screen pixels per image pixel, with the image's centre this far
-    /// from the view's centre, in points.
-    Scale { scale: f32, pan: egui::Vec2 },
-}
-
-impl Zoom {
-    const ACTUAL: Self = Self::Scale {
-        scale: 1.0,
-        pan: egui::Vec2::ZERO,
-    };
 }
 
 /// What the toolbar and keys asked for this frame.
@@ -611,6 +593,15 @@ impl Viewer {
                 self.zoom = Zoom::ACTUAL;
             }
             ui.separator();
+            if ui
+                .button("Edit")
+                .on_hover_text("Open in the editor (E)")
+                .clicked()
+            {
+                input.action = Some(ViewerAction::Command(Command::OpenInEditor(
+                    self.current.clone(),
+                )));
+            }
             if star_button(ui, self.current.favourite).clicked() {
                 input.action = Some(ViewerAction::Command(Command::Favourite(
                     vec![self.current.clone()],
@@ -625,7 +616,7 @@ impl Viewer {
 
     /// Esc closes; arrows, Page Up/Down, Space, Home and End move; + - 0 1
     /// zoom; I toggles the details; Ctrl+C, Ctrl+Shift+C (copy the text),
-    /// Delete, F and T act on the image.
+    /// Delete, E, F and T act on the image.
     fn keyboard(
         &mut self,
         ui: &egui::Ui,
@@ -685,6 +676,11 @@ impl Viewer {
                 !self.current.favourite,
             )));
         }
+        if pressed(Key::E) {
+            input.action = Some(ViewerAction::Command(Command::OpenInEditor(
+                self.current.clone(),
+            )));
+        }
         if pressed(Key::T) {
             input.action = Some(ViewerAction::Command(Command::EditTags(vec![
                 self.current.id,
@@ -706,7 +702,6 @@ impl Viewer {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
 
-        let ppp = ui.ctx().pixels_per_point();
         let decoded = match loader.slots.get(&self.current.id) {
             Some(Slot::Ready(decoded)) => Some(decoded),
             Some(Slot::Failed(error)) => {
@@ -732,33 +727,31 @@ impl Viewer {
             |d| d.size,
         );
 
-        // Image pixels to points: 1:1 means one image pixel per screen pixel.
-        let fit_scale = (rect.width() / size.x)
-            .min(rect.height() / size.y)
-            .min(1.0 / ppp)
-            * ppp;
-        let (scale, pan) = Self::interact(
-            &mut self.zoom,
+        let view = self.zoom.update(
             ui,
-            &response,
             rect,
             size,
-            fit_scale,
-            zoom_by,
+            &Moves {
+                hover: response.hover_pos(),
+                zoom_by,
+                toggle_at: response
+                    .double_clicked()
+                    .then(|| response.interact_pointer_pos())
+                    .flatten(),
+                pan_by: response.drag_delta(),
+            },
         );
-        let slack = ((size * (scale / ppp) - rect.size()) * 0.5).max(egui::Vec2::ZERO);
-        let shown = size * (scale / ppp);
         if response.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if response.hovered() && slack != egui::Vec2::ZERO {
+        } else if response.hovered() && view.can_pan {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
 
-        let image_rect = egui::Rect::from_center_size(rect.center() + pan, shown);
+        let image_rect = view.image;
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let texture = decoded.map(|d| {
             // The smallest copy that still has a texel per screen pixel.
-            let wanted = shown.x * ppp;
+            let wanted = size.x * view.scale;
             d.levels
                 .iter()
                 .rev()
@@ -788,81 +781,10 @@ impl Viewer {
         painter.text(
             rect.left_bottom() + egui::vec2(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{:.0}%", scale * 100.0),
+            format!("{:.0}%", view.scale * 100.0),
             egui::FontId::proportional(12.0),
             ui.visuals().weak_text_color(),
         );
-    }
-
-    /// Zooming and panning with the mouse; returns the scale (screen pixels
-    /// per image pixel) and pan to draw with.
-    fn interact(
-        zoom: &mut Zoom,
-        ui: &egui::Ui,
-        response: &egui::Response,
-        rect: egui::Rect,
-        size: egui::Vec2,
-        fit_scale: f32,
-        zoom_by: Option<f32>,
-    ) -> (f32, egui::Vec2) {
-        let ppp = ui.ctx().pixels_per_point();
-        let (mut scale, mut pan) = match *zoom {
-            Zoom::Fit => (fit_scale, egui::Vec2::ZERO),
-            Zoom::Scale { scale, pan } => (scale, pan),
-        };
-        // Zoom about the pointer (or the centre for keys and buttons).
-        let wheel = if response.hovered() {
-            ui.input(|i| {
-                i.zoom_delta() * (i.smooth_scroll_delta.y / WHEEL_POINTS_PER_DOUBLING).exp2()
-            })
-        } else {
-            1.0
-        };
-        let factor = zoom_by.unwrap_or(1.0) * wheel;
-        let mut about = None;
-        if (factor - 1.0).abs() > f32::EPSILON {
-            about = Some(if zoom_by.is_some() {
-                rect.center()
-            } else {
-                response.hover_pos().unwrap_or(rect.center())
-            });
-        }
-        if response.double_clicked() {
-            // Between fitting and actual size, about the pointer.
-            let target = if (scale - 1.0).abs() < 1e-3 {
-                fit_scale
-            } else {
-                1.0
-            };
-            about = response.interact_pointer_pos();
-            if let Some(p) = about {
-                let image_point = (p - rect.center() - pan) / (scale / ppp);
-                scale = target;
-                pan = p - rect.center() - image_point * (scale / ppp);
-            }
-            about = None;
-            *zoom = Zoom::Scale { scale, pan };
-        }
-        if let Some(p) = about {
-            let new_scale = (scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-            let image_point = (p - rect.center() - pan) / (scale / ppp);
-            pan = p - rect.center() - image_point * (new_scale / ppp);
-            scale = new_scale;
-            *zoom = Zoom::Scale { scale, pan };
-        }
-        if response.dragged() {
-            pan += response.drag_delta();
-            *zoom = Zoom::Scale { scale, pan };
-        }
-        // Keep the image in view: centred along an axis it fits in, and
-        // with no gap at the edges along one it doesn't.
-        let shown = size * (scale / ppp);
-        let slack = ((shown - rect.size()) * 0.5).max(egui::Vec2::ZERO);
-        pan = pan.clamp(-slack, slack);
-        if let Zoom::Scale { pan: p, .. } = zoom {
-            *p = pan;
-        }
-        (scale, pan)
     }
 }
 

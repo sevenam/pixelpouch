@@ -5,6 +5,8 @@
 mod app;
 mod autostart;
 mod clipboard;
+mod editor_canvas;
+mod editor_page;
 mod events;
 mod hotkeys;
 mod instance;
@@ -21,6 +23,7 @@ mod settings_ui;
 mod text_reader;
 mod thumbnails;
 mod tray;
+mod zoom;
 
 use anyhow::Context as _;
 use tracing_subscriber::EnvFilter;

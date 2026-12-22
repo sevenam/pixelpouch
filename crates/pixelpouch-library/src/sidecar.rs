@@ -16,20 +16,22 @@
 //!   },
 //!   "favourite": true,
 //!   "category": { "id": "3f2a…", "name": "Web" },
-//!   "tags": [{ "id": "91c0…", "name": "bug" }]
+//!   "tags": [{ "id": "91c0…", "name": "bug" }],
+//!   "annotations": { "version": 1, "objects": [] }
 //! }
 //! ```
 //!
 //! Categories and tags are named by their stable `id` (`uid` in the index);
 //! `.pixelpouch/labels.json` says what each one is called now, so renaming
 //! one rewrites only that file. The `name` here is what it was called when
-//! the sidecar was written, for when `labels.json` is lost too. Keys this
-//! build doesn't know (annotations, or ones from a newer build) are kept as
-//! they are.
+//! the sidecar was written, for when `labels.json` is lost too. Annotations
+//! are only here, in the format of [`pixelpouch_editor::document`]. Keys this
+//! build doesn't know are kept as they are.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +100,9 @@ pub struct Sidecar {
     pub category: Option<LabelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<LabelRef>,
+    /// What was drawn on it, as [`crate::annotations`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
     /// Everything else, kept untouched.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -132,10 +137,15 @@ pub fn read(file: &Path) -> io::Result<Option<Sidecar>> {
     }
 }
 
+/// Held while a sidecar is read, changed and written, so that threads don't
+/// undo each other's changes.
+static UPDATING: Mutex<()> = Mutex::new(());
+
 /// Changes the sidecar of `file` with `change`, keeping what it doesn't
 /// touch; removes the sidecar if nothing is left in it. A sidecar that
 /// can't be parsed is left alone and reported, rather than overwritten.
 pub fn update(file: &Path, change: impl FnOnce(&mut Sidecar)) -> io::Result<()> {
+    let _updating = UPDATING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sidecar = read(file)?.unwrap_or_default();
     let before = sidecar.clone();
     change(&mut sidecar);
@@ -197,7 +207,7 @@ mod tests {
         let file = dir.path().join("a.png");
         std::fs::write(
             path_for(&file),
-            r#"{"version":1,"annotations":[{"kind":"arrow"}],"tags":[{"id":"x","name":"X"}]}"#,
+            r#"{"version":1,"stamps":[{"kind":"star"}],"annotations":{"version":9},"tags":[{"id":"x","name":"X"}]}"#,
         )
         .expect("write");
         update(&file, |s| {
@@ -208,10 +218,8 @@ mod tests {
         let read = read(&file).expect("read").expect("sidecar");
         assert_eq!(read.category, Some(label("c")));
         assert_eq!(read.tags, [label("x"), label("y")]);
-        assert_eq!(
-            read.other["annotations"],
-            serde_json::json!([{"kind": "arrow"}])
-        );
+        assert_eq!(read.other["stamps"], serde_json::json!([{"kind": "star"}]));
+        assert_eq!(read.annotations, Some(serde_json::json!({"version": 9})));
     }
 
     #[test]

@@ -201,6 +201,14 @@ impl ThumbCache {
         Ok(result?)
     }
 
+    /// Removes the thumbnail for `key`, which nothing shows any more.
+    pub(crate) fn forget(&self, key: &ThumbKey) {
+        for ext in ["jpg", "png"] {
+            // At worst it takes up some space.
+            let _ = fs::remove_file(self.path(key, ext));
+        }
+    }
+
     /// Removes every thumbnail of `content_hash`, edited or not.
     pub fn remove(&self, content_hash: &str) -> Result<()> {
         let bucket = self.bucket(content_hash);
@@ -231,12 +239,21 @@ impl ThumbCache {
     }
 }
 
-/// The image a screenshot's thumbnail is made from.
-///
-/// For now that is the file itself. Once the editor saves annotations
-/// beside it (#19, #24), this is where they get flattened onto it; the
-/// thumbnail key already includes the edit time, so an edit leads here.
+/// A screenshot as it looks: the file with its annotations drawn in. This is
+/// what thumbnails and copies are made from.
 pub fn render_source(path: &Path) -> Result<RgbaImage> {
+    let mut image = read_image(path)?;
+    match crate::annotations::read(path) {
+        Ok(document) => pixelpouch_editor::render::flatten(&mut image, &document.objects),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "showing it without annotations");
+        }
+    }
+    Ok(image)
+}
+
+/// The image in a screenshot's file, without its annotations.
+pub fn read_image(path: &Path) -> Result<RgbaImage> {
     let image = image::ImageReader::open(path)?
         .with_guessed_format()?
         .decode()

@@ -241,7 +241,7 @@ fn read(library: &mut Library, engine: &dyn OcrEngine, id: i64) -> Result<()> {
     if library.recognized_text(id)?.is_some() {
         return Ok(());
     }
-    let image = thumbs::render_source(&library.file_path(&screenshot))?;
+    let image = thumbs::read_image(&library.file_path(&screenshot))?;
     let found = engine.recognize(&image)?;
     match library.set_recognized_text(id, &found) {
         // Deleted while it was read.

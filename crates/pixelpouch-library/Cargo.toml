@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 pixelpouch-core.workspace = true
+pixelpouch-editor.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rusqlite.workspace = true

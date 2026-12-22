@@ -1,0 +1,492 @@
+//! The annotations on a screenshot, and the JSON they are saved as.
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "objects": [
+//!     { "type": "arrow", "from": [40, 60], "to": [200, 90], "color": "#e5343d", "width": 4 },
+//!     { "type": "box", "rect": [10, 20, 300, 120], "color": "#e5343d", "width": 4 }
+//!   ]
+//! }
+//! ```
+//!
+//! Objects are listed from the back to the front. What this build doesn't
+//! know, such as a type or a key from a newer one, is kept as it is. A
+//! change that older builds must not touch gets a new [`VERSION`]; they then
+//! refuse to open it.
+
+use serde_json::{Map, Value, json};
+
+use crate::geometry::{Point, Rect};
+use crate::render;
+
+/// The format this build writes, and the newest it can read.
+pub const VERSION: u64 = 1;
+
+/// Coordinates beyond this are taken for nonsense.
+const MAX_COORDINATE: f32 = 1e6;
+/// Line widths beyond this too.
+const MAX_WIDTH: f32 = 1e4;
+
+/// Why annotations could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadError {
+    /// They are from a newer build, in this version of the format.
+    Newer(u64),
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Newer(version) => write!(
+                f,
+                "the annotations are from a newer PixelPouch (format {version}, this version \
+                 knows up to {VERSION})"
+            ),
+            Self::Invalid(what) => write!(f, "the annotations can't be read: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// A colour with its opacity, not premultiplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    /// `#rrggbb`, or `#rrggbbaa` if it isn't opaque.
+    fn to_hex(self) -> String {
+        let Self { r, g, b, a } = self;
+        if a == u8::MAX {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        }
+    }
+
+    fn from_hex(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('#')?;
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u32::from_str_radix(digits, 16).ok()?;
+        let [r, g, b, a] = match digits.len() {
+            6 => (value << 8 | 0xff).to_be_bytes(),
+            8 => value.to_be_bytes(),
+            _ => return None,
+        };
+        Some(Self { r, g, b, a })
+    }
+}
+
+/// How an object looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    pub color: Color,
+    /// Width of its lines, in pixels of the screenshot.
+    pub width: f32,
+}
+
+impl Style {
+    /// The style of new objects on a screenshot of this size: red, and
+    /// thick enough to see when a large one is shown small.
+    #[must_use]
+    pub fn for_size(width: u32, height: u32) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let longest = width.max(height) as f32;
+        Self {
+            color: Color {
+                r: 0xe5,
+                g: 0x34,
+                b: 0x3d,
+                a: 0xff,
+            },
+            width: (longest / 600.0).round().clamp(4.0, 20.0),
+        }
+    }
+}
+
+/// What an object is, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Arrow {
+        from: Point,
+        /// Where its tip is.
+        to: Point,
+    },
+    /// The outline of a rectangle; the line is centred on `rect`.
+    Box { rect: Rect },
+    /// Something from a newer build. It is kept, but not drawn, and can't
+    /// be selected.
+    Unknown,
+}
+
+/// An annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub shape: Shape,
+    pub style: Style,
+    /// What else is saved with it; all of it for [`Shape::Unknown`].
+    other: Map<String, Value>,
+}
+
+impl Object {
+    #[must_use]
+    pub fn new(shape: Shape, style: Style) -> Self {
+        Self {
+            shape,
+            style,
+            other: Map::new(),
+        }
+    }
+
+    /// The area it is drawn in; `None` if it isn't.
+    #[must_use]
+    pub fn bounds(&self) -> Option<Rect> {
+        match &self.shape {
+            Shape::Arrow { from, to } => {
+                let reach = render::arrow_reach(self.style.width);
+                Some(Rect::from_corners(*from, *to).expand(reach))
+            }
+            Shape::Box { rect } => Some(render::outline(rect, self.style.width).0),
+            Shape::Unknown => None,
+        }
+    }
+
+    /// Whether anything of it may be drawn in `area`. Errs on the side of
+    /// yes, but not for the inside of a box.
+    #[must_use]
+    pub fn may_draw_in(&self, area: &Rect) -> bool {
+        // Smooth edges reach into the next pixel.
+        let area = area.expand(1.0);
+        match &self.shape {
+            Shape::Arrow { from, to } => area
+                .expand(render::arrow_reach(self.style.width))
+                .meets_segment(*from, *to),
+            Shape::Box { rect } => {
+                let (outer, inner) = render::outline(rect, self.style.width);
+                outer.meets(&area) && !inner.contains_rect(&area)
+            }
+            Shape::Unknown => false,
+        }
+    }
+
+    /// Whether some of it is in `area`, for selecting with a marquee.
+    #[must_use]
+    pub fn meets(&self, area: &Rect) -> bool {
+        match &self.shape {
+            Shape::Arrow { from, to } => area
+                .expand(self.style.width / 2.0)
+                .meets_segment(*from, *to),
+            Shape::Box { rect } => {
+                let (outer, inner) = render::outline(rect, self.style.width);
+                outer.meets(area) && !inner.contains_rect(area)
+            }
+            Shape::Unknown => false,
+        }
+    }
+
+    /// Whether a click at `p` is on it, or no more than `reach` beside it.
+    /// Only the outline of a box counts, so what is in it can be clicked.
+    #[must_use]
+    pub fn is_at(&self, p: Point, reach: f32) -> bool {
+        match &self.shape {
+            Shape::Arrow { from, to } => {
+                p.distance_to_segment(*from, *to) <= self.style.width / 2.0 + reach
+                    || render::in_arrow_head(p, *from, *to, self.style.width)
+            }
+            Shape::Box { rect } => {
+                let (outer, inner) = render::outline(rect, self.style.width);
+                let inner = inner.expand(-reach);
+                outer.expand(reach).contains(p) && !inner.contains(p)
+            }
+            Shape::Unknown => false,
+        }
+    }
+
+    pub(crate) fn translate(&mut self, by: Point) {
+        match &mut self.shape {
+            Shape::Arrow { from, to } => {
+                *from = *from + by;
+                *to = *to + by;
+            }
+            Shape::Box { rect } => *rect = rect.translate(by),
+            Shape::Unknown => {}
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut map = self.other.clone();
+        let mut set = |key: &str, value: Value| {
+            map.insert(key.to_owned(), value);
+        };
+        match &self.shape {
+            Shape::Arrow { from, to } => {
+                set("type", json!("arrow"));
+                set("from", numbers(&[from.x, from.y]));
+                set("to", numbers(&[to.x, to.y]));
+            }
+            Shape::Box { rect } => {
+                set("type", json!("box"));
+                set(
+                    "rect",
+                    numbers(&[rect.min.x, rect.min.y, rect.width(), rect.height()]),
+                );
+            }
+            Shape::Unknown => return Value::Object(map),
+        }
+        set("color", json!(self.style.color.to_hex()));
+        set("width", number(self.style.width));
+        Value::Object(map)
+    }
+
+    fn from_json(mut map: Map<String, Value>) -> Self {
+        let known = parse(&map);
+        if let Some((_, _, keys)) = &known {
+            for key in ["type", "color", "width"].iter().chain(*keys) {
+                map.remove(*key);
+            }
+        }
+        let (shape, style) = known.map_or_else(
+            || (Shape::Unknown, Style::for_size(1, 1)),
+            |(shape, style, _)| (shape, style),
+        );
+        Self {
+            shape,
+            style,
+            other: map,
+        }
+    }
+}
+
+/// Reads an object's shape and style, and names the keys the shape is in.
+fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static str])> {
+    let (shape, keys): (_, &[&str]) = match map.get("type")?.as_str()? {
+        "arrow" => {
+            let [from_x, from_y] = read_numbers(map.get("from")?)?;
+            let [to_x, to_y] = read_numbers(map.get("to")?)?;
+            let shape = Shape::Arrow {
+                from: Point::new(from_x, from_y),
+                to: Point::new(to_x, to_y),
+            };
+            (shape, &["from", "to"])
+        }
+        "box" => {
+            let [x, y, w, h] = read_numbers(map.get("rect")?)?;
+            let min = Point::new(x, y);
+            let shape = Shape::Box {
+                rect: Rect::from_corners(min, min + Point::new(w, h)),
+            };
+            (shape, &["rect"])
+        }
+        _ => return None,
+    };
+    let style = Style {
+        color: Color::from_hex(map.get("color")?.as_str()?)?,
+        width: read_number(map.get("width")?).filter(|w| *w > 0.0 && *w <= MAX_WIDTH)?,
+    };
+    Some((shape, style, keys))
+}
+
+/// A number, without decimals it doesn't need.
+fn number(n: f32) -> Value {
+    #[allow(clippy::cast_possible_truncation)]
+    if n.fract() == 0.0 {
+        json!(n as i64)
+    } else {
+        json!((f64::from(n) * 100.0).round() / 100.0)
+    }
+}
+
+fn numbers(all: &[f32]) -> Value {
+    all.iter().copied().map(number).collect()
+}
+
+fn read_number(value: &Value) -> Option<f32> {
+    #[allow(clippy::cast_possible_truncation)]
+    let n = value.as_f64()? as f32;
+    (n.abs() <= MAX_COORDINATE).then_some(n)
+}
+
+fn read_numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
+    let all: Option<Vec<f32>> = value.as_array()?.iter().map(read_number).collect();
+    all?.try_into().ok()
+}
+
+/// The annotations on a screenshot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Document {
+    /// From the back to the front.
+    pub objects: Vec<Object>,
+    /// What else is saved with them.
+    other: Map<String, Value>,
+}
+
+impl Document {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    /// Whether some of it can't be shown, being from a newer build.
+    #[must_use]
+    pub fn has_unknown(&self) -> bool {
+        self.objects.iter().any(|o| o.shape == Shape::Unknown)
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut map = self.other.clone();
+        map.insert("version".into(), json!(VERSION));
+        map.insert(
+            "objects".into(),
+            self.objects.iter().map(Object::to_json).collect(),
+        );
+        Value::Object(map)
+    }
+
+    /// Reads [`Document::to_json`]'s output.
+    pub fn from_json(value: Value) -> Result<Self, ReadError> {
+        let Value::Object(mut map) = value else {
+            return Err(ReadError::Invalid("they are not an object"));
+        };
+        let version = map
+            .remove("version")
+            .and_then(|v| v.as_u64())
+            .ok_or(ReadError::Invalid("the version is missing"))?;
+        if version > VERSION {
+            return Err(ReadError::Newer(version));
+        }
+        let Some(Value::Array(objects)) = map.remove("objects") else {
+            return Err(ReadError::Invalid("the list of objects is missing"));
+        };
+        let objects = objects
+            .into_iter()
+            .map(|o| match o {
+                Value::Object(map) => Ok(Object::from_json(map)),
+                _ => Err(ReadError::Invalid("an object is broken")),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            objects,
+            other: map,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style() -> Style {
+        Style::for_size(1920, 1080)
+    }
+
+    fn boxed(x: f32, y: f32, w: f32, h: f32) -> Object {
+        let min = Point::new(x, y);
+        Object::new(
+            Shape::Box {
+                rect: Rect::from_corners(min, min + Point::new(w, h)),
+            },
+            style(),
+        )
+    }
+
+    fn arrow(from: (f32, f32), to: (f32, f32)) -> Object {
+        Object::new(
+            Shape::Arrow {
+                from: Point::new(from.0, from.1),
+                to: Point::new(to.0, to.1),
+            },
+            style(),
+        )
+    }
+
+    #[test]
+    fn json_round_trips() {
+        let mut doc = Document {
+            objects: vec![
+                arrow((40.0, 60.0), (200.5, 90.0)),
+                boxed(1.0, 2.0, 3.0, 4.0),
+            ],
+            ..Document::default()
+        };
+        doc.objects[1].style.color.a = 0x80;
+        let json = doc.to_json();
+        assert_eq!(
+            json,
+            json!({"version": 1, "objects": [
+                {"type": "arrow", "from": [40, 60], "to": [200.5, 90], "color": "#e5343d", "width": 4},
+                {"type": "box", "rect": [1, 2, 3, 4], "color": "#e5343d80", "width": 4},
+            ]})
+        );
+        assert_eq!(Document::from_json(json), Ok(doc));
+    }
+
+    #[test]
+    fn what_a_newer_build_wrote_is_kept() {
+        let json = json!({"version": 1, "crop": [0, 0, 5, 5], "objects": [
+            {"type": "star", "points": 5},
+            {"type": "box", "rect": [1, 2, 3, 4], "color": "#e5343d", "width": 4, "fill": "#fff"},
+            {"type": "arrow", "from": "somewhere", "to": [1, 2], "color": "#e5343d", "width": 4},
+        ]});
+        let doc = Document::from_json(json.clone()).expect("read");
+        assert!(doc.has_unknown());
+        assert_eq!(doc.objects[0].bounds(), None);
+        assert!(matches!(doc.objects[1].shape, Shape::Box { .. }));
+        assert_eq!(doc.objects[2].shape, Shape::Unknown);
+        assert_eq!(doc.to_json(), json);
+    }
+
+    #[test]
+    fn a_newer_format_is_refused() {
+        let newer = json!({"version": 2, "objects": []});
+        assert_eq!(Document::from_json(newer), Err(ReadError::Newer(2)));
+        for broken in [json!([]), json!({"version": 1}), json!({"objects": []})] {
+            assert!(matches!(
+                Document::from_json(broken),
+                Err(ReadError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn nonsense_values_are_not_drawn() {
+        for (rect, width) in [(json!([0, 0, 1e30, 4]), 4), (json!([0, 0, 4, 4]), 0)] {
+            let json = json!({"version": 1, "objects": [
+                {"type": "box", "rect": rect, "color": "#e5343d", "width": width}
+            ]});
+            let doc = Document::from_json(json).expect("read");
+            assert_eq!(doc.objects[0].shape, Shape::Unknown);
+        }
+    }
+
+    #[test]
+    fn an_arrow_is_hit_near_its_line_only() {
+        let a = arrow((0.0, 0.0), (100.0, 100.0));
+        assert!(a.is_at(Point::new(50.0, 50.0), 0.0));
+        assert!(a.is_at(Point::new(50.0, 56.0), 3.0));
+        // Well inside its bounds.
+        assert!(!a.is_at(Point::new(80.0, 20.0), 3.0));
+        // The head is wider than the line.
+        assert!(a.is_at(Point::new(94.0, 86.0), 0.0));
+        assert!(!a.is_at(Point::new(54.0, 46.0), 0.0));
+    }
+
+    #[test]
+    fn a_box_is_hit_on_its_outline_only() {
+        let b = boxed(10.0, 10.0, 100.0, 50.0);
+        assert!(b.is_at(Point::new(10.0, 30.0), 0.0));
+        assert!(b.is_at(Point::new(60.0, 65.0), 4.0));
+        assert!(!b.is_at(Point::new(60.0, 35.0), 4.0));
+        // One too small to have an inside is hit anywhere.
+        assert!(boxed(10.0, 10.0, 6.0, 6.0).is_at(Point::new(13.0, 13.0), 4.0));
+    }
+}

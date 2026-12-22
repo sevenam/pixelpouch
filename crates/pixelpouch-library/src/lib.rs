@@ -17,6 +17,9 @@
 //! index in the same database. That includes the text recognised in a
 //! screenshot, once [`Library::set_recognized_text`] has stored it.
 //!
+//! [`annotations`] made in the editor are objects in the sidecar; copies and
+//! thumbnails have them drawn in, the original file never does.
+//!
 //! [`Library::scan`] brings the index in line with the files when they were
 //! changed outside the app, and [`Library::rebuild`] makes it anew from the
 //! files and sidecars. [`relocate`] moves a library to another folder.
@@ -26,6 +29,7 @@
 //! cache of thumbnails under `.pixelpouch/thumbs`, made on capture and on
 //! demand.
 
+pub mod annotations;
 pub mod labels;
 pub mod layout;
 mod ocr;

@@ -1,0 +1,771 @@
+//! What the pointer and the keys do to a [`Document`].
+//!
+//! The pointer goes down, moves and comes up again; positions are in pixels
+//! of the screenshot, whatever the zoom. Things move by whole pixels, so
+//! lines stay sharp.
+
+use std::collections::BTreeSet;
+
+use crate::document::{Document, Object, Shape, Style};
+use crate::geometry::{Point, Rect};
+
+/// How much of what is moved has to stay on the screenshot, so that it
+/// can't get lost.
+const KEEP_VISIBLE: f32 = 8.0;
+/// How far a copy is put from the original.
+const DUPLICATE_OFFSET: f32 = 16.0;
+
+/// What pressing the pointer down does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tool {
+    /// Select, move and resize.
+    #[default]
+    Select,
+    /// Draw an arrow, from its tail to its tip.
+    Arrow,
+    /// Draw a box, from corner to corner.
+    Box,
+}
+
+/// A point of an object to drag it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    /// The tail of an arrow.
+    From,
+    /// Its tip.
+    To,
+    /// A corner of a box, or the middle of a side; each of these is -1, 0
+    /// or 1, for left, middle and right, and top, middle and bottom.
+    Side(i8, i8),
+}
+
+/// What the pointer is over, for the cursor to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    Handle(Handle),
+    Object,
+    Nothing,
+}
+
+/// What the pointer is doing while it is down.
+#[derive(Debug, Clone)]
+enum Gesture {
+    Move {
+        start: Point,
+        /// The selected objects as they were.
+        before: Vec<(usize, Object)>,
+        /// What to select if this turns out to be a click; `None` leaves
+        /// the selection as it is.
+        clicked: Option<usize>,
+        /// It went far enough not to be a click.
+        moved: bool,
+    },
+    Resize {
+        start: Point,
+        index: usize,
+        handle: Handle,
+        before: Object,
+        moved: bool,
+    },
+    Marquee {
+        start: Point,
+        now: Point,
+        /// What was selected already, and stays so.
+        before: BTreeSet<usize>,
+    },
+    /// Drawing the topmost object.
+    Draw { start: Point },
+}
+
+/// The annotations of a screenshot being edited.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    document: Document,
+    /// Places in the document's list of objects.
+    selected: BTreeSet<usize>,
+    pub tool: Tool,
+    /// For new objects.
+    pub style: Style,
+    gesture: Option<Gesture>,
+    /// Of the screenshot.
+    area: Rect,
+    /// How far the pointer moves at least to drag something.
+    slop: f32,
+}
+
+/// The points an object can be dragged by.
+#[must_use]
+pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
+    match &object.shape {
+        Shape::Arrow { from, to } => vec![(Handle::From, *from), (Handle::To, *to)],
+        Shape::Box { rect } => {
+            let c = rect.center();
+            let x = [(-1, rect.min.x), (0, c.x), (1, rect.max.x)];
+            let y = [(-1, rect.min.y), (0, c.y), (1, rect.max.y)];
+            y.iter()
+                .flat_map(|(v, y)| x.iter().map(move |(h, x)| (*h, *v, Point::new(*x, *y))))
+                .filter(|(h, v, _)| (*h, *v) != (0, 0))
+                .map(|(h, v, p)| (Handle::Side(h, v), p))
+                .collect()
+        }
+        Shape::Unknown => Vec::new(),
+    }
+}
+
+/// Moves a handle of `object` by `by`.
+fn resize(object: &mut Object, handle: Handle, by: Point) {
+    match (&mut object.shape, handle) {
+        (Shape::Arrow { from, .. }, Handle::From) => *from = (*from + by).round(),
+        (Shape::Arrow { to, .. }, Handle::To) => *to = (*to + by).round(),
+        (Shape::Box { rect }, Handle::Side(h, v)) => {
+            let Rect { mut min, mut max } = *rect;
+            match h {
+                -1 => min.x = (min.x + by.x).round(),
+                1 => max.x = (max.x + by.x).round(),
+                _ => {}
+            }
+            match v {
+                -1 => min.y = (min.y + by.y).round(),
+                1 => max.y = (max.y + by.y).round(),
+                _ => {}
+            }
+            // Dragged past the opposite side, it turns over.
+            *rect = Rect::from_corners(min, max);
+        }
+        _ => {}
+    }
+}
+
+impl Editor {
+    /// Edits `document`, on a screenshot of this size.
+    #[must_use]
+    pub fn new(document: Document, width: u32, height: u32) -> Self {
+        #[allow(clippy::cast_precision_loss)] // images are far smaller
+        let size = Point::new(width as f32, height as f32);
+        Self {
+            document,
+            selected: BTreeSet::new(),
+            tool: Tool::default(),
+            style: Style::for_size(width, height),
+            gesture: None,
+            area: Rect::from_corners(Point::default(), size),
+            slop: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    #[must_use]
+    pub fn objects(&self) -> &[Object] {
+        &self.document.objects
+    }
+
+    /// The selected objects, from the back to the front.
+    pub fn selection(&self) -> impl Iterator<Item = &Object> {
+        self.selected.iter().map(|&i| &self.document.objects[i])
+    }
+
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    /// The handles to show: those of the selected object, if it is one.
+    #[must_use]
+    pub fn handles(&self) -> Vec<(Handle, Point)> {
+        self.only_selected()
+            .map(|i| handles(&self.document.objects[i]))
+            .unwrap_or_default()
+    }
+
+    fn only_selected(&self) -> Option<usize> {
+        self.selected
+            .first()
+            .copied()
+            .filter(|_| self.selected.len() == 1)
+    }
+
+    /// The area being selected by dragging.
+    #[must_use]
+    pub fn marquee(&self) -> Option<Rect> {
+        match &self.gesture {
+            Some(Gesture::Marquee { start, now, .. }) => Some(Rect::from_corners(*start, *now)),
+            _ => None,
+        }
+    }
+
+    /// Whether the pointer is down and doing something.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.gesture.is_some()
+    }
+
+    fn object_at(&self, p: Point, reach: f32) -> Option<usize> {
+        // An object right under the pointer goes before one next to it.
+        [0.0, reach].into_iter().find_map(|reach| {
+            self.document
+                .objects
+                .iter()
+                .rposition(|o| o.is_at(p, reach))
+        })
+    }
+
+    fn handle_at(&self, p: Point, reach: f32) -> Option<Handle> {
+        self.handles()
+            .into_iter()
+            .map(|(handle, at)| (handle, at.distance(p)))
+            .filter(|(_, d)| *d <= reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(handle, _)| handle)
+    }
+
+    /// What pressing at `p` would take hold of.
+    #[must_use]
+    pub fn hover(&self, p: Point, reach: f32) -> Hover {
+        if self.tool != Tool::Select {
+            Hover::Nothing
+        } else if let Some(handle) = self.handle_at(p, reach) {
+            Hover::Handle(handle)
+        } else if self.object_at(p, reach).is_some() {
+            Hover::Object
+        } else {
+            Hover::Nothing
+        }
+    }
+
+    /// The pointer went down at `p`. `add` is whether to add to the
+    /// selection (Shift). Things up to `reach` away are hit, and moving less
+    /// than `slop` is a click.
+    pub fn pointer_down(&mut self, p: Point, add: bool, reach: f32, slop: f32) {
+        self.pointer_up();
+        self.slop = slop;
+        let shape = match self.tool {
+            Tool::Select => return self.select_down(p, add, reach),
+            Tool::Arrow => Shape::Arrow {
+                from: p.round(),
+                to: p.round(),
+            },
+            Tool::Box => Shape::Box {
+                rect: Rect::from_corners(p.round(), p.round()),
+            },
+        };
+        self.document.objects.push(Object::new(shape, self.style));
+        self.selected = BTreeSet::from([self.document.objects.len() - 1]);
+        self.gesture = Some(Gesture::Draw { start: p.round() });
+    }
+
+    fn select_down(&mut self, p: Point, add: bool, reach: f32) {
+        if let (Some(handle), Some(index)) = (self.handle_at(p, reach), self.only_selected()) {
+            self.gesture = Some(Gesture::Resize {
+                start: p,
+                index,
+                handle,
+                before: self.document.objects[index].clone(),
+                moved: false,
+            });
+        } else if let Some(clicked) = self.object_at(p, reach) {
+            if add {
+                if !self.selected.remove(&clicked) {
+                    self.selected.insert(clicked);
+                }
+            } else if !self.selected.contains(&clicked) {
+                self.selected = BTreeSet::from([clicked]);
+            }
+            // Not when Shift just took it out of the selection.
+            if self.selected.contains(&clicked) {
+                let before = self
+                    .selected
+                    .iter()
+                    .map(|&i| (i, self.document.objects[i].clone()))
+                    .collect();
+                self.gesture = Some(Gesture::Move {
+                    start: p,
+                    before,
+                    clicked: (!add).then_some(clicked),
+                    moved: false,
+                });
+            }
+        } else {
+            if !add {
+                self.selected.clear();
+            }
+            self.gesture = Some(Gesture::Marquee {
+                start: p,
+                now: p,
+                before: self.selected.clone(),
+            });
+        }
+    }
+
+    /// The pointer moved to `p`, and is still down.
+    pub fn pointer_move(&mut self, p: Point) {
+        let objects = &mut self.document.objects;
+        match &mut self.gesture {
+            None => {}
+            Some(Gesture::Move {
+                start,
+                before,
+                moved,
+                ..
+            }) => {
+                *moved |= start.distance(p) > self.slop;
+                if *moved {
+                    let by = keep_visible((p - *start).round(), before, &self.area);
+                    for (i, object) in before {
+                        objects[*i].clone_from(object);
+                        objects[*i].translate(by);
+                    }
+                }
+            }
+            Some(Gesture::Resize {
+                start,
+                index,
+                handle,
+                before,
+                moved,
+            }) => {
+                *moved |= start.distance(p) > self.slop;
+                if *moved {
+                    objects[*index].clone_from(before);
+                    resize(&mut objects[*index], *handle, p - *start);
+                }
+            }
+            Some(Gesture::Marquee { start, now, before }) => {
+                *now = p;
+                let area = Rect::from_corners(*start, p);
+                self.selected.clone_from(before);
+                let inside = objects.iter().enumerate().filter(|(_, o)| o.meets(&area));
+                self.selected.extend(inside.map(|(i, _)| i));
+            }
+            Some(Gesture::Draw { start }) => {
+                if let Some(object) = objects.last_mut() {
+                    match &mut object.shape {
+                        Shape::Arrow { to, .. } => *to = p.round(),
+                        Shape::Box { rect } => *rect = Rect::from_corners(*start, p.round()),
+                        Shape::Unknown => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pointer came up again, where it was last.
+    pub fn pointer_up(&mut self) {
+        match self.gesture.take() {
+            // A click on one of several selected objects selects that one.
+            Some(Gesture::Move {
+                clicked: Some(clicked),
+                moved: false,
+                ..
+            }) => self.selected = BTreeSet::from([clicked]),
+            Some(Gesture::Draw { .. }) => {
+                let drawn = self.document.objects.last().map_or(0.0, length);
+                if drawn <= self.slop {
+                    // Only a click.
+                    self.document.objects.pop();
+                    self.selected.clear();
+                } else {
+                    self.tool = Tool::Select;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Steps back from what is being done (Esc): the drag under way, else
+    /// the drawing tool, else the selection. `false` if there was nothing.
+    pub fn cancel(&mut self) -> bool {
+        let objects = &mut self.document.objects;
+        match self.gesture.take() {
+            Some(Gesture::Move { before, .. }) => {
+                for (i, object) in before {
+                    objects[i] = object;
+                }
+            }
+            Some(Gesture::Resize { index, before, .. }) => objects[index] = before,
+            Some(Gesture::Marquee { before, .. }) => self.selected = before,
+            Some(Gesture::Draw { .. }) => {
+                objects.pop();
+                self.selected.clear();
+            }
+            None if self.tool != Tool::Select => self.tool = Tool::Select,
+            None if self.has_selection() => self.selected.clear(),
+            None => return false,
+        }
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.pointer_up();
+        self.tool = Tool::Select;
+        let objects = self.document.objects.iter().enumerate();
+        self.selected = objects
+            .filter(|(_, o)| o.shape != Shape::Unknown)
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    /// Removes the selected objects.
+    pub fn delete(&mut self) {
+        self.pointer_up();
+        let selected = std::mem::take(&mut self.selected);
+        let mut index = 0;
+        self.document.objects.retain(|_| {
+            index += 1;
+            !selected.contains(&(index - 1))
+        });
+    }
+
+    /// Puts copies of the selected objects on top, and selects those.
+    pub fn duplicate(&mut self) {
+        self.pointer_up();
+        let mut copies: Vec<(usize, Object)> = self.selection().cloned().enumerate().collect();
+        let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+        let by = keep_visible(offset, &copies, &self.area);
+        for (_, copy) in &mut copies {
+            copy.translate(by);
+        }
+        let objects = &mut self.document.objects;
+        let first = objects.len();
+        objects.extend(copies.into_iter().map(|(_, copy)| copy));
+        self.selected = (first..objects.len()).collect();
+    }
+
+    /// Moves the selected objects by this many pixels.
+    pub fn nudge(&mut self, x: f32, y: f32) {
+        self.pointer_up();
+        let before: Vec<(usize, Object)> = self
+            .selected
+            .iter()
+            .map(|&i| (i, self.document.objects[i].clone()))
+            .collect();
+        let by = keep_visible(Point::new(x, y), &before, &self.area);
+        for (i, _) in before {
+            self.document.objects[i].translate(by);
+        }
+    }
+
+    /// Moves the selected objects one place up in the order.
+    pub fn bring_forward(&mut self) {
+        self.pointer_up();
+        for i in (1..self.document.objects.len()).rev() {
+            self.swap_up(i - 1, i - 1);
+        }
+    }
+
+    /// Moves the selected objects one place down in the order.
+    pub fn send_backward(&mut self) {
+        self.pointer_up();
+        for i in 1..self.document.objects.len() {
+            self.swap_up(i, i - 1);
+        }
+    }
+
+    /// Swaps the objects at `lower` and the place above it, if `selected`
+    /// is and the other one isn't.
+    fn swap_up(&mut self, selected: usize, lower: usize) {
+        let other = if selected == lower { lower + 1 } else { lower };
+        if self.selected.contains(&selected) && !self.selected.contains(&other) {
+            self.document.objects.swap(selected, other);
+            self.selected.remove(&selected);
+            self.selected.insert(other);
+        }
+    }
+
+    /// Moves the selected objects above all others.
+    pub fn bring_to_front(&mut self) {
+        self.reorder(true);
+    }
+
+    /// Moves the selected objects below all others.
+    pub fn send_to_back(&mut self) {
+        self.reorder(false);
+    }
+
+    fn reorder(&mut self, front: bool) {
+        self.pointer_up();
+        let objects = std::mem::take(&mut self.document.objects);
+        let (chosen, others): (Vec<_>, Vec<_>) = objects
+            .into_iter()
+            .enumerate()
+            .partition(|(i, _)| self.selected.contains(i));
+        let count = chosen.len();
+        let first = if front { others.len() } else { 0 };
+        let (below, above) = if front {
+            (others, chosen)
+        } else {
+            (chosen, others)
+        };
+        self.document.objects = below.into_iter().chain(above).map(|(_, o)| o).collect();
+        self.selected = (first..first + count).collect();
+    }
+}
+
+/// How long an object is, or its longer side.
+fn length(object: &Object) -> f32 {
+    match &object.shape {
+        Shape::Arrow { from, to } => from.distance(*to),
+        Shape::Box { rect } => rect.width().max(rect.height()),
+        Shape::Unknown => 0.0,
+    }
+}
+
+/// `by`, or as much of it as leaves some of these objects on the screenshot.
+fn keep_visible(by: Point, objects: &[(usize, Object)], area: &Rect) -> Point {
+    let bounds = objects.iter().filter_map(|(_, o)| o.bounds());
+    let Some(bounds) = bounds.reduce(|a, b| a.union(&b)) else {
+        return by;
+    };
+    let limit = |by: f32, min: f32, max: f32, size: f32| {
+        // Zero is always allowed, wherever they are now.
+        let least = (KEEP_VISIBLE - max).ceil().min(0.0);
+        let most = (size - KEEP_VISIBLE - min).floor().max(0.0);
+        by.clamp(least, most)
+    };
+    Point::new(
+        limit(by.x, bounds.min.x, bounds.max.x, area.max.x),
+        limit(by.y, bounds.min.y, bounds.max.y, area.max.y),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REACH: f32 = 4.0;
+    const SLOP: f32 = 3.0;
+
+    fn p(x: f32, y: f32) -> Point {
+        Point::new(x, y)
+    }
+
+    fn editor() -> Editor {
+        Editor::new(Document::default(), 800, 600)
+    }
+
+    fn drag(e: &mut Editor, from: Point, to: Point, add: bool) {
+        e.pointer_down(from, add, REACH, SLOP);
+        e.pointer_move((from + to) * 0.5);
+        e.pointer_move(to);
+        e.pointer_up();
+    }
+
+    fn click(e: &mut Editor, at: Point, add: bool) {
+        e.pointer_down(at, add, REACH, SLOP);
+        e.pointer_up();
+    }
+
+    fn draw(e: &mut Editor, tool: Tool, from: Point, to: Point) {
+        e.tool = tool;
+        drag(e, from, to, false);
+    }
+
+    /// An arrow at the top and two boxes, side by side.
+    fn three() -> Editor {
+        let mut e = editor();
+        draw(&mut e, Tool::Arrow, p(100.0, 50.0), p(300.0, 50.0));
+        draw(&mut e, Tool::Box, p(100.0, 100.0), p(200.0, 200.0));
+        draw(&mut e, Tool::Box, p(300.0, 100.0), p(400.0, 200.0));
+        e.cancel();
+        e
+    }
+
+    fn rect(o: &Object) -> Rect {
+        match o.shape {
+            Shape::Box { rect } => rect,
+            _ => panic!("not a box: {o:?}"),
+        }
+    }
+
+    fn selected(e: &Editor) -> Vec<usize> {
+        e.selected.iter().copied().collect()
+    }
+
+    #[test]
+    fn drawing_makes_one_selected_object() {
+        let mut e = editor();
+        draw(&mut e, Tool::Box, p(50.4, 60.6), p(10.0, 20.0));
+        assert_eq!(e.objects().len(), 1);
+        assert_eq!(
+            rect(&e.objects()[0]),
+            Rect::from_corners(p(10.0, 20.0), p(50.0, 61.0))
+        );
+        assert_eq!(selected(&e), [0]);
+        assert_eq!(e.tool, Tool::Select);
+        // A click draws nothing, and the tool stays.
+        e.tool = Tool::Arrow;
+        click(&mut e, p(100.0, 100.0), false);
+        assert_eq!(e.objects().len(), 1);
+        assert_eq!(e.tool, Tool::Arrow);
+    }
+
+    #[test]
+    fn clicks_select_what_is_under_them() {
+        let mut e = three();
+        click(&mut e, p(200.0, 52.0), false);
+        assert_eq!(selected(&e), [0]);
+        click(&mut e, p(100.0, 150.0), true);
+        assert_eq!(selected(&e), [0, 1]);
+        click(&mut e, p(200.0, 52.0), true);
+        assert_eq!(selected(&e), [1]);
+        // The inside of a box is not the box.
+        click(&mut e, p(150.0, 150.0), false);
+        assert!(!e.has_selection());
+        // One of several.
+        e.select_all();
+        click(&mut e, p(300.0, 150.0), false);
+        assert_eq!(selected(&e), [2]);
+    }
+
+    #[test]
+    fn a_marquee_selects_what_it_meets() {
+        let mut e = three();
+        drag(&mut e, p(150.0, 150.0), p(350.0, 160.0), false);
+        assert_eq!(selected(&e), [1, 2]);
+        drag(&mut e, p(180.0, 30.0), p(190.0, 70.0), true);
+        assert_eq!(selected(&e), [0, 1, 2]);
+        // Within a box is not on it.
+        drag(&mut e, p(120.0, 120.0), p(180.0, 180.0), false);
+        assert!(!e.has_selection());
+        assert_eq!(e.marquee(), None);
+    }
+
+    #[test]
+    fn dragging_moves_the_whole_selection_by_whole_pixels() {
+        let mut e = three();
+        let before = e.objects().to_vec();
+        e.select_all();
+        drag(&mut e, p(100.0, 150.0), p(110.6, 141.2), false);
+        assert_eq!(selected(&e), [0, 1, 2]);
+        for (old, new) in before.iter().zip(e.objects()) {
+            let mut moved = old.clone();
+            moved.translate(p(11.0, -9.0));
+            assert_eq!(*new, moved);
+        }
+        // An unsteady click moves nothing.
+        let before = e.objects().to_vec();
+        drag(&mut e, p(111.0, 150.0), p(112.0, 151.0), false);
+        assert_eq!(e.objects(), before);
+    }
+
+    #[test]
+    fn handles_resize() {
+        let mut e = three();
+        click(&mut e, p(100.0, 150.0), false);
+        assert_eq!(e.handles().len(), 8);
+        // Grabbed a little beside the corner; it doesn't jump.
+        drag(&mut e, p(201.0, 201.0), p(251.0, 221.0), false);
+        assert_eq!(
+            rect(&e.objects()[1]),
+            Rect::from_corners(p(100.0, 100.0), p(250.0, 220.0))
+        );
+        // A side moves in one direction, and may pass the other.
+        drag(&mut e, p(100.0, 160.0), p(280.0, 300.0), false);
+        assert_eq!(
+            rect(&e.objects()[1]),
+            Rect::from_corners(p(250.0, 100.0), p(280.0, 220.0))
+        );
+        click(&mut e, p(200.0, 50.0), false);
+        drag(&mut e, p(300.0, 50.0), p(320.0, 90.0), false);
+        assert_eq!(
+            e.objects()[0].shape,
+            Shape::Arrow {
+                from: p(100.0, 50.0),
+                to: p(320.0, 90.0)
+            }
+        );
+    }
+
+    #[test]
+    fn escape_undoes_the_drag_then_lets_go() {
+        let mut e = three();
+        let before = e.objects().to_vec();
+        click(&mut e, p(100.0, 150.0), false);
+        e.pointer_down(p(100.0, 150.0), false, REACH, SLOP);
+        e.pointer_move(p(300.0, 300.0));
+        assert_ne!(e.objects(), before);
+        assert!(e.cancel());
+        assert_eq!(e.objects(), before);
+        assert_eq!(selected(&e), [1]);
+        assert!(e.cancel());
+        assert!(!e.has_selection());
+        assert!(!e.cancel());
+        e.tool = Tool::Box;
+        e.pointer_down(p(1.0, 1.0), false, REACH, SLOP);
+        e.pointer_move(p(90.0, 90.0));
+        assert!(e.cancel());
+        assert_eq!(e.objects(), before);
+    }
+
+    #[test]
+    #[allow(clippy::many_single_char_names)]
+    fn reordering_keeps_the_selection_and_its_order() {
+        let mut e = three();
+        draw(&mut e, Tool::Box, p(500.0, 100.0), p(600.0, 200.0));
+        let [a, b, c, d] = <[Object; 4]>::try_from(e.objects().to_vec()).expect("four");
+        let order = |all: [&Object; 4]| all.map(Clone::clone).to_vec();
+        e.selected = BTreeSet::from([0, 1]);
+        e.bring_forward();
+        assert_eq!(e.objects(), order([&c, &a, &b, &d]));
+        assert_eq!(selected(&e), [1, 2]);
+        e.bring_forward();
+        e.bring_forward();
+        assert_eq!(e.objects(), order([&c, &d, &a, &b]));
+        e.send_backward();
+        assert_eq!(e.objects(), order([&c, &a, &b, &d]));
+        e.bring_to_front();
+        assert_eq!(e.objects(), order([&c, &d, &a, &b]));
+        assert_eq!(selected(&e), [2, 3]);
+        e.send_to_back();
+        assert_eq!(e.objects(), order([&a, &b, &c, &d]));
+        assert_eq!(selected(&e), [0, 1]);
+        e.send_backward();
+        assert_eq!(e.objects(), order([&a, &b, &c, &d]));
+    }
+
+    #[test]
+    fn delete_and_duplicate_take_the_selection() {
+        let mut e = three();
+        let before = e.objects().to_vec();
+        e.selected = BTreeSet::from([0, 2]);
+        e.duplicate();
+        assert_eq!(e.objects().len(), 5);
+        assert_eq!(selected(&e), [3, 4]);
+        assert_eq!(
+            rect(&e.objects()[4]),
+            Rect::from_corners(p(316.0, 116.0), p(416.0, 216.0))
+        );
+        e.delete();
+        assert_eq!(e.objects(), before);
+        assert!(!e.has_selection());
+        e.delete();
+        assert_eq!(e.objects(), before);
+    }
+
+    #[test]
+    fn things_can_not_be_moved_out_of_sight() {
+        let mut e = three();
+        click(&mut e, p(100.0, 150.0), false);
+        for _ in 0..200 {
+            e.nudge(10.0, 0.0);
+        }
+        let bounds = e.objects()[1].bounds().expect("bounds");
+        assert!((bounds.min.x - (800.0 - KEEP_VISIBLE)).abs() < 1.0);
+        e.nudge(-1.0, 0.0);
+        assert!((e.objects()[1].bounds().expect("bounds").min.x - bounds.min.x + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn unknown_objects_are_left_alone() {
+        let json = serde_json::json!({"version": 1, "objects": [{"type": "star"}]});
+        let mut e = Editor::new(Document::from_json(json.clone()).expect("read"), 100, 100);
+        e.select_all();
+        e.delete();
+        drag(&mut e, p(0.0, 0.0), p(100.0, 100.0), false);
+        assert!(!e.has_selection());
+        assert_eq!(e.document().to_json(), json);
+    }
+}

@@ -1,3 +1,21 @@
-//! PixelPouch editor subsystem (placeholder until implemented).
+//! The image editor: annotations are objects on top of a screenshot, never
+//! pixels painted into it.
+//!
+//! - [`document`] is the model: an ordered list of objects, and the JSON it
+//!   is saved as.
+//! - [`editor`] is what the pointer and keys do to it: selecting, moving,
+//!   resizing, reordering and drawing. It knows nothing of the UI toolkit.
+//! - [`render`] draws it. The screen and flattened copies both get their
+//!   pixels there, in the same tiles, so they can't differ.
+//!
+//! Coordinates are in pixels of the screenshot, from its top left corner.
 
+pub mod document;
+pub mod editor;
+pub mod geometry;
+pub mod render;
+
+pub use document::{Color, Document, Object, Shape, Style};
+pub use editor::{Editor, Handle, Hover, Tool};
+pub use geometry::{Point, Rect};
 pub use pixelpouch_core::{Error, Result};

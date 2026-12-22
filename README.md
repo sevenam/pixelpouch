@@ -9,7 +9,7 @@ A desktop screenshot capture, library and editor app written in Rust ([egui](htt
 | `pixelpouch-core` | Shared types, configuration and error type |
 | `pixelpouch-capture` | Screen capture |
 | `pixelpouch-library` | Screenshot library / storage |
-| `pixelpouch-editor` | Image editing |
+| `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
 
 ## Building
@@ -51,6 +51,21 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 `app:`, `tag:` and `category:` take the one with exactly that name or, if there is none, those with a word starting with it.
 
+### Editing
+
+**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer and copied images show the annotations.
+
+| | |
+| --- | --- |
+| Click, `Shift`+click, drag over an empty area | Select one, add or remove one, select all in an area |
+| Drag; drag a handle | Move; resize |
+| Arrow keys, with `Shift` | Move by 1 or 10 pixels |
+| `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
+| `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
+| `Esc` | Cancel the drag, put the tool away, or deselect |
+| Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
+| `Space`+drag, or drag with the middle button | Pan |
+
 ### The library folder
 
 Screenshots are ordinary image files in the library folder (**Settings › Library**), so you can work with them outside PixelPouch too. PNG, JPEG and WebP images that are added, renamed, changed or removed there show up in the library by themselves; on network drives that don't report changes, use **Rescan**.
@@ -59,7 +74,7 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 - **Importing:** **Import folder…** copies the images in a folder into the library and leaves out those it has already.
 - **Deleting** moves files to the trash or Recycle Bin. **Undo** (`Ctrl+Z`) brings back what was deleted last.
 - **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
-- **Backups:** each image has a `.json` file next to it with its tags, category and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
+- **Backups:** each image has a `.json` file next to it with its tags, category, annotations and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
 
 ### Wayland
 
