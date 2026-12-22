@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
+use pixelpouch_core::settings::AnnotationLooks;
 use pixelpouch_editor::document::BLOCKS;
 use pixelpouch_editor::editor::main_color;
 use pixelpouch_editor::text::SIZES;
@@ -37,36 +38,48 @@ const HANDLE: f32 = 4.0;
 /// How many pixels the arrow keys move things with Shift.
 const BIG_NUDGE: f32 = 10.0;
 
-const TOOLS: [(Tool, &str, &str); 7] = [
-    (Tool::Select, "Select", "Select, move and resize"),
+/// Each tool with its name, its key and what it does.
+const TOOLS: [(Tool, &str, egui::Key, &str); 7] = [
+    (
+        Tool::Select,
+        "Select",
+        egui::Key::V,
+        "Select, move and resize",
+    ),
     (
         Tool::Arrow,
         "Arrow",
+        egui::Key::A,
         "Draw an arrow, from its tail to its tip; with Shift, in steps of 45°",
     ),
     (
         Tool::Box,
         "Box",
+        egui::Key::B,
         "Draw a box, from corner to corner; with Shift, a square",
     ),
     (
         Tool::Ellipse,
         "Ellipse",
+        egui::Key::E,
         "Draw an ellipse; with Shift, a circle",
     ),
     (
         Tool::Highlight,
         "Highlight",
+        egui::Key::H,
         "Mark an area like a marker pen",
     ),
     (
         Tool::Text,
         "Text",
+        egui::Key::T,
         "Click to write there, or in text that is there already",
     ),
     (
         Tool::Pixelate,
         "Pixelate",
+        egui::Key::P,
         "Make an area unreadable. For passwords and the like, a filled box is safer: large \
          or simple text can sometimes be guessed from the squares.",
     ),
@@ -76,6 +89,13 @@ const TOOLS: [(Tool, &str, &str); 7] = [
 const CORNERS: std::ops::RangeInclusive<f32> = 0.0..=100.0;
 /// How opaque a box's fill is at first.
 const FILL_ALPHA: u8 = 0x40;
+/// The keys that move the selection, and where to.
+const ARROWS: [(egui::Key, f32, f32); 4] = [
+    (egui::Key::ArrowLeft, -1.0, 0.0),
+    (egui::Key::ArrowRight, 1.0, 0.0),
+    (egui::Key::ArrowUp, 0.0, -1.0),
+    (egui::Key::ArrowDown, 0.0, 1.0),
+];
 /// The line widths to choose from, in pixels of the screenshot.
 const WIDTHS: std::ops::RangeInclusive<f32> = 1.0..=40.0;
 /// Colours that stand out on most screenshots, one of them being that of
@@ -151,6 +171,8 @@ impl Open {
 enum Action {
     Close,
     Tool(Tool),
+    Undo,
+    Redo,
     ZoomBy(f32),
     Zoom(Zoom),
     Delete,
@@ -166,6 +188,14 @@ enum Action {
     Restyle(Change),
 }
 
+const UNDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+const REDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
+const REDO_TOO: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::Z,
+);
 const DUPLICATE: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D);
 const SELECT_ALL: egui::KeyboardShortcut =
@@ -205,7 +235,7 @@ impl EditorPage {
         &self.screenshot
     }
 
-    fn receive(&mut self, ctx: &egui::Context) {
+    fn receive(&mut self, ctx: &egui::Context, looks: &AnnotationLooks) {
         let State::Loading(rx) = &self.state else {
             return;
         };
@@ -215,9 +245,11 @@ impl EditorPage {
             Ok(Err(e)) => State::Failed(e.to_string()),
             Ok(Ok((image, document))) => {
                 let (width, height) = image.dimensions();
+                let mut editor = Editor::new(document.clone(), width, height);
+                editor.set_looks(looks.clone());
                 State::Open(Box::new(Open {
                     canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
-                    editor: Editor::new(document.clone(), width, height),
+                    editor,
                     saved: document.clone(),
                     seen: document,
                     since: Instant::now(),
@@ -302,10 +334,11 @@ impl EditorPage {
         true
     }
 
-    /// Draws the page. `keys` is whether it may take keyboard input. Returns
+    /// Draws the page. `keys` is whether it may take keyboard input, and
+    /// `looks` how new annotations look, which is changed here. Returns
     /// whether to go back to the library.
-    pub fn show(&mut self, ui: &mut egui::Ui, keys: bool) -> bool {
-        self.receive(ui.ctx());
+    pub fn show(&mut self, ui: &mut egui::Ui, keys: bool, looks: &mut AnnotationLooks) -> bool {
+        self.receive(ui.ctx(), looks);
         let mut actions = Vec::new();
         self.toolbar(ui, &mut actions);
         let Self {
@@ -341,6 +374,8 @@ impl EditorPage {
             match *action {
                 Action::Close => {}
                 Action::Tool(tool) => editor.choose(tool),
+                Action::Undo => editor.undo(),
+                Action::Redo => editor.redo(),
                 Action::ZoomBy(by) => zoom_by = Some(by),
                 Action::Zoom(to) => *zoom = to,
                 Action::Delete => editor.delete(),
@@ -357,6 +392,17 @@ impl EditorPage {
                 }
                 Action::Restyle(change) => editor.restyle(change),
             }
+        }
+        let held = ui.input(|i| {
+            let arrow = |(key, ..): &(egui::Key, f32, f32)| i.key_down(*key);
+            (i.pointer.any_down(), ARROWS.iter().any(arrow))
+        });
+        if held == (false, false) {
+            editor.settle();
+        }
+        // Not all the while a slider is dragged, as they are saved then.
+        if !held.0 && editor.looks() != looks {
+            looks.clone_from(editor.looks());
         }
         canvas(ui, open, zoom, zoom_by);
         if *open.editor.document() != open.seen {
@@ -391,13 +437,27 @@ impl EditorPage {
                 return;
             };
             ui.separator();
-            for (tool, label, hint) in TOOLS {
+            for (tool, label, key, hint) in TOOLS {
                 let chosen = open.editor.tool == tool;
-                button(ui, true, chosen, label, hint, Action::Tool(tool));
+                let hint = format!("{label} ({}): {hint}", key.name());
+                button(ui, true, chosen, label, &hint, Action::Tool(tool));
             }
             ui.separator();
+            let ctx = ui.ctx().clone();
+            let shortcut = |s| ctx.format_shortcut(s);
+            let (undo, redo) = (
+                format!("Take back the last change ({})", shortcut(&UNDO)),
+                format!(
+                    "Make it again ({} or {})",
+                    shortcut(&REDO),
+                    shortcut(&REDO_TOO)
+                ),
+            );
+            let (can_undo, can_redo) = (open.editor.can_undo(), open.editor.can_redo());
+            button(ui, can_undo, false, "Undo", &undo, Action::Undo);
+            button(ui, can_redo, false, "Redo", &redo, Action::Redo);
+            ui.separator();
             let any = open.editor.has_selection();
-            let shortcut = |s| ui.ctx().format_shortcut(s);
             let (duplicate, forward, backward) = (
                 format!("Copy the selection ({})", shortcut(&DUPLICATE)),
                 format!(
@@ -772,6 +832,9 @@ fn typing_key(editor: &mut Editor, key: egui::Key, modifiers: egui::Modifiers, i
         Key::Enter if command => return editor.finish(),
         Key::Enter => return editor.insert("\n"),
         Key::A if command => return editor.select_all_text(),
+        Key::Z if command && modifiers.shift => return editor.redo(),
+        Key::Z if command => return editor.undo(),
+        Key::Y if command => return editor.redo(),
         Key::Escape => {
             editor.cancel();
             return;
@@ -796,6 +859,10 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
             actions.push(Action::ToBack);
         }
         for (shortcut, action) in [
+            // Before the one without Shift.
+            (REDO_TOO, Action::Redo),
+            (REDO, Action::Redo),
+            (UNDO, Action::Undo),
             (FORWARD, Action::Forward),
             (BACKWARD, Action::Backward),
             (DUPLICATE, Action::Duplicate),
@@ -805,12 +872,12 @@ fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
                 actions.push(action);
             }
         }
-        for (key, x, y) in [
-            (Key::ArrowLeft, -1.0, 0.0),
-            (Key::ArrowRight, 1.0, 0.0),
-            (Key::ArrowUp, 0.0, -1.0),
-            (Key::ArrowDown, 0.0, 1.0),
-        ] {
+        for (tool, _, key, _) in TOOLS {
+            if i.consume_key(Modifiers::NONE, key) {
+                actions.push(Action::Tool(tool));
+            }
+        }
+        for (key, x, y) in ARROWS {
             for (modifiers, by) in [(Modifiers::SHIFT, BIG_NUDGE), (Modifiers::NONE, 1.0)] {
                 // Held down, or pressed fast, it may count several times.
                 #[allow(clippy::cast_precision_loss)]

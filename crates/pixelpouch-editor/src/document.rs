@@ -83,7 +83,7 @@ pub struct Color {
 
 impl Color {
     /// `#rrggbb`, or `#rrggbbaa` if it isn't opaque.
-    fn to_hex(self) -> String {
+    pub(crate) fn to_hex(self) -> String {
         let Self { r, g, b, a } = self;
         if a == u8::MAX {
             format!("#{r:02x}{g:02x}{b:02x}")
@@ -92,7 +92,7 @@ impl Color {
         }
     }
 
-    fn from_hex(text: &str) -> Option<Self> {
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
         let digits = text.strip_prefix('#')?;
         if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;

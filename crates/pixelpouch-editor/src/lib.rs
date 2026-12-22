@@ -4,7 +4,8 @@
 //! - [`document`] is the model: an ordered list of objects, and the JSON it
 //!   is saved as.
 //! - [`editor`] is what the pointer and keys do to it: selecting, moving,
-//!   resizing, reordering and drawing. It knows nothing of the UI toolkit.
+//!   resizing, reordering and drawing, and undoing that. It knows nothing
+//!   of the UI toolkit.
 //! - [`text`] lays out the text among them.
 //! - [`render`] draws it. The screen and flattened copies both get their
 //!   pixels there, in the same tiles, so they can't differ.
@@ -15,6 +16,7 @@ pub mod document;
 pub mod editor;
 mod frame;
 pub mod geometry;
+mod history;
 pub mod render;
 pub mod text;
 mod typing;

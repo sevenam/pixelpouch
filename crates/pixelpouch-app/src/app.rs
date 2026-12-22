@@ -2294,7 +2294,7 @@ impl PixelPouchApp {
                 "The library isn't available. Changes are saved when it is back.",
             );
         }
-        if editor.show(ui, keys) {
+        if editor.show(ui, keys, &mut self.settings.annotations) {
             self.section = Section::Library;
         }
     }
