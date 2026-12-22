@@ -2530,6 +2530,13 @@ impl PixelPouchApp {
                     self.share(share, vec![item], start);
                 }
             }
+            Some(Asked::CopyObjects(text, count)) => {
+                let what = match count {
+                    1 => "Copied the annotation.".to_owned(),
+                    _ => format!("Copied {count} annotations."),
+                };
+                self.library.notice = Some(copied(self.clipboard.copy_text(text), &what));
+            }
             Some(Asked::DragOut) => self.drag_out(frame),
             // Only while it says that something was deleted: here, Ctrl+Z is
             // mostly for what is on the screenshot.

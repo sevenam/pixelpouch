@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use pixelpouch_core::settings::AnnotationLooks;
 
+use crate::clip;
 use crate::document::{BLOCKS, Color, Document, Ends, Head, Look, Object, Shape, Style};
 use crate::geometry::{Point, Rect};
 use crate::history::{History, Kind, State};
@@ -237,6 +238,9 @@ pub struct Editor {
     document: Document,
     /// Places in the document's list of objects.
     selected: BTreeSet<usize>,
+    /// The screenshot as a whole is selected, not just all that is on it.
+    /// Any change to the objects or the selection ends that.
+    whole: bool,
     pub tool: Tool,
     /// How new objects look.
     new: Defaults,
@@ -371,6 +375,7 @@ impl Editor {
         Self {
             document,
             selected: BTreeSet::new(),
+            whole: false,
             tool: Tool::default(),
             new: Defaults::new(&looks, base, size),
             looks,
@@ -401,6 +406,12 @@ impl Editor {
     #[must_use]
     pub fn has_selection(&self) -> bool {
         !self.selected.is_empty()
+    }
+
+    /// Whether the screenshot as a whole is selected, with all that is on it.
+    #[must_use]
+    pub fn is_whole_selected(&self) -> bool {
+        self.whole
     }
 
     /// Chooses a tool. One that draws lets go of the selection, so that the
@@ -443,6 +454,7 @@ impl Editor {
     /// Takes note of what was changed, for undoing it. Called by everything
     /// that changes objects, the selection or the cursor, once it is done.
     fn record(&mut self, kind: Kind) {
+        self.whole = false;
         if self.typing.as_ref().is_some_and(Typing::is_composing) {
             // Not done yet.
             return;
@@ -1023,13 +1035,14 @@ impl Editor {
             Some(Gesture::SelectText) => {}
             None if self.is_typing() => self.finish(),
             None if self.tool != Tool::Select => self.tool = Tool::Select,
-            None if self.has_selection() => self.selected.clear(),
+            None if self.whole || self.has_selection() => self.selected.clear(),
             None => return false,
         }
         self.record(Kind::Single);
         true
     }
 
+    /// Selects the screenshot as a whole, and all objects on it.
     pub fn select_all(&mut self) {
         self.finish();
         self.tool = Tool::Select;
@@ -1039,6 +1052,7 @@ impl Editor {
             .map(|(i, _)| i)
             .collect();
         self.record(Kind::Single);
+        self.whole = true;
     }
 
     /// Removes the selected objects.
@@ -1059,12 +1073,57 @@ impl Editor {
         let mut copies: Vec<(usize, Object)> = self.selection().cloned().enumerate().collect();
         let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
         let by = keep_visible(offset, &copies, &self.area);
-        for (_, copy) in &mut copies {
-            copy.translate(by);
+        shift(&mut copies, by);
+        self.add(copies);
+    }
+
+    /// The selected objects as text for the clipboard, for [`Self::paste`].
+    /// `None` if there are none, or the screenshot as a whole is selected.
+    #[must_use]
+    pub fn copy(&self) -> Option<String> {
+        (self.has_selection() && !self.whole).then(|| clip::write(self.selection()))
+    }
+
+    /// Puts copied objects on top, and selects those. They go where they were
+    /// copied from, or beside what is there already. While typing, `text` is
+    /// typed instead; if it is copied objects, then the text in them.
+    /// Otherwise, text that isn't copied objects does nothing.
+    pub fn paste(&mut self, text: &str) {
+        let copied = clip::read(text);
+        if self.is_typing() {
+            let within = copied.map(|c| c.text().unwrap_or_default());
+            let typed = within.as_deref().unwrap_or(text);
+            if !typed.is_empty() {
+                self.insert(typed);
+            }
+            return;
         }
+        let Some(copied) = copied else {
+            return;
+        };
+        self.finish();
+        self.tool = Tool::Select;
+        let mut new_ones: Vec<(usize, Object)> = copied.objects.into_iter().enumerate().collect();
+        let by = bring_inside(&new_ones, &self.area);
+        shift(&mut new_ones, by);
+        // As JSON, since that rounds, and the copies were.
+        let there: Vec<_> = self.objects().iter().map(Object::to_json).collect();
+        while new_ones.iter().any(|(_, c)| there.contains(&c.to_json())) {
+            let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
+            let by = keep_visible(offset, &new_ones, &self.area);
+            if by == Point::default() {
+                break;
+            }
+            shift(&mut new_ones, by);
+        }
+        self.add(new_ones);
+    }
+
+    /// Puts these on top, and selects them.
+    fn add(&mut self, new: Vec<(usize, Object)>) {
         let objects = &mut self.document.objects;
         let first = objects.len();
-        objects.extend(copies.into_iter().map(|(_, copy)| copy));
+        objects.extend(new.into_iter().map(|(_, object)| object));
         self.selected = (first..objects.len()).collect();
         self.record(Kind::Single);
     }
@@ -1151,6 +1210,33 @@ fn length(object: &Object) -> f32 {
         Shape::Text(text) => text.frame().width(),
         Shape::Unknown => 0.0,
     }
+}
+
+fn shift(objects: &mut [(usize, Object)], by: Point) {
+    for (_, object) in objects {
+        object.translate(by);
+    }
+}
+
+/// How far to move these objects so that they are on the screenshot, if the
+/// middle of them isn't. If they don't fit, their top left is.
+fn bring_inside(objects: &[(usize, Object)], area: &Rect) -> Point {
+    let bounds = objects.iter().filter_map(|(_, o)| o.bounds());
+    let Some(bounds) = bounds.reduce(|a, b| a.union(&b)) else {
+        return Point::default();
+    };
+    let along = |min: f32, middle: f32, max: f32, size: f32| {
+        if (0.0..=size).contains(&middle) {
+            0.0
+        } else {
+            (size - max).min(0.0).max(-min).round()
+        }
+    };
+    let middle = bounds.center();
+    Point::new(
+        along(bounds.min.x, middle.x, bounds.max.x, area.max.x),
+        along(bounds.min.y, middle.y, bounds.max.y, area.max.y),
+    )
 }
 
 /// `by`, or as much of it as leaves some of these objects on the screenshot.
@@ -1290,6 +1376,113 @@ mod tests {
         let before = e.objects().to_vec();
         drag(&mut e, p(111.0, 150.0), p(112.0, 151.0), false);
         assert_eq!(e.objects(), before);
+    }
+
+    #[test]
+    fn copied_objects_are_pasted_beside_the_originals() {
+        let mut e = three();
+        assert_eq!(e.copy(), None);
+        click(&mut e, p(100.0, 150.0), false);
+        let copied = e.copy().expect("a selection");
+        for i in 1..=3_u8 {
+            e.paste(&copied);
+            let by = f32::from(i) * DUPLICATE_OFFSET;
+            let mut expected = e.objects()[1].clone();
+            expected.translate(p(by, by));
+            assert_eq!(*e.objects().last().expect("objects"), expected);
+            assert_eq!(selected(&e), [2 + usize::from(i)]);
+        }
+        e.undo();
+        assert_eq!(e.objects().len(), 5);
+        // Several keep their order and how they are placed.
+        let mut e = three();
+        drag(&mut e, p(150.0, 150.0), p(350.0, 160.0), false);
+        e.paste(&e.copy().expect("a selection"));
+        assert_eq!(selected(&e), [3, 4]);
+        assert_eq!(rect(&e.objects()[3]).min, p(116.0, 116.0));
+        assert_eq!(rect(&e.objects()[4]).min, p(316.0, 116.0));
+    }
+
+    #[test]
+    fn pastes_into_another_screenshot() {
+        let mut e = three();
+        click(&mut e, p(300.0, 150.0), false);
+        let copied = e.copy().expect("a selection");
+        let original = e.objects()[2].clone();
+        let mut same = editor();
+        same.tool = Tool::Arrow;
+        same.paste(&copied);
+        assert_eq!(same.objects(), [original]);
+        assert_eq!(same.tool, Tool::Select);
+        // Smaller, so that it would be out of sight.
+        let mut small = Editor::new(Document::default(), 200, 120);
+        for _ in 0..50 {
+            small.paste(&copied);
+        }
+        for object in small.objects() {
+            let bounds = object.bounds().expect("bounds");
+            assert!(bounds.min.x <= 192.0 && bounds.min.y <= 112.0, "{bounds:?}");
+        }
+        assert!(small.objects()[0].bounds().expect("bounds").max.x <= 200.0);
+    }
+
+    #[test]
+    fn pastes_only_copied_objects() {
+        let mut e = three();
+        let before = e.objects().to_vec();
+        for text in [
+            "",
+            "hello",
+            "[1]",
+            r#"{"version": 1, "objects": []}"#,
+            r#"{"pixelpouch": "annotations", "version": 1, "objects": []}"#,
+            r#"{"pixelpouch": "annotations", "version": 1, "objects": [{"type": "new"}]}"#,
+            r#"{"pixelpouch": "annotations", "version": 99, "objects": [{"type": "box"}]}"#,
+        ] {
+            e.paste(text);
+            assert_eq!(e.objects(), before, "{text}");
+        }
+    }
+
+    #[test]
+    fn pasting_while_typing_types() {
+        let mut e = editor();
+        e.tool = Tool::Text;
+        click(&mut e, p(100.0, 100.0), false);
+        e.paste("one ");
+        e.finish();
+        e.select_all();
+        e.nudge(1.0, 0.0);
+        let copied = e.copy().expect("a selection");
+        e.edit_selected();
+        e.paste(&copied);
+        assert_eq!(e.document().text().as_deref(), Some("one one "));
+        let mut boxes = three();
+        click(&mut boxes, p(100.0, 150.0), false);
+        e.paste(&boxes.copy().expect("a selection"));
+        assert_eq!(e.document().text().as_deref(), Some("one one "));
+        assert_eq!(e.objects().len(), 1);
+    }
+
+    #[test]
+    fn selecting_all_selects_the_screenshot_as_a_whole() {
+        let mut e = three();
+        e.select_all();
+        assert!(e.is_whole_selected());
+        assert_eq!(selected(&e), [0, 1, 2]);
+        // It is the image that is copied then.
+        assert_eq!(e.copy(), None);
+        // One of them again.
+        click(&mut e, p(300.0, 150.0), false);
+        assert!(!e.is_whole_selected());
+        assert!(e.copy().is_some());
+        // Also with nothing on it.
+        let mut e = editor();
+        e.select_all();
+        assert!(e.is_whole_selected());
+        assert!(e.cancel());
+        assert!(!e.is_whole_selected());
+        assert!(!e.cancel());
     }
 
     #[test]

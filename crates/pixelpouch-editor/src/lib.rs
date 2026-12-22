@@ -12,6 +12,7 @@
 //!
 //! Coordinates are in pixels of the screenshot, from its top left corner.
 
+mod clip;
 pub mod document;
 pub mod editor;
 mod frame;

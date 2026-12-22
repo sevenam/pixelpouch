@@ -89,8 +89,10 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | `Shift` while drawing or resizing | Keep an arrow to steps of 45°, make a box square or an ellipse round |
 | Double-click or `Enter` on text | Change what it says |
 | Arrow keys, with `Shift` | Move by 1 or 10 pixels |
-| `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
-| `Ctrl+C`, `Ctrl+S` | Copy the screenshot with everything on it; save a copy |
+| `Ctrl+C`, `Ctrl+V` | Copy what is selected, and paste it here or on another screenshot |
+| `Ctrl+A`, then `Ctrl+C` | Select the whole screenshot, and copy it with everything on it; with nothing selected, `Ctrl+C` alone does too |
+| `Ctrl+D`, `Delete` | Duplicate, delete |
+| `Ctrl+S` | Save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
 | `Esc` | Cancel the drag, put the tool away, or deselect; with nothing left of these, go back to the library |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
@@ -102,7 +104,7 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 
 ### Copying and exporting
 
-`Ctrl+C` in the editor or the library copies the screenshot with its annotations, at its full size, to paste into any app. The other ways are in the editor's **Export** menu and the library's context menu:
+`Ctrl+C` in the library, or the **Copy** button in the editor, copies the screenshot with its annotations, at its full size, to paste into any app. `Ctrl+C` in the editor does the same unless some annotations are selected: then it copies those, to paste in the editor. The other ways are in the editor's **Export** menu and the library's context menu:
 
 - **Save as…** (`Ctrl+S`) saves a copy as PNG, JPEG or WebP. With several screenshots selected in the library, it asks for a folder and uses the format from the settings.
 - **Copy as file** is for pasting into a folder, or into an app that takes files. Copying several screenshots at once always does this.
