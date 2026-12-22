@@ -245,6 +245,8 @@ enum Reanchor {
 #[derive(Debug, Default)]
 pub struct Grid {
     query: ViewQuery,
+    /// How often the library changed, or the view.
+    revision: u64,
     /// `None` until read, and again after the library changed.
     order: Option<Order>,
     /// Where each id is in the order.
@@ -304,11 +306,18 @@ impl Grid {
     /// Forgets what was read, for when the library changed. The selection
     /// is kept.
     pub fn reset(&mut self) {
+        self.revision += 1;
         self.order = None;
         self.positions.clear();
         self.records.clear();
         self.chunks.clear();
         self.layout = None;
+    }
+
+    /// Goes up whenever the library may have changed, for others that keep
+    /// what they read from it.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Selects nothing, for when the ids are no longer the same.
@@ -1087,6 +1096,54 @@ fn paint_category(painter: &egui::Painter, cell: egui::Rect, category: &pixelpou
     library_labels::paint_dot(painter, centre, 5.5, category.color);
 }
 
+/// A screenshot's thumbnail, as large as fits in `rect`. While there is none
+/// yet it paints `last` instead, or a placeholder; `last` is then what was
+/// painted, if that was a thumbnail.
+pub fn paint_thumbnail(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    item: &Screenshot,
+    thumbs: &mut Thumbnails,
+    last: &mut Option<egui::TextureHandle>,
+) {
+    let (painter, visuals) = (ui.painter(), ui.visuals());
+    // Fitted to the screenshot's shape, so the placeholder is where the
+    // thumbnail will be.
+    let fit = |size: egui::Vec2| {
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        egui::Rect::from_center_size(rect.center(), size * scale)
+    };
+    match thumbs.get(item) {
+        Ok(Some(texture)) => *last = Some(texture.clone()),
+        Ok(None) => {}
+        Err(()) => {
+            *last = None;
+            let galley = painter.layout(
+                "Can't show this file".to_owned(),
+                egui::FontId::proportional(12.0),
+                visuals.weak_text_color(),
+                rect.width(),
+            );
+            let at = rect.center() - galley.size() / 2.0;
+            painter.galley(at, galley, visuals.weak_text_color());
+            return;
+        }
+    }
+    if let Some(texture) = last {
+        painter.image(
+            texture.id(),
+            fit(texture.size_vec2()),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        // Placeholder: the thumbnail is on its way.
+        #[allow(clippy::cast_precision_loss)]
+        let shape = egui::vec2(item.width.max(1) as f32, item.height.max(1) as f32);
+        painter.rect_filled(fit(shape), 2.0, visuals.extreme_bg_color);
+    }
+}
+
 fn cell_ui(
     ui: &mut egui::Ui,
     item: &Screenshot,
@@ -1114,38 +1171,7 @@ fn cell_ui(
         visuals.faint_bg_color
     };
     painter.rect_filled(rect, 4.0, background);
-    let inner = rect.shrink(PAD);
-    // Fitted to the screenshot's shape, so the placeholder is where the
-    // thumbnail will be.
-    let fit = |size: egui::Vec2| {
-        let scale = (inner.width() / size.x).min(inner.height() / size.y);
-        egui::Rect::from_center_size(inner.center(), size * scale)
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let shape = egui::vec2(item.width.max(1) as f32, item.height.max(1) as f32);
-    match thumbs.get(item) {
-        Ok(Some(texture)) => {
-            painter.image(
-                texture.id(),
-                fit(texture.size_vec2()),
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        }
-        // Placeholder: the thumbnail is on its way.
-        Ok(None) => {
-            painter.rect_filled(fit(shape), 2.0, visuals.extreme_bg_color);
-        }
-        Err(()) => {
-            painter.text(
-                inner.center(),
-                egui::Align2::CENTER_CENTER,
-                "Can't show this file",
-                egui::FontId::proportional(12.0),
-                visuals.weak_text_color(),
-            );
-        }
-    }
+    paint_thumbnail(ui, rect.shrink(PAD), item, thumbs, &mut None);
     paint_outline(painter, visuals, rect, state);
     paint_cell_star(
         painter,

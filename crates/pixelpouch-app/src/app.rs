@@ -18,6 +18,7 @@ use pixelpouch_library::{
 use crate::clipboard::Clipboard;
 use crate::editor_details;
 use crate::editor_page::{Around, Asked, EditorPage};
+use crate::editor_recent::Recent;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::image_loader::ImageLoader;
@@ -197,6 +198,8 @@ struct LibraryState {
     thumbs: Thumbnails,
     /// Full-size images for the editor.
     loader: ImageLoader,
+    /// The newest screenshots, below the editor.
+    recent: Recent,
     /// Screenshots waiting for the user to confirm deleting them.
     pending_delete: Option<PendingDelete>,
     /// What was deleted last, to undo that.
@@ -407,6 +410,7 @@ impl LibraryState {
             label_ui: LabelUi::default(),
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
             loader: ImageLoader::new(ctx),
+            recent: Recent::default(),
             pending_delete: None,
             deleted: None,
             confirm_rebuild: false,
@@ -2496,6 +2500,7 @@ impl PixelPouchApp {
             labels,
             thumbs,
             loader,
+            recent,
             ..
         } = &mut self.library;
         thumbs.begin_frame();
@@ -2505,11 +2510,12 @@ impl PixelPouchApp {
             labels,
             thumbs,
             loader,
+            recent,
         });
         let asked = editor.show(
             ui,
             around,
-            &mut self.settings.library.show_details,
+            &mut self.settings.library,
             keys,
             &mut self.settings.annotations,
         );
