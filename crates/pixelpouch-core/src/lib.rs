@@ -82,6 +82,10 @@ pub enum Error {
     #[error("image error: {0}")]
     Image(String),
 
+    /// The annotations on a screenshot could not be read or saved.
+    #[error("{0}")]
+    Annotations(String),
+
     /// There is no text recognition on this system; says what is missing.
     #[error("{0}")]
     NoOcrEngine(String),

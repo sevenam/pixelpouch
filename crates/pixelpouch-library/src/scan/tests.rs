@@ -374,7 +374,7 @@ fn importing_copies_new_images_only() {
     assert!(added[1].favourite);
     assert_eq!(lib.tags_of(&[added[1].id]).expect("tags").len(), 1);
     let sidecar = read_sidecar(&lib.file_path(&added[1])).expect("sidecar");
-    assert!(sidecar.other.contains_key("annotations"));
+    assert!(sidecar.annotations.is_some());
 
     let root = lib.root().to_path_buf();
     let again = lib.import(from, &Task::QUIET).expect("import");

@@ -33,6 +33,10 @@ fast_image_resize = { version = "6", default-features = false, features = ["std"
 jiff = "1"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
+# Draws annotations, on screen and into copies alike.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+rayon = "1"
+bytemuck = "1"
 # The desktop portal, for capture and global shortcuts on Wayland. async-io
 # lets zbus run its own executor, so a plain `block_on` drives requests.
 ashpd = { version = "0.14", default-features = false, features = ["async-io"] }

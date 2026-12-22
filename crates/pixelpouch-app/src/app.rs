@@ -15,6 +15,7 @@ use pixelpouch_library::{
 };
 
 use crate::clipboard::Clipboard;
+use crate::editor_page::EditorPage;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::instance;
@@ -769,8 +770,9 @@ pub struct PixelPouchApp {
     captured_at: SystemTime,
     window: MainWindow,
     library: LibraryState,
-    /// The screenshot "Open in editor" was last used on.
-    editor_target: Option<Screenshot>,
+    /// The screenshot being edited, which stays open while other sections
+    /// are shown.
+    editor: Option<EditorPage>,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
     /// Captures that could not be saved, to be saved when the library is
@@ -884,7 +886,7 @@ impl PixelPouchApp {
                 ..MainWindow::default()
             },
             library,
-            editor_target: None,
+            editor: None,
             last_capture: None,
             capture_error: None,
             unsaved: Vec::new(),
@@ -947,12 +949,18 @@ impl PixelPouchApp {
     fn upkeep_news(&mut self, ctx: &egui::Context, news: News) {
         match news {
             News::Progress => {}
-            News::Scanned { result, asked } => self.library.scanned(result, asked),
+            News::Scanned { result, asked } => {
+                let changes = result.as_ref().is_ok_and(|r| !r.is_unchanged());
+                self.library.scanned(result, asked);
+                if changes {
+                    self.follow_edited(ctx);
+                }
+            }
             News::Rebuilt(result) => {
                 let done = result.is_ok();
                 self.library.rebuilt(result);
                 if done {
-                    self.editor_target = None;
+                    self.follow_edited(ctx);
                     self.library.read_text(
                         self.settings.recognize_text,
                         &self.settings.library_dir,
@@ -967,8 +975,37 @@ impl PixelPouchApp {
 
     /// Opens the library again, after its folder went away or came back.
     fn reopen_library(&mut self, ctx: &egui::Context) {
+        self.save_edited(ctx, true);
         self.library = open_library(ctx, &mut self.settings, &self.sender);
         self.save_unsaved();
+        self.follow_edited(ctx);
+    }
+
+    /// Saves what was changed in the editor, if it is time to or with `now`
+    /// right away.
+    fn save_edited(&mut self, ctx: &egui::Context, now: bool) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor.save(ctx, self.library.reader.as_mut(), now) {
+            let id = editor.screenshot().id;
+            self.library.loader.forget(id);
+            self.library.grid.reset();
+            ctx.request_repaint();
+        }
+    }
+
+    /// Keeps the editor on its screenshot after the library changed, or
+    /// closes it if that is gone.
+    fn follow_edited(&mut self, ctx: &egui::Context) {
+        // Without a library, it waits for that to come back.
+        let (Some(editor), Some(reader)) = (&mut self.editor, &self.library.reader) else {
+            return;
+        };
+        if !editor.follow(ctx, reader) {
+            tracing::info!(path = editor.screenshot().path, "what was edited is gone");
+            self.editor = None;
+        }
     }
 
     /// Tries again to save captures that could not be saved.
@@ -1889,7 +1926,10 @@ impl PixelPouchApp {
                 self.library.viewer = Viewer::open(&self.library.grid, id);
             }
             Command::OpenInEditor(screenshot) => {
-                self.editor_target = Some(screenshot);
+                let open = self.editor.as_ref().map(|e| e.screenshot().id);
+                if open != Some(screenshot.id) {
+                    self.editor = Some(EditorPage::open(ctx, reader, screenshot));
+                }
                 self.section = Section::Editor;
             }
             Command::Copy(items) => {
@@ -2184,6 +2224,13 @@ impl PixelPouchApp {
         }
         self.library.grid.forget(&gone);
         self.library.refresh();
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| gone.contains(&e.screenshot().id))
+        {
+            self.editor = None;
+        }
         if let (Some(index), Some(reader)) = (first, &self.library.reader) {
             let grid = &mut self.library.grid;
             let count = grid.len(reader);
@@ -2229,13 +2276,26 @@ impl PixelPouchApp {
         }
     }
 
-    fn editor_ui(&self, ui: &mut egui::Ui) {
-        ui.label("Coming soon.");
-        if let Some(target) = &self.editor_target {
-            ui.weak(format!(
-                "{} will open here once the editor is built.",
-                target.path
-            ));
+    fn editor_ui(&mut self, ui: &mut egui::Ui) {
+        let keys =
+            self.location_prompt.is_none() && self.mover.is_none() && !self.library.confirm_rebuild;
+        let Some(editor) = &mut self.editor else {
+            ui.label("No screenshot is open in the editor.");
+            ui.weak("Right-click one in the library and pick “Open in editor”, or press E while viewing it.");
+            ui.add_space(4.0);
+            if ui.button("Go to the library").clicked() {
+                self.section = Section::Library;
+            }
+            return;
+        };
+        if self.library.reader.is_none() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "The library isn't available. Changes are saved when it is back.",
+            );
+        }
+        if editor.show(ui, keys) {
+            self.section = Section::Library;
         }
     }
 
@@ -2273,6 +2333,8 @@ impl PixelPouchApp {
 impl eframe::App for PixelPouchApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+        let editing = self.section == Section::Editor && self.window.visible;
+        self.save_edited(ctx, !editing);
         if let Some(text_reader) = &self.library.text_reader {
             text_reader.set_paused(!matches!(self.region, RegionCapture::Idle));
         }
@@ -2312,5 +2374,9 @@ impl eframe::App for PixelPouchApp {
 
         self.location_dialogs(ui.ctx());
         self.apply_changes(ui.ctx());
+    }
+
+    fn on_exit(&mut self) {
+        self.save_edited(&egui::Context::default(), true);
     }
 }

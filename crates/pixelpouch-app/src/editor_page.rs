@@ -1,0 +1,588 @@
+//! The editor: one screenshot with its annotations, a toolbar, and saving
+//! what was changed by itself.
+//!
+//! What the pointer and keys do to the annotations is in
+//! [`pixelpouch_editor::Editor`]; this hands it their input, and shows the
+//! result.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui;
+use pixelpouch_editor::{Document, Editor, Handle, Hover, Point, Tool};
+use pixelpouch_library::image::RgbaImage;
+use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
+
+use crate::editor_canvas::Canvas;
+use crate::zoom::{Moves, View, ZOOM_STEP, Zoom};
+
+/// Changes are saved once there were none for this long.
+const SAVE_AFTER: Duration = Duration::from_millis(600);
+/// How long to wait after saving failed before trying again.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Room around the image when it fits, for the handles at its edges.
+const MARGIN: f32 = 12.0;
+/// How close to something the pointer has to be, in points.
+const REACH: f32 = 6.0;
+/// How far the pointer moves at least to drag something, in points.
+const SLOP: f32 = 3.0;
+/// Half the side of a handle, in points.
+const HANDLE: f32 = 4.0;
+/// How many pixels the arrow keys move things with Shift.
+const BIG_NUDGE: f32 = 10.0;
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2f, 0x80, 0xed);
+
+type Loaded = Result<(RgbaImage, Document), Error>;
+
+/// The screenshot and its annotations, once they are read.
+#[derive(Debug)]
+struct Open {
+    canvas: Canvas,
+    editor: Editor,
+    /// The annotations as they are on disk.
+    saved: Document,
+    /// Those last seen, and since when they are like that.
+    seen: Document,
+    since: Instant,
+    /// Why they could not be saved, and when that was.
+    failed: Option<(String, Instant)>,
+}
+
+#[derive(Debug)]
+enum State {
+    Loading(mpsc::Receiver<Loaded>),
+    Open(Box<Open>),
+    Failed(String),
+}
+
+/// The editor, on one screenshot.
+#[derive(Debug)]
+pub struct EditorPage {
+    screenshot: Screenshot,
+    state: State,
+    zoom: Zoom,
+}
+
+/// Something chosen in the toolbar or by a key.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Close,
+    Tool(Tool),
+    ZoomBy(f32),
+    Zoom(Zoom),
+    Delete,
+    Duplicate,
+    Forward,
+    Backward,
+    ToFront,
+    ToBack,
+    SelectAll,
+    Nudge(f32, f32),
+    Cancel,
+}
+
+const DUPLICATE: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D);
+const SELECT_ALL: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+const FORWARD: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::CloseBracket);
+const BACKWARD: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::OpenBracket);
+
+impl EditorPage {
+    /// Opens a screenshot of `library`; it is read in the background.
+    pub fn open(ctx: &egui::Context, library: &Library, screenshot: Screenshot) -> Self {
+        let file = library.file_path(&screenshot);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("editor-open".into())
+            .spawn(move || {
+                let read = annotations::read(&file)
+                    .and_then(|document| Ok((thumbs::read_image(&file)?, document)));
+                // Fails if it was closed meanwhile.
+                let _ = tx.send(read);
+                ctx.request_repaint();
+            });
+        let state = match spawned {
+            Ok(_) => State::Loading(rx),
+            Err(e) => State::Failed(e.to_string()),
+        };
+        Self {
+            screenshot,
+            state,
+            zoom: Zoom::Fit,
+        }
+    }
+
+    pub fn screenshot(&self) -> &Screenshot {
+        &self.screenshot
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        let State::Loading(rx) = &self.state else {
+            return;
+        };
+        self.state = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => State::Failed("it could not be read".into()),
+            Ok(Err(e)) => State::Failed(e.to_string()),
+            Ok(Ok((image, document))) => {
+                let (width, height) = image.dimensions();
+                State::Open(Box::new(Open {
+                    canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
+                    editor: Editor::new(document.clone(), width, height),
+                    saved: document.clone(),
+                    seen: document,
+                    since: Instant::now(),
+                    failed: None,
+                }))
+            }
+        };
+    }
+
+    /// Whether there are changes that aren't saved yet.
+    pub fn is_unsaved(&self) -> bool {
+        matches!(&self.state, State::Open(open) if *open.editor.document() != open.saved)
+    }
+
+    /// Saves changes if it is time to, or with `now` right away. Returns
+    /// whether it saved any.
+    pub fn save(&mut self, ctx: &egui::Context, library: Option<&mut Library>, now: bool) -> bool {
+        if !self.is_unsaved() {
+            return false;
+        }
+        let State::Open(open) = &mut self.state else {
+            return false;
+        };
+        let wait = if let Some((_, at)) = &open.failed {
+            RETRY_AFTER.saturating_sub(at.elapsed())
+        } else if now {
+            Duration::ZERO
+        } else if open.editor.is_busy() {
+            // Letting go wakes the app up.
+            return false;
+        } else {
+            SAVE_AFTER.saturating_sub(open.since.elapsed())
+        };
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return false;
+        }
+        if now {
+            open.editor.pointer_up();
+        }
+        let Some(library) = library else {
+            // The app says so already, and saves them when it is back.
+            return false;
+        };
+        let document = open.editor.document();
+        match library.save_annotations(self.screenshot.id, document, SystemTime::now()) {
+            Ok(screenshot) => {
+                self.screenshot = screenshot;
+                open.saved = document.clone();
+                open.failed = None;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, id = self.screenshot.id, "could not save annotations");
+                open.failed = Some((e.to_string(), Instant::now()));
+                ctx.request_repaint_after(RETRY_AFTER);
+                false
+            }
+        }
+    }
+
+    /// Finds the screenshot in `library` again after that was opened anew,
+    /// rebuilt or rescanned. `false` if it isn't there any more.
+    pub fn follow(&mut self, ctx: &egui::Context, library: &Library) -> bool {
+        let known = &self.screenshot;
+        // By its id if it was renamed; by its path if the ids changed.
+        let same = |s: &Screenshot| s.content_hash == known.content_hash;
+        let found = library.get(known.id).ok().filter(same).or_else(|| {
+            library
+                .find(&known.path)
+                .inspect_err(|e| tracing::warn!(error = %e, "could not find what is edited"))
+                .ok()
+                .flatten()
+        });
+        let Some(found) = found else {
+            return false;
+        };
+        if same(&found) {
+            self.screenshot = found;
+            if let State::Open(open) = &mut self.state {
+                open.failed = None;
+            }
+        } else {
+            // The file was replaced by another image.
+            *self = Self::open(ctx, library, found);
+        }
+        true
+    }
+
+    /// Draws the page. `keys` is whether it may take keyboard input. Returns
+    /// whether to go back to the library.
+    pub fn show(&mut self, ui: &mut egui::Ui, keys: bool) -> bool {
+        self.receive(ui.ctx());
+        let mut actions = Vec::new();
+        self.toolbar(ui, &mut actions);
+        let Self {
+            screenshot,
+            state,
+            zoom,
+        } = self;
+        let open = match state {
+            State::Open(open) => open,
+            State::Loading(_) => {
+                ui.centered_and_justified(|ui| ui.weak(format!("Opening {}…", screenshot.path)));
+                return actions.contains(&Action::Close);
+            }
+            State::Failed(error) => {
+                ui.add_space(8.0);
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("{} can't be edited: {error}.", screenshot.path),
+                );
+                return actions.contains(&Action::Close);
+            }
+        };
+        if keys && !ui.ctx().egui_wants_keyboard_input() {
+            keyboard(ui, &mut actions);
+        }
+        let mut zoom_by = None;
+        let editor = &mut open.editor;
+        for action in &actions {
+            match *action {
+                Action::Close => {}
+                Action::Tool(tool) => editor.tool = tool,
+                Action::ZoomBy(by) => zoom_by = Some(by),
+                Action::Zoom(to) => *zoom = to,
+                Action::Delete => editor.delete(),
+                Action::Duplicate => editor.duplicate(),
+                Action::Forward => editor.bring_forward(),
+                Action::Backward => editor.send_backward(),
+                Action::ToFront => editor.bring_to_front(),
+                Action::ToBack => editor.send_to_back(),
+                Action::SelectAll => editor.select_all(),
+                Action::Nudge(x, y) => editor.nudge(x, y),
+                Action::Cancel => {
+                    editor.cancel();
+                }
+            }
+        }
+        canvas(ui, open, zoom, zoom_by);
+        if *open.editor.document() != open.seen {
+            open.seen = open.editor.document().clone();
+            open.since = Instant::now();
+        }
+        actions.contains(&Action::Close)
+    }
+
+    fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            let mut button =
+                |ui: &mut egui::Ui, enabled, chosen, label: &str, hint: &str, action| {
+                    let response = ui
+                        .add_enabled(enabled, egui::Button::selectable(chosen, label).frame(true))
+                        .on_hover_text(hint);
+                    if response.clicked() {
+                        // Or the keys would go to the button from now on.
+                        response.surrender_focus();
+                        actions.push(action);
+                    }
+                };
+            button(
+                ui,
+                true,
+                false,
+                "‹ Library",
+                "Back to the library",
+                Action::Close,
+            );
+            let State::Open(open) = &self.state else {
+                return;
+            };
+            ui.separator();
+            for (tool, label, hint) in [
+                (Tool::Select, "Select", "Select, move and resize"),
+                (
+                    Tool::Arrow,
+                    "Arrow",
+                    "Draw an arrow, from its tail to its tip",
+                ),
+                (Tool::Box, "Box", "Draw a box, from corner to corner"),
+            ] {
+                let chosen = open.editor.tool == tool;
+                button(ui, true, chosen, label, hint, Action::Tool(tool));
+            }
+            ui.separator();
+            let any = open.editor.has_selection();
+            let shortcut = |s| ui.ctx().format_shortcut(s);
+            let (duplicate, forward, backward) = (
+                format!("Copy the selection ({})", shortcut(&DUPLICATE)),
+                format!(
+                    "Move the selection up one place ({}); with Shift, above everything",
+                    shortcut(&FORWARD)
+                ),
+                format!(
+                    "Move the selection down one place ({}); with Shift, below everything",
+                    shortcut(&BACKWARD)
+                ),
+            );
+            let shift = ui.input(|i| i.modifiers.shift);
+            for (label, hint, action) in [
+                ("Duplicate", duplicate.as_str(), Action::Duplicate),
+                (
+                    "Forward",
+                    &forward,
+                    if shift {
+                        Action::ToFront
+                    } else {
+                        Action::Forward
+                    },
+                ),
+                (
+                    "Backward",
+                    &backward,
+                    if shift {
+                        Action::ToBack
+                    } else {
+                        Action::Backward
+                    },
+                ),
+                ("Delete", "Remove the selection (Del)", Action::Delete),
+            ] {
+                button(ui, any, false, label, hint, action);
+            }
+            ui.separator();
+            let fit = self.zoom == Zoom::Fit;
+            for (chosen, label, hint, action) in [
+                (false, "−", "Zoom out (-)", Action::ZoomBy(1.0 / ZOOM_STEP)),
+                (false, "+", "Zoom in (+)", Action::ZoomBy(ZOOM_STEP)),
+                (fit, "Fit", "Fit to the window (0)", Action::Zoom(Zoom::Fit)),
+                (false, "1:1", "Actual size (1)", Action::Zoom(Zoom::ACTUAL)),
+            ] {
+                button(ui, true, chosen, label, hint, action);
+            }
+            ui.separator();
+            if let Some((error, _)) = &open.failed {
+                ui.colored_label(ui.visuals().error_fg_color, "Not saved")
+                    .on_hover_text(format!("{error}. Trying again every few seconds."));
+            } else if self.is_unsaved() {
+                ui.weak("Saving…");
+            } else if !open.saved.is_empty() {
+                ui.weak("Saved")
+                    .on_hover_text("Kept next to the screenshot, which stays as it was taken");
+            }
+            if open.saved.has_unknown() {
+                ui.colored_label(ui.visuals().warn_fg_color, "Some annotations aren't shown")
+                    .on_hover_text("They are from a newer PixelPouch, and are kept as they are.");
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
+    use egui::{Key, Modifiers};
+    // Shift makes other keys of the brackets.
+    let bracket = |i: &mut egui::InputState, shortcut: egui::KeyboardShortcut, shifted| {
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        i.consume_key(shift, shifted) || i.consume_key(shift, shortcut.logical_key)
+    };
+    ui.input_mut(|i| {
+        if bracket(i, FORWARD, Key::CloseCurlyBracket) {
+            actions.push(Action::ToFront);
+        }
+        if bracket(i, BACKWARD, Key::OpenCurlyBracket) {
+            actions.push(Action::ToBack);
+        }
+        for (shortcut, action) in [
+            (FORWARD, Action::Forward),
+            (BACKWARD, Action::Backward),
+            (DUPLICATE, Action::Duplicate),
+            (SELECT_ALL, Action::SelectAll),
+        ] {
+            if i.consume_shortcut(&shortcut) {
+                actions.push(action);
+            }
+        }
+        for (key, x, y) in [
+            (Key::ArrowLeft, -1.0, 0.0),
+            (Key::ArrowRight, 1.0, 0.0),
+            (Key::ArrowUp, 0.0, -1.0),
+            (Key::ArrowDown, 0.0, 1.0),
+        ] {
+            for (modifiers, by) in [(Modifiers::SHIFT, BIG_NUDGE), (Modifiers::NONE, 1.0)] {
+                // Held down, or pressed fast, it may count several times.
+                #[allow(clippy::cast_precision_loss)]
+                let times = i.count_and_consume_key(modifiers, key) as f32;
+                if times > 0.0 {
+                    actions.push(Action::Nudge(x * by * times, y * by * times));
+                }
+            }
+        }
+        for (key, action) in [
+            (Key::Delete, Action::Delete),
+            (Key::Backspace, Action::Delete),
+            (Key::Escape, Action::Cancel),
+            (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
+            (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
+            (Key::Minus, Action::ZoomBy(1.0 / ZOOM_STEP)),
+            (Key::Num0, Action::Zoom(Zoom::Fit)),
+            (Key::Num1, Action::Zoom(Zoom::ACTUAL)),
+        ] {
+            if i.consume_key(Modifiers::NONE, key) {
+                actions.push(action);
+            }
+        }
+    });
+}
+
+/// The image with its annotations and what is selected, filling `ui`.
+fn canvas(ui: &mut egui::Ui, open: &mut Open, zoom: &mut Zoom, zoom_by: Option<f32>) {
+    // Not focusable, so the keys keep working after a click.
+    let (rect, response) =
+        ui.allocate_exact_size(ui.available_size(), egui::Sense::CLICK | egui::Sense::DRAG);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    if rect.width() <= 2.0 * MARGIN || rect.height() <= 2.0 * MARGIN {
+        return;
+    }
+
+    // Dragging with the middle button, or while Space is down, pans.
+    let space = ui.input(|i| i.key_down(egui::Key::Space));
+    let pans = response.dragged_by(egui::PointerButton::Middle)
+        || (space && !open.editor.is_busy() && response.dragged());
+    let view = zoom.update(
+        ui,
+        rect.shrink(MARGIN),
+        open.canvas.size(),
+        &Moves {
+            hover: response.hover_pos(),
+            zoom_by,
+            toggle_at: None,
+            pan_by: if pans {
+                response.drag_delta()
+            } else {
+                egui::Vec2::ZERO
+            },
+        },
+    );
+    let per_point = open.canvas.size().x / view.image.width();
+    pointer(ui, &response, &mut open.editor, &view, per_point, space);
+    if pans {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if space && view.can_pan && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    open.canvas.paint(&painter, &view, open.editor.objects());
+    selection(&painter, &open.editor, &view, per_point);
+    painter.text(
+        rect.left_bottom() + egui::vec2(8.0, -8.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{:.0}%", view.scale * 100.0),
+        egui::FontId::proportional(12.0),
+        ui.visuals().weak_text_color(),
+    );
+}
+
+/// Hands the editor what the pointer does. `per_point` is how many pixels of
+/// the image are in a point on screen.
+fn pointer(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    editor: &mut Editor,
+    view: &View,
+    per_point: f32,
+    pans: bool,
+) {
+    let to_image = |p: egui::Pos2| {
+        let p = (p - view.image.min) * per_point;
+        Point::new(p.x, p.y)
+    };
+    let (reach, slop) = (REACH * per_point, SLOP * per_point);
+    let (pressed, down, at, add) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.modifiers.shift || i.modifiers.command,
+        )
+    });
+    if pressed
+        && !pans
+        && response.contains_pointer()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin()).or(at)
+    {
+        editor.pointer_down(to_image(p), add, reach, slop);
+    }
+    if editor.is_busy() {
+        // Also in the frame it comes up in, which may have moved it.
+        if let Some(p) = at {
+            editor.pointer_move(to_image(p));
+        }
+        if !down {
+            editor.pointer_up();
+        }
+    }
+    if let Some(p) = response.hover_pos() {
+        let icon = match editor.hover(to_image(p), reach) {
+            _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
+            Hover::Handle(Handle::From | Handle::To) => egui::CursorIcon::Crosshair,
+            Hover::Handle(Handle::Side(0, _)) => egui::CursorIcon::ResizeVertical,
+            Hover::Handle(Handle::Side(_, 0)) => egui::CursorIcon::ResizeHorizontal,
+            Hover::Handle(Handle::Side(h, v)) if h == v => egui::CursorIcon::ResizeNwSe,
+            Hover::Handle(Handle::Side(..)) => egui::CursorIcon::ResizeNeSw,
+            Hover::Object => egui::CursorIcon::Move,
+            Hover::Nothing => egui::CursorIcon::Default,
+        };
+        ui.ctx().set_cursor_icon(icon);
+    }
+}
+
+/// Marks what is selected.
+fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f32) {
+    let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
+    let to_rect =
+        |r: pixelpouch_editor::Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
+    let line = egui::Stroke::new(1.0, ACCENT);
+    let handles = editor.handles();
+    // One object has its handles; several get a frame each.
+    if handles.is_empty() {
+        for bounds in editor
+            .selection()
+            .filter_map(pixelpouch_editor::Object::bounds)
+        {
+            painter.rect_stroke(
+                to_rect(bounds).expand(2.0),
+                0.0,
+                line,
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+    for (_, at) in handles {
+        let square = egui::Rect::from_center_size(to_screen(at), egui::Vec2::splat(2.0 * HANDLE));
+        painter.rect(
+            square,
+            1.0,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(area) = editor.marquee() {
+        painter.rect(
+            to_rect(area),
+            0.0,
+            ACCENT.gamma_multiply(0.15),
+            line,
+            egui::StrokeKind::Inside,
+        );
+    }
+}
