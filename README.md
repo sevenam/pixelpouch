@@ -66,7 +66,11 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 ### Editing
 
-**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next. What was chosen last is kept for the next screenshot, also after a restart.
+Double-click a screenshot in the library, or press `Enter`, to open it in the editor. `Page Up` and `Page Down` step to the ones before and after it, in the order of the library.
+
+The panel at the right shows its details. Its category and tags can be changed there, and **Copy text** copies the text in the screenshot. **Details** in the toolbar hides the panel.
+
+Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next. What was chosen last is kept for the next screenshot, also after a restart.
 
 Every change can be undone (`Ctrl+Z`) and made again (`Ctrl+Y` or `Ctrl+Shift+Z`), up to 500 steps back, until another screenshot is opened or PixelPouch quits. The tools have keys: `V` select, `A` arrow, `B` box, `E` ellipse, `H` highlight, `T` text and `P` pixelate.
 
@@ -74,7 +78,7 @@ Pixelating hides what is under it in thumbnails and copies, but the original fil
 
 With **Text**, click where to write and type; `Enter` starts a new line, and `Esc` or a click elsewhere ends typing. Drag a corner to change the font size, or a side to break lines there. An outline or background keeps text readable on a busy screenshot. Latin, Greek and Cyrillic use a bundled font and look the same on every computer; other scripts and emoji use the fonts of the system. Searching the library finds screenshots by the text written on them.
 
-Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer, and everything that is copied or exported show the annotations.
+Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails and everything that is copied or exported show the annotations.
 
 | | |
 | --- | --- |
@@ -86,13 +90,17 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
 | `Ctrl+C`, `Ctrl+S` | Copy the screenshot with everything on it; save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
-| `Esc` | Cancel the drag, put the tool away, or deselect |
+| `Esc` | Cancel the drag, put the tool away, or deselect; with nothing left of these, go back to the library |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
+| Double-click on an empty area | Go between actual size and fitting the window |
 | `Space`+drag, or drag with the middle button | Pan |
+| `Page Up`, `Page Down`, `Home`, `End` | Previous, next, first and last screenshot; with nothing selected, also the left and right arrow keys |
+| `F`, `I` | Add to or remove from favourites; show or hide the details |
+| `Ctrl+Shift+C` | Copy the text in the screenshot |
 
 ### Copying and exporting
 
-`Ctrl+C` in the editor, the viewer or the library copies the screenshot with its annotations, at its full size, to paste into any app. The other ways are in the editor's **Export** menu, the viewer's details and the library's context menu:
+`Ctrl+C` in the editor or the library copies the screenshot with its annotations, at its full size, to paste into any app. The other ways are in the editor's **Export** menu and the library's context menu:
 
 - **Save as…** (`Ctrl+S`) saves a copy as PNG, JPEG or WebP. With several screenshots selected in the library, it asks for a folder and uses the format from the settings.
 - **Copy as file** is for pasting into a folder, or into an app that takes files. Copying several screenshots at once always does this.

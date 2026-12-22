@@ -15,9 +15,11 @@ use pixelpouch_library::{
 };
 
 use crate::clipboard::Clipboard;
-use crate::editor_page::{Asked, EditorPage};
+use crate::editor_details;
+use crate::editor_page::{Around, Asked, EditorPage};
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
+use crate::image_loader::ImageLoader;
 use crate::instance;
 use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
@@ -25,7 +27,6 @@ use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
 use crate::library_upkeep::{Activity, News, Upkeep};
-use crate::library_viewer::{self, Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
 use crate::share::{self, Done, Item, Share};
@@ -193,10 +194,8 @@ struct LibraryState {
     labels: Labels,
     label_ui: LabelUi,
     thumbs: Thumbnails,
-    /// Open on a screenshot instead of the grid.
-    viewer: Option<Viewer>,
-    /// Full-size images for the viewer.
-    loader: Loader,
+    /// Full-size images for the editor.
+    loader: ImageLoader,
     /// Screenshots waiting for the user to confirm deleting them.
     pending_delete: Option<PendingDelete>,
     /// What was deleted last, to undo that.
@@ -379,8 +378,7 @@ impl LibraryState {
             labels: Labels::default(),
             label_ui: LabelUi::default(),
             thumbs: Thumbnails::new(ctx, root, thumbnails::DEFAULT_BUDGET),
-            viewer: None,
-            loader: Loader::new(ctx),
+            loader: ImageLoader::new(ctx),
             pending_delete: None,
             deleted: None,
             confirm_rebuild: false,
@@ -414,9 +412,6 @@ impl LibraryState {
 
     /// The text in a screenshot was read.
     fn text_read(&mut self, id: i64) {
-        if let Some(viewer) = &mut self.viewer {
-            viewer.text_read(id);
-        }
         if let Some(reader) = &self.reader {
             self.search_outdated |= reader
                 .has_words_of(id, self.search.search())
@@ -439,6 +434,20 @@ impl LibraryState {
         } else {
             ctx.request_repaint_after(left);
         }
+    }
+
+    /// Has the grid show what the settings, filters and search ask for.
+    fn update_view(&mut self, view: &LibraryView) {
+        self.grid.set_view(ViewQuery {
+            sort: view.sort,
+            descending: view.descending,
+            group: view.group,
+            favourites_only: self.favourites_only,
+            category: self.filter.category,
+            tag: self.filter.tag,
+            search: self.search.search().clone(),
+            by_relevance: self.search.by_relevance,
+        });
     }
 
     fn activity(&self) -> Option<Activity> {
@@ -483,7 +492,6 @@ impl LibraryState {
     fn rebuilt(&mut self, result: Result<RebuildReport, Error>) {
         match result {
             Ok(report) => {
-                self.viewer = None;
                 self.pending_delete = None;
                 self.loader.reset();
                 self.grid.clear_selection();
@@ -965,6 +973,9 @@ impl PixelPouchApp {
                 Event::TextRead(id) => {
                     if let Some(id) = id {
                         self.library.text_read(id);
+                        if let Some(editor) = &mut self.editor {
+                            editor.text_read(id);
+                        }
                     }
                     ctx.request_repaint();
                     None
@@ -984,14 +995,14 @@ impl PixelPouchApp {
                 let changes = result.as_ref().is_ok_and(|r| !r.is_unchanged());
                 self.library.scanned(result, asked);
                 if changes {
-                    self.follow_edited(ctx);
+                    self.follow_edited();
                 }
             }
             News::Rebuilt(result) => {
                 let done = result.is_ok();
                 self.library.rebuilt(result);
                 if done {
-                    self.follow_edited(ctx);
+                    self.follow_edited();
                     self.library.read_text(
                         self.settings.recognize_text,
                         &self.settings.library_dir,
@@ -1009,7 +1020,7 @@ impl PixelPouchApp {
         self.save_edited(ctx, true);
         self.library = open_library(ctx, &mut self.settings, &self.sender);
         self.save_unsaved();
-        self.follow_edited(ctx);
+        self.follow_edited();
     }
 
     /// Saves what was changed in the editor, if it is time to or with `now`
@@ -1019,8 +1030,6 @@ impl PixelPouchApp {
             return;
         };
         if editor.save(ctx, self.library.reader.as_mut(), now) {
-            let id = editor.screenshot().id;
-            self.library.loader.forget(id);
             self.library.grid.reset();
             ctx.request_repaint();
         }
@@ -1028,12 +1037,12 @@ impl PixelPouchApp {
 
     /// Keeps the editor on its screenshot after the library changed, or
     /// closes it if that is gone.
-    fn follow_edited(&mut self, ctx: &egui::Context) {
+    fn follow_edited(&mut self) {
         // Without a library, it waits for that to come back.
         let (Some(editor), Some(reader)) = (&mut self.editor, &self.library.reader) else {
             return;
         };
-        if !editor.follow(ctx, reader) {
+        if !editor.follow(reader) {
             tracing::info!(path = editor.screenshot().path, "what was edited is gone");
             self.editor = None;
         }
@@ -1791,10 +1800,7 @@ impl PixelPouchApp {
 
     fn library_ui(&mut self, ui: &mut egui::Ui) {
         self.library.update_search(ui.ctx());
-        // The viewer gets the whole page; the rest is the grid's header.
-        if self.library.viewer.is_none() {
-            self.library_header(ui);
-        }
+        self.library_header(ui);
         self.unsaved_ui(ui);
         if self.library.reader.is_none() {
             self.no_library_ui(ui);
@@ -1805,19 +1811,12 @@ impl PixelPouchApp {
         }
         let keys =
             !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
-        let view = &mut self.settings.library;
         let LibraryState {
             reader: Some(reader),
-            grid,
-            favourites_only,
             filter,
             search,
             labels,
             label_ui,
-            thumbs,
-            viewer,
-            loader,
-            notice,
             count,
             ..
         } = &mut self.library
@@ -1825,72 +1824,64 @@ impl PixelPouchApp {
             return;
         };
         let mut command = None;
-        if viewer.is_none() {
-            egui::Panel::left("library-sidebar")
-                .resizable(true)
-                .default_size(190.0)
-                .size_range(140.0..=360.0)
-                .show(ui, |ui| {
-                    command = label_ui.sidebar(ui, labels, count.unwrap_or_default(), filter);
-                });
-        }
-        if viewer.is_none() {
-            search.show(ui, labels, reader, keys);
-        }
-        grid.set_view(ViewQuery {
-            sort: view.sort,
-            descending: view.descending,
-            group: view.group,
-            favourites_only: *favourites_only,
-            category: filter.category,
-            tag: filter.tag,
-            search: search.search().clone(),
-            by_relevance: search.by_relevance,
-        });
+        egui::Panel::left("library-sidebar")
+            .resizable(true)
+            .default_size(190.0)
+            .size_range(140.0..=360.0)
+            .show(ui, |ui| {
+                command = label_ui.sidebar(ui, labels, count.unwrap_or_default(), filter);
+            });
+        search.show(ui, labels, reader, keys);
+        self.library.update_view(&self.settings.library);
+        let view = &mut self.settings.library;
+        let LibraryState {
+            reader: Some(reader),
+            grid,
+            favourites_only,
+            search,
+            labels,
+            thumbs,
+            loader,
+            ..
+        } = &mut self.library
+        else {
+            return;
+        };
         thumbs.begin_frame();
-        let command = if let Some(open) = viewer {
-            let browse = Browse {
-                grid,
-                library: reader,
-                thumbs,
-                loader,
-                labels,
-            };
-            match open.show(ui, browse, &mut view.show_details, keys) {
-                Some(ViewerAction::Close) => {
-                    *viewer = None;
-                    None
-                }
-                Some(ViewerAction::Command(c)) => Some(c),
-                None => None,
-            }
-        } else {
-            let counts = (grid.len(reader), grid.selected_count());
-            grid_toolbar(ui, view, favourites_only, search, counts);
-            ui.add_space(4.0);
-            #[allow(clippy::cast_precision_loss)]
-            let cell = view.thumbnail_size() as f32;
-            let command = grid.show(ui, reader, cell, thumbs, labels, keys);
-            // Decode the focused screenshot ahead, so the viewer opens on it
-            // at once.
-            if let Some(focused) = grid.focused() {
-                loader.want(reader, &[focused]);
-                loader.receive();
-            }
-            command
+        let counts = (grid.len(reader), grid.selected_count());
+        grid_toolbar(ui, view, favourites_only, search, counts);
+        ui.add_space(4.0);
+        #[allow(clippy::cast_precision_loss)]
+        let cell = view.thumbnail_size() as f32;
+        let in_grid = grid.show(ui, reader, cell, thumbs, labels, keys);
+        // Read the focused screenshot ahead, so the editor opens on it at
+        // once, unless it is open there already.
+        let edited = self.editor.as_ref().map(|e| e.screenshot().id);
+        if let Some(focused) = grid.focused().filter(|s| Some(s.id) != edited) {
+            loader.want(reader, &[focused]);
         }
-        .or(command)
-        .or_else(|| label_ui.dialogs(ui.ctx(), labels, reader));
         thumbs.end_frame();
-        let command = if show_notice(ui.ctx(), notice) {
+        self.library_dialogs(ui.ctx(), in_grid.or(command));
+    }
+
+    /// The dialogs about screenshots, categories and tags, and the notice of
+    /// what was done, over the library or the editor. Carries out `command`,
+    /// or what was chosen there.
+    fn library_dialogs(&mut self, ctx: &egui::Context, command: Option<Command>) {
+        let state = &mut self.library;
+        let command = command.or_else(|| {
+            let reader = state.reader.as_ref()?;
+            state.label_ui.dialogs(ctx, &state.labels, reader)
+        });
+        let command = if show_notice(ctx, &mut state.notice) {
             Some(Command::UndoDelete)
         } else {
             command
         };
         if let Some(command) = command {
-            self.run_library_command(ui.ctx(), command);
+            self.run_library_command(ctx, command);
         }
-        self.delete_dialog(ui.ctx());
+        self.delete_dialog(ctx);
     }
 
     /// The folder, the capture buttons and the last capture, above the grid.
@@ -1956,23 +1947,13 @@ impl PixelPouchApp {
         ui.add_space(4.0);
     }
 
-    /// Carries out what was asked of screenshots in the grid or viewer.
+    /// Carries out what was asked of screenshots in the grid or editor.
     fn run_library_command(&mut self, ctx: &egui::Context, command: Command) {
         let Some(reader) = &self.library.reader else {
             return;
         };
         match command {
-            Command::View(id) => {
-                self.library.grid.select_only(id);
-                self.library.viewer = Viewer::open(&self.library.grid, id);
-            }
-            Command::OpenInEditor(screenshot) => {
-                let open = self.editor.as_ref().map(|e| e.screenshot().id);
-                if open != Some(screenshot.id) {
-                    self.editor = Some(EditorPage::open(ctx, reader, screenshot));
-                }
-                self.section = Section::Editor;
-            }
+            Command::Open(id) => self.open_in_editor(ctx, id),
             Command::Share(share, items) => {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
                 self.share(share, items, Instant::now());
@@ -1983,7 +1964,7 @@ impl PixelPouchApp {
                         Ok(()) => Notice::new("Copied the text.", false),
                         Err(e) => Notice::new(format!("Could not copy: {e}"), true),
                     },
-                    Ok(read) => Notice::new(library_viewer::no_text(read.is_some()), false),
+                    Ok(read) => Notice::new(editor_details::no_text(read.is_some()), false),
                     Err(e) => Notice::new(format!("Could not copy: {e}"), true),
                 };
                 self.library.notice = Some(notice);
@@ -2026,7 +2007,40 @@ impl PixelPouchApp {
             }
             Command::Label(action) => self.label_action(action),
         }
+        if let (Some(editor), Some(reader)) = (&mut self.editor, &self.library.reader) {
+            editor.refresh(reader);
+        }
         ctx.request_repaint();
+    }
+
+    /// Goes to the editor with the screenshot with this id, instead of the
+    /// one it has now.
+    fn open_in_editor(&mut self, ctx: &egui::Context, id: i64) {
+        let open = self.editor.as_ref().map(|e| e.screenshot().id);
+        if open != Some(id) {
+            self.save_edited(ctx, true);
+            if let Some(error) = self.editor.as_ref().and_then(EditorPage::unsaved) {
+                let text = format!(
+                    "Can't open another screenshot, as the changes to this one could not be \
+                     saved: {error}"
+                );
+                self.library.notice = Some(Notice::new(text, true));
+                self.section = Section::Editor;
+                return;
+            }
+            let Some(reader) = &self.library.reader else {
+                return;
+            };
+            match reader.get(id) {
+                Ok(screenshot) => self.editor = Some(EditorPage::open(screenshot)),
+                Err(e) => {
+                    self.library.failed("Could not open the screenshot", &e);
+                    return;
+                }
+            }
+        }
+        self.library.grid.select_only(id);
+        self.section = Section::Editor;
     }
 
     /// Copies screenshots, or saves copies, as `asked` for then.
@@ -2269,14 +2283,16 @@ impl PixelPouchApp {
         }
         if confirmed {
             if let Some(pending) = self.library.pending_delete.take() {
-                self.delete_screenshots(pending);
+                self.delete_screenshots(ctx, pending);
             }
         } else if cancelled {
             self.library.pending_delete = None;
         }
     }
 
-    fn delete_screenshots(&mut self, pending: PendingDelete) {
+    fn delete_screenshots(&mut self, ctx: &egui::Context, pending: PendingDelete) {
+        // So that undoing it brings back everything on the screenshot too.
+        self.save_edited(ctx, true);
         let PendingDelete { items, no_trash } = pending;
         let Some(reader) = &mut self.library.reader else {
             return;
@@ -2330,6 +2346,7 @@ impl PixelPouchApp {
         {
             self.editor = None;
         }
+        let mut next = None;
         if let (Some(index), Some(reader)) = (first, &self.library.reader) {
             let grid = &mut self.library.grid;
             let count = grid.len(reader);
@@ -2338,6 +2355,13 @@ impl PixelPouchApp {
                 .map(|s| s.id)
             {
                 grid.select_only(id);
+                next = Some(id);
+            }
+        }
+        if self.section == Section::Editor && self.editor.is_none() {
+            match next {
+                Some(id) => self.open_in_editor(ctx, id),
+                None => self.section = Section::Library,
             }
         }
         if let Some(first) = errors.first() {
@@ -2377,10 +2401,11 @@ impl PixelPouchApp {
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let keys =
-            self.location_prompt.is_none() && self.mover.is_none() && !self.library.confirm_rebuild;
+            !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
+        self.library.update_view(&self.settings.library);
         let Some(editor) = &mut self.editor else {
             ui.label("No screenshot is open in the editor.");
-            ui.weak("Right-click one in the library and pick “Open in editor”, or press E while viewing it.");
+            ui.weak("Double-click one in the library to open it here.");
             ui.add_space(4.0);
             if ui.button("Go to the library").clicked() {
                 self.section = Section::Library;
@@ -2393,7 +2418,32 @@ impl PixelPouchApp {
                 "The library isn't available. Changes are saved when it is back.",
             );
         }
-        match editor.show(ui, keys, &mut self.settings.annotations) {
+        let LibraryState {
+            reader,
+            grid,
+            labels,
+            thumbs,
+            loader,
+            ..
+        } = &mut self.library;
+        thumbs.begin_frame();
+        let around = reader.as_ref().map(|library| Around {
+            library,
+            grid,
+            labels,
+            thumbs,
+            loader,
+        });
+        let asked = editor.show(
+            ui,
+            around,
+            &mut self.settings.library.show_details,
+            keys,
+            &mut self.settings.annotations,
+        );
+        self.library.thumbs.end_frame();
+        let mut command = None;
+        match asked {
             None => {}
             Some(Asked::Close) => self.section = Section::Library,
             Some(Asked::Share(share)) => {
@@ -2403,10 +2453,13 @@ impl PixelPouchApp {
                 }
             }
             Some(Asked::DragOut) => self.drag_out(frame),
+            // Only while it says that something was deleted: here, Ctrl+Z is
+            // mostly for what is on the screenshot.
+            Some(Asked::Command(Command::UndoDelete))
+                if !self.library.notice.as_ref().is_some_and(|n| n.undo) => {}
+            Some(Asked::Command(c)) => command = Some(c),
         }
-        if show_notice(ui.ctx(), &mut self.library.notice) {
-            self.run_library_command(ui.ctx(), Command::UndoDelete);
-        }
+        self.library_dialogs(ui.ctx(), command);
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
