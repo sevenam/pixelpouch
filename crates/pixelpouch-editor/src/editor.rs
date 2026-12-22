@@ -24,7 +24,9 @@ const DUPLICATE_OFFSET: f32 = 16.0;
 /// multiple of its size.
 const TEXT_ROOM: f32 = 4.0;
 
-/// What pressing the pointer down does.
+/// What pressing the pointer down does. A tool stays until another one is
+/// chosen, so that several things can be drawn in a row; what was drawn last
+/// is selected, and has handles to change it by.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tool {
     /// Select, move and resize.
@@ -503,6 +505,7 @@ impl Editor {
         // What is being composed isn't a step yet.
         self.compose("");
         let was_typing = self.is_typing();
+        let had_selection = self.has_selection();
         let Some(state) = self.history.travel(back) else {
             return;
         };
@@ -513,7 +516,8 @@ impl Editor {
             // Typing doesn't start again by itself.
             self.finish();
         }
-        if self.tool != Tool::Select {
+        if self.tool != Tool::Select && !had_selection {
+            // The looks shown are still those of what the tool draws.
             self.selected.clear();
         }
         self.record(Kind::Single);
@@ -665,12 +669,14 @@ impl Editor {
     #[must_use]
     pub fn hover(&self, p: Point, reach: f32) -> Hover {
         let on_text = self.typed().is_some_and(|(_, t)| t.frame().contains(p));
-        if on_text || self.tool == Tool::Text {
+        if on_text {
+            Hover::Text
+        } else if let Some(handle) = self.handle_at(p, reach) {
+            Hover::Handle(handle)
+        } else if self.tool == Tool::Text {
             Hover::Text
         } else if self.tool != Tool::Select {
             Hover::Nothing
-        } else if let Some(handle) = self.handle_at(p, reach) {
-            Hover::Handle(handle)
         } else if self.object_at(p, reach).is_some() {
             Hover::Object
         } else {
@@ -681,7 +687,8 @@ impl Editor {
     /// The pointer went down at `p`. `add` is whether to add to the
     /// selection (Shift). Things up to `reach` away are hit, and moving less
     /// than `slop` is a click. Text being typed is finished, unless it is
-    /// what was pressed.
+    /// what was pressed. A tool that draws leaves what is there alone, except
+    /// for the handles shown.
     pub fn pointer_down(&mut self, p: Point, add: bool, reach: f32, slop: f32) {
         self.pointer_up();
         self.slop = slop;
@@ -692,6 +699,14 @@ impl Editor {
                 return;
             }
             self.finish();
+            if self.tool == Tool::Text {
+                // Clicking elsewhere is how to be done with a text, and not
+                // to start the next one.
+                return;
+            }
+        }
+        if self.handle_at(p, reach).is_some() {
+            return self.select_down(p, add, reach);
         }
         if self.tool == Tool::Text {
             return self.text_down(p, reach);
@@ -706,7 +721,6 @@ impl Editor {
 
     /// Starts typing at `p`: in the text there, or new text.
     fn text_down(&mut self, p: Point, reach: f32) {
-        self.tool = Tool::Select;
         if self.edit_text_at(p, reach) {
             return;
         }
@@ -1007,8 +1021,6 @@ impl Editor {
                     // Only a click.
                     self.document.objects.pop();
                     self.selected.clear();
-                } else {
-                    self.tool = Tool::Select;
                 }
             }
             _ => {}
@@ -1102,7 +1114,6 @@ impl Editor {
             return;
         };
         self.finish();
-        self.tool = Tool::Select;
         let mut new_ones: Vec<(usize, Object)> = copied.objects.into_iter().enumerate().collect();
         let by = bring_inside(&new_ones, &self.area);
         shift(&mut new_ones, by);
@@ -1119,8 +1130,9 @@ impl Editor {
         self.add(new_ones);
     }
 
-    /// Puts these on top, and selects them.
+    /// Puts these on top, and selects them, to be moved where they belong.
     fn add(&mut self, new: Vec<(usize, Object)>) {
+        self.tool = Tool::Select;
         let objects = &mut self.document.objects;
         let first = objects.len();
         objects.extend(new.into_iter().map(|(_, object)| object));
@@ -1288,6 +1300,7 @@ mod tests {
     fn draw(e: &mut Editor, tool: Tool, from: Point, to: Point) {
         e.tool = tool;
         drag(e, from, to, false);
+        e.tool = Tool::Select;
     }
 
     /// An arrow at the top and two boxes, side by side.
@@ -1314,19 +1327,74 @@ mod tests {
     #[test]
     fn drawing_makes_one_selected_object() {
         let mut e = editor();
-        draw(&mut e, Tool::Box, p(50.4, 60.6), p(10.0, 20.0));
+        e.choose(Tool::Box);
+        drag(&mut e, p(50.4, 60.6), p(10.0, 20.0), false);
         assert_eq!(e.objects().len(), 1);
         assert_eq!(
             rect(&e.objects()[0]),
             Rect::from_corners(p(10.0, 20.0), p(50.0, 61.0))
         );
         assert_eq!(selected(&e), [0]);
-        assert_eq!(e.tool, Tool::Select);
-        // A click draws nothing, and the tool stays.
-        e.tool = Tool::Arrow;
+        // A click draws nothing, but lets go of it.
         click(&mut e, p(100.0, 100.0), false);
         assert_eq!(e.objects().len(), 1);
+        assert!(!e.has_selection() && e.tool == Tool::Box);
+    }
+
+    #[test]
+    fn the_tool_stays_to_draw_more() {
+        let mut e = editor();
+        e.choose(Tool::Arrow);
+        drag(&mut e, p(100.0, 100.0), p(200.0, 100.0), false);
+        // Also across what is there.
+        drag(&mut e, p(150.0, 100.0), p(150.0, 300.0), false);
+        assert_eq!(e.objects().len(), 2);
+        assert_eq!(selected(&e), [1]);
         assert_eq!(e.tool, Tool::Arrow);
+        // What was drawn last can be changed by its handles.
+        let tip = p(150.0, 300.0);
+        assert_eq!(e.hover(tip, REACH), Hover::Handle(Handle::To));
+        assert_eq!(e.hover(p(150.0, 200.0), REACH), Hover::Nothing);
+        drag(&mut e, tip, p(250.0, 300.0), false);
+        assert_eq!(e.objects().len(), 2);
+        assert!(matches!(e.objects()[1].shape, Shape::Arrow { to, .. } if to == p(250.0, 300.0)));
+        // Undoing that keeps it at hand.
+        e.undo();
+        assert_eq!(selected(&e), [1]);
+        assert_eq!(e.handles()[1].1, tip);
+        // Esc puts the tool away, then lets go.
+        e.cancel();
+        assert!(e.has_selection() && e.tool == Tool::Select);
+        e.cancel();
+        assert!(!e.has_selection());
+    }
+
+    #[test]
+    fn the_text_tool_stays_to_write_more() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "one");
+        // While typing, a click elsewhere only ends that.
+        click(&mut e, p(100.0, 300.0), false);
+        assert!(!e.is_typing() && e.tool == Tool::Text);
+        assert_eq!(e.objects().len(), 1);
+        click(&mut e, p(100.0, 300.0), false);
+        assert!(e.is_typing());
+        e.insert("two");
+        assert_eq!(text(&e, 1).as_str(), "two");
+        // Undoing what is typed goes on typing.
+        e.undo();
+        assert!(e.is_typing() && e.has_selection());
+    }
+
+    #[test]
+    fn copies_can_be_moved_right_away() {
+        let mut e = editor();
+        e.choose(Tool::Box);
+        drag(&mut e, p(100.0, 100.0), p(200.0, 200.0), false);
+        e.duplicate();
+        assert_eq!(e.tool, Tool::Select);
+        drag(&mut e, p(116.0, 140.0), p(316.0, 140.0), false);
+        assert_eq!(rect(&e.objects()[1]).min, p(316.0, 116.0));
     }
 
     #[test]
@@ -1768,7 +1836,7 @@ mod tests {
     fn a_click_places_text_to_type() {
         let mut e = editor();
         typed(&mut e, p(100.0, 100.0), "");
-        assert!(e.is_typing() && e.is_unfinished() && e.tool == Tool::Select);
+        assert!(e.is_typing() && e.is_unfinished() && e.tool == Tool::Text);
         let caret = e.caret().expect("caret");
         assert!((caret.center().y - 100.0).abs() <= 1.0 && caret.min.x == 100.0);
         e.insert("one\n");
@@ -1776,9 +1844,11 @@ mod tests {
         assert!(!e.is_unfinished());
         assert_eq!(text(&e, 0).as_str(), "one\ntwo");
         assert!(e.caret().expect("caret").min.y > caret.max.y - 2.0);
-        // Esc ends typing, then the selection.
+        // Esc ends typing, then puts the tool away, then lets go.
         e.cancel();
         assert!(!e.is_typing() && e.handles().len() == 6);
+        e.cancel();
+        assert!(e.has_selection() && e.tool == Tool::Select);
         e.cancel();
         assert!(!e.has_selection() && e.objects().len() == 1);
         // It is an object like others.
@@ -1807,6 +1877,7 @@ mod tests {
         typed(&mut e, p(100.0, 100.0), "good morning");
         click(&mut e, p(400.0, 400.0), false);
         assert!(!e.is_typing());
+        e.choose(Tool::Select);
         let at = p(105.0, 100.0);
         click(&mut e, at, false);
         assert!(!e.is_typing());

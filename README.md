@@ -74,6 +74,8 @@ The strip at the bottom has the 100 newest screenshots, whatever the library is 
 
 Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next. What was chosen last is kept for the next screenshot, also after a restart.
 
+A tool stays until another one is chosen, also in the next screenshot, so several things can be drawn in a row. What was drawn last is selected: drag its handles to change it, or press `Esc` or `V` for the select tool to move it. Pasting, duplicating and `Ctrl+A` go to the select tool too.
+
 Every change can be undone (`Ctrl+Z`) and made again (`Ctrl+Y` or `Ctrl+Shift+Z`), up to 500 steps back, until another screenshot is opened or PixelPouch quits. The tools have keys: `V` select, `A` arrow, `B` box, `E` ellipse, `H` highlight, `T` text and `P` pixelate.
 
 Pixelating hides what is under it in thumbnails and copies, but the original file still shows it. For passwords and the like use a filled box: large or simple text can sometimes be guessed from the squares.

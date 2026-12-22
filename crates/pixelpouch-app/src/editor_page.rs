@@ -361,7 +361,13 @@ impl EditorPage {
     }
 
     /// Opens it once its image is read, and has its neighbours read ahead.
-    fn load(&mut self, ctx: &egui::Context, around: &mut Around<'_>, looks: &AnnotationLooks) {
+    fn load(
+        &mut self,
+        ctx: &egui::Context,
+        around: &mut Around<'_>,
+        looks: &AnnotationLooks,
+        tool: Tool,
+    ) {
         let Around {
             library,
             grid,
@@ -383,6 +389,7 @@ impl EditorPage {
                     let (width, height) = image.dimensions();
                     let mut editor = Editor::new(document.clone(), width, height);
                     editor.set_looks(looks.clone());
+                    editor.choose(tool);
                     State::Open(Box::new(Open {
                         canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
                         editor,
@@ -492,7 +499,8 @@ impl EditorPage {
 
     /// Draws the page. `around` is `None` while the library isn't there.
     /// `keys` is whether it may take keyboard input. `view` says which panels
-    /// to show and `looks` how new annotations look, which are changed here.
+    /// to show, `looks` how new annotations look and `tool` what draws them,
+    /// which are changed here.
     /// Returns what was asked of the app.
     pub fn show(
         &mut self,
@@ -501,10 +509,11 @@ impl EditorPage {
         view: &mut LibraryView,
         keys: bool,
         looks: &mut AnnotationLooks,
+        tool: &mut Tool,
     ) -> Option<Asked> {
         let mut place = Place::default();
         if let Some(around) = &mut around {
-            self.load(ui.ctx(), around, looks);
+            self.load(ui.ctx(), around, looks, *tool);
             place = self.place(around.grid, around.library);
         }
         let mut actions = Vec::new();
@@ -556,6 +565,9 @@ impl EditorPage {
             }
         }
         let on_image = self.image(ui, around, keys && is_typing, &actions, looks);
+        if let State::Open(open) = &self.state {
+            *tool = open.editor.tool;
+        }
         let ctx = ui.ctx();
         self.keys_elsewhere = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
         on_image.or(asked)
@@ -1492,12 +1504,12 @@ fn pointer(
     if let Some(p) = response.hover_pos() {
         let icon = match editor.hover(to_image(p), reach) {
             Hover::Text => egui::CursorIcon::Text,
-            _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
             Hover::Handle(Handle::From | Handle::To) => egui::CursorIcon::Crosshair,
             Hover::Handle(Handle::Side(0, _)) => egui::CursorIcon::ResizeVertical,
             Hover::Handle(Handle::Side(_, 0)) => egui::CursorIcon::ResizeHorizontal,
             Hover::Handle(Handle::Side(h, v)) if h == v => egui::CursorIcon::ResizeNwSe,
             Hover::Handle(Handle::Side(..)) => egui::CursorIcon::ResizeNeSw,
+            _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
             Hover::Object => egui::CursorIcon::Move,
             Hover::Nothing => egui::CursorIcon::Default,
         };
