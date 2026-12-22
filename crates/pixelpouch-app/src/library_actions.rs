@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use pixelpouch_library::{Kind, Rgb, Screenshot};
 
+use crate::icons::{Icon, icon};
 use crate::library_labels::{self, CategoryPick, Labels};
 use crate::share::Share;
 
@@ -105,12 +106,12 @@ fn ids(items: &[Screenshot]) -> Vec<i64> {
 /// The context menu's entries, for the screenshot it was opened on;
 /// returns the one picked.
 pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<MenuItem> {
-    let entry = |ui: &mut egui::Ui, label: &str, shortcut: &str| {
-        ui.add(egui::Button::new(label).shortcut_text(shortcut))
+    let entry = |ui: &mut egui::Ui, image: Icon, label: &str, shortcut: &str| {
+        ui.add(egui::Button::new((icon(image), label)).shortcut_text(shortcut))
             .clicked()
     };
     let mut picked = None;
-    if entry(ui, "Open", "Enter") {
+    if entry(ui, Icon::Pencil, "Open", "Enter") {
         picked = Some(MenuItem::Open);
     }
     ui.separator();
@@ -120,34 +121,35 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
         ("Copy path", "", Share::CopyPath),
         ("Save as…", "Ctrl+S", Share::SaveAs),
     ] {
-        if entry(ui, label, shortcut) {
+        if entry(ui, share.icon(), label, shortcut) {
             picked = Some(MenuItem::Share(share));
         }
     }
-    if entry(ui, reveal_label(), "") {
+    if entry(ui, Icon::FolderOpen, reveal_label(), "") {
         picked = Some(MenuItem::Reveal);
     }
-    let favourite = if clicked.favourite {
-        "Remove from favourites"
+    let (star, favourite) = if clicked.favourite {
+        (Icon::StarOff, "Remove from favourites")
     } else {
-        "Add to favourites"
+        (Icon::Star, "Add to favourites")
     };
-    if entry(ui, favourite, "F") {
+    if entry(ui, star, favourite, "F") {
         picked = Some(MenuItem::Favourite);
     }
     ui.separator();
-    ui.menu_button("Category", |ui| {
-        match library_labels::category_menu(ui, labels, clicked.category) {
+    ui.menu_button(
+        (icon(Icon::Folder), "Category"),
+        |ui| match library_labels::category_menu(ui, labels, clicked.category) {
             Some(CategoryPick::Set(c)) => picked = Some(MenuItem::Category(c)),
             Some(CategoryPick::New) => picked = Some(MenuItem::NewCategory),
             None => {}
-        }
-    });
-    if entry(ui, "Tags…", "T") {
+        },
+    );
+    if entry(ui, Icon::Tag, "Tags…", "T") {
         picked = Some(MenuItem::Tags);
     }
     ui.separator();
-    if entry(ui, "Delete…", "Del") {
+    if entry(ui, Icon::Trash2, "Delete…", "Del") {
         picked = Some(MenuItem::Delete);
     }
     picked

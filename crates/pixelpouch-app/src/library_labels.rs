@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use eframe::egui;
 use pixelpouch_library::{CategoryFilter, Kind, Label, Library, PALETTE, Rgb, Rule};
 
+use crate::icons::{self, Icon, icon};
 use crate::library_actions::{Command, LabelAction};
 
 /// Height of a sidebar row.
@@ -887,9 +888,9 @@ fn section(ui: &mut egui::Ui, heading: &str, add: &str) -> bool {
         ui.add_space(4.0);
         ui.strong(heading);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::Button::new("+").small())
-                .on_hover_text(add)
-                .clicked()
+            let button = ui.add(egui::Button::new(icon(Icon::Plus)).small());
+            icons::name(&button, add);
+            button.on_hover_text(add).clicked()
         })
         .inner
     })

@@ -22,6 +22,12 @@
       <Component Id="App" Directory="INSTALLFOLDER" Guid="*">
         <File Id="AppExe" Source="$(EXE)" Name="$(APP_BIN).exe" KeyPath="yes" />
       </Component>
+      <Component Id="License" Directory="INSTALLFOLDER" Guid="*">
+        <File Id="LicenseFile" Source="$(ROOT)/LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="ThirdPartyLicenses" Directory="INSTALLFOLDER" Guid="*">
+        <File Id="ThirdPartyLicensesFile" Source="$(ROOT)/THIRD-PARTY-LICENSES.txt" KeyPath="yes" />
+      </Component>
       <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="*">
         <Shortcut Id="StartMenuShortcut" Name="$(APP_NAME)" Description="$(APP_SUMMARY)"
                   Target="[INSTALLFOLDER]$(APP_BIN).exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />

@@ -22,6 +22,7 @@ use crate::editor_page::{Around, Asked, EditorPage};
 use crate::editor_recent::Recent;
 use crate::events::{self, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
+use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
 use crate::instance;
 use crate::library_actions::{self, Command, LabelAction};
@@ -649,7 +650,7 @@ fn view_controls(
             }
         });
     ui.separator();
-    ui.toggle_value(favourites_only, "Favourites only")
+    ui.toggle_value(favourites_only, (icon(Icon::Star), "Favourites only"))
         .on_hover_text("Show only starred screenshots");
 }
 
@@ -811,6 +812,14 @@ impl Section {
             Self::Settings => "Settings",
         }
     }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Editor => Icon::Pencil,
+            Self::Library => Icon::Images,
+            Self::Settings => Icon::Settings,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -890,6 +899,7 @@ impl PixelPouchApp {
     /// listener. Runs on the main thread with the event loop running, as
     /// the tray and hotkeys require on macOS and Windows.
     pub fn new(ctx: &egui::Context, store: Option<SettingsStore>, startup: Startup) -> Self {
+        icons::install(ctx);
         let mut settings = store
             .as_ref()
             .map_or_else(Settings::default, SettingsStore::load_or_default);
@@ -1806,13 +1816,16 @@ impl PixelPouchApp {
             let problems = self.hotkeys.has_problems();
             for section in Section::ALL {
                 let flagged = problems && section == Section::Settings;
-                let label = if flagged {
-                    egui::RichText::new(format!("{} (!)", section.label()))
-                        .color(ui.visuals().warn_fg_color)
-                } else {
-                    egui::RichText::new(section.label())
-                };
-                let response = ui.selectable_value(&mut self.section, section, label.size(15.0));
+                let mut icon = icon(section.icon()).size(18.0);
+                let mut label = egui::RichText::new(section.label()).size(15.0);
+                if flagged {
+                    let color = ui.visuals().warn_fg_color;
+                    icon = icon.color(color);
+                    label = egui::RichText::new(format!("{} (!)", section.label()))
+                        .size(15.0)
+                        .color(color);
+                }
+                let response = ui.selectable_value(&mut self.section, section, (icon, label));
                 if flagged {
                     response.on_hover_text("Some hotkeys are not working");
                 }
@@ -1944,13 +1957,22 @@ impl PixelPouchApp {
             ui.monospace(self.settings.library_dir.display().to_string());
         });
         ui.horizontal(|ui| {
-            if ui.button("Capture region").clicked() {
+            if ui
+                .button((icon(Icon::SquareDashed), "Capture region"))
+                .clicked()
+            {
                 self.start_capture(ui.ctx(), CaptureKind::Region, true);
             }
-            if ui.button("Capture window").clicked() {
+            if ui
+                .button((icon(Icon::AppWindow), "Capture window"))
+                .clicked()
+            {
                 self.start_capture(ui.ctx(), CaptureKind::Window, true);
             }
-            if ui.button("Capture full screen").clicked() {
+            if ui
+                .button((icon(Icon::Monitor), "Capture full screen"))
+                .clicked()
+            {
                 self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
             }
             if let Some(count) = self.library.count {

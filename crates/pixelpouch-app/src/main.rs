@@ -11,6 +11,7 @@ mod editor_page;
 mod editor_recent;
 mod events;
 mod hotkeys;
+mod icons;
 mod image_loader;
 mod instance;
 mod library_actions;

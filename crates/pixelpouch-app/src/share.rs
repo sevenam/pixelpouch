@@ -19,6 +19,7 @@ use pixelpouch_library::image::{Rgba, RgbaImage};
 use pixelpouch_library::{Library, Screenshot, layout, png, thumbs};
 
 use crate::events::{Event, EventSender};
+use crate::icons::Icon;
 
 /// Saves a copy somewhere.
 pub const SAVE_AS: egui::KeyboardShortcut =
@@ -41,6 +42,17 @@ pub enum Share {
     CopyPath,
     /// Asks where to.
     SaveAs,
+}
+
+impl Share {
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Copy => Icon::Copy,
+            Self::CopyFile => Icon::Files,
+            Self::CopyPath => Icon::Link,
+            Self::SaveAs => Icon::Save,
+        }
+    }
 }
 
 /// A screenshot to get out.

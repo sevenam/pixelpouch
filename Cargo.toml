@@ -77,6 +77,8 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 semver = "1"
 # Puts the icon and version into the Windows executable.
 winresource = "0.1"
+# The icons on buttons, as a font. Their licence is in THIRD-PARTY-LICENSES.txt.
+lucide-icons = "1.95"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",
