@@ -10,8 +10,9 @@ use pixelpouch_capture::{
 };
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_library::{
-    CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, RebuildReport,
-    SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, layout, move_to_trash,
+    CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, PageQuery,
+    RebuildReport, SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, layout,
+    move_to_trash,
 };
 
 use crate::clipboard::Clipboard;
@@ -206,6 +207,29 @@ struct LibraryState {
     notice: Option<Notice>,
 }
 
+/// The screenshot to open when none was picked: the one with the path
+/// `last_viewed`, or the newest if that is gone.
+fn to_open(library: &Library, last_viewed: Option<&str>) -> Option<i64> {
+    let last = last_viewed.and_then(|path| {
+        library
+            .find(path)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not find what was viewed last"))
+            .ok()
+            .flatten()
+    });
+    let newest = || {
+        let query = PageQuery {
+            after: None,
+            limit: 1,
+        };
+        let page = library
+            .page(&query)
+            .inspect_err(|e| tracing::warn!(error = %e, "could not find the newest screenshot"));
+        page.ok()?.items.into_iter().next()
+    };
+    last.or_else(newest).map(|s| s.id)
+}
+
 /// How often search results change at most because of newly read text.
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -220,6 +244,10 @@ const TRASH: &str = if cfg!(windows) {
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// The same for one that takes longer to read or act on.
 const LONG_NOTICE_TIME: Duration = Duration::from_secs(10);
+
+/// How long a screenshot is in the editor before the settings remember it, so
+/// that they aren't written for each one stepped past.
+const REMEMBER_AFTER: Duration = Duration::from_secs(1);
 
 /// How many captures that could not be saved are kept to try again.
 const MAX_UNSAVED: usize = 10;
@@ -433,6 +461,15 @@ impl LibraryState {
             self.searched = Instant::now();
         } else {
             ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Where to start: in the editor, unless there is nothing to open in it.
+    fn main_section(&self) -> Section {
+        if self.count.is_some_and(|n| n > 0) {
+            Section::Editor
+        } else {
+            Section::Library
         }
     }
 
@@ -752,10 +789,9 @@ fn open_library(
 }
 
 /// Top-level sections reachable from the navigation bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Editor,
-    #[default]
     Library,
     Settings,
 }
@@ -794,6 +830,8 @@ pub struct PixelPouchApp {
     /// The screenshot being edited, which stays open while other sections
     /// are shown.
     editor: Option<EditorPage>,
+    /// When that was opened.
+    opened: Instant,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
     /// Captures that could not be saved, to be saved when the library is
@@ -899,7 +937,7 @@ impl PixelPouchApp {
         let library = open_library(ctx, &mut settings, &sender);
 
         Self {
-            section: Section::default(),
+            section: library.main_section(),
             saved,
             settings,
             store,
@@ -914,6 +952,7 @@ impl PixelPouchApp {
             },
             library,
             editor: None,
+            opened: Instant::now(),
             last_capture: None,
             capture_error: None,
             unsaved: Vec::new(),
@@ -1332,7 +1371,13 @@ impl PixelPouchApp {
                 let hide = self.window.visible;
                 self.start_capture(ctx, kind, hide);
             }
-            Request::Show => self.show_main_window(ctx),
+            Request::Show => {
+                // What went wrong with a capture is shown in the library.
+                if !self.window.visible && self.capture_error.is_none() {
+                    self.section = self.library.main_section();
+                }
+                self.show_main_window(ctx);
+            }
             Request::Open(section) => {
                 self.section = section;
                 self.show_main_window(ctx);
@@ -2013,6 +2058,24 @@ impl PixelPouchApp {
         ctx.request_repaint();
     }
 
+    /// Has the settings remember what is in the editor, once it was there for
+    /// a moment or with `now` right away.
+    fn remember_viewed(&mut self, ctx: &egui::Context, now: bool) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let path = &editor.screenshot().path;
+        if self.settings.last_viewed.as_ref() == Some(path) {
+            return;
+        }
+        let left = REMEMBER_AFTER.saturating_sub(self.opened.elapsed());
+        if now || left.is_zero() {
+            self.settings.last_viewed = Some(path.clone());
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
     /// Goes to the editor with the screenshot with this id, instead of the
     /// one it has now.
     fn open_in_editor(&mut self, ctx: &egui::Context, id: i64) {
@@ -2032,7 +2095,10 @@ impl PixelPouchApp {
                 return;
             };
             match reader.get(id) {
-                Ok(screenshot) => self.editor = Some(EditorPage::open(screenshot)),
+                Ok(screenshot) => {
+                    self.editor = Some(EditorPage::open(screenshot));
+                    self.opened = Instant::now();
+                }
                 Err(e) => {
                     self.library.failed("Could not open the screenshot", &e);
                     return;
@@ -2403,9 +2469,15 @@ impl PixelPouchApp {
         let keys =
             !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
         self.library.update_view(&self.settings.library);
+        if self.editor.is_none()
+            && let Some(reader) = &self.library.reader
+            && let Some(id) = to_open(reader, self.settings.last_viewed.as_deref())
+        {
+            self.open_in_editor(ui.ctx(), id);
+        }
         let Some(editor) = &mut self.editor else {
-            ui.label("No screenshot is open in the editor.");
-            ui.weak("Double-click one in the library to open it here.");
+            ui.label("There is no screenshot to open.");
+            ui.weak("Take one, and it can be edited here.");
             ui.add_space(4.0);
             if ui.button("Go to the library").clicked() {
                 self.section = Section::Library;
@@ -2541,6 +2613,7 @@ impl eframe::App for PixelPouchApp {
         });
 
         self.location_dialogs(ui.ctx());
+        self.remember_viewed(ui.ctx(), false);
         self.apply_changes(ui.ctx());
     }
 
@@ -2557,6 +2630,44 @@ impl eframe::App for PixelPouchApp {
     }
 
     fn on_exit(&mut self) {
-        self.save_edited(&egui::Context::default(), true);
+        let ctx = egui::Context::default();
+        self.save_edited(&ctx, true);
+        self.remember_viewed(&ctx, true);
+        if self.settings.last_viewed != self.saved.last_viewed
+            && let Some(store) = &self.store
+            && let Err(e) = store.save(&self.settings)
+        {
+            tracing::warn!(error = %e, "could not remember what was viewed last");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_what_was_viewed_last_or_else_the_newest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let library = Library::open(dir.path().join("library")).expect("open");
+        assert_eq!(to_open(&library, None), None);
+        assert_eq!(to_open(&library, Some("gone.png")), None);
+
+        let save = |secs| {
+            let capture = NewCapture {
+                image: pixelpouch_library::image::RgbaImage::new(2, 2),
+                captured_at: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+                mode: CaptureMode::Region,
+                source_app: None,
+                window_title: None,
+            };
+            let format = pixelpouch_core::settings::ImageFormat::Png;
+            library.save(&capture, format).expect("save")
+        };
+        let newest = save(1_790_000_200);
+        let older = save(1_790_000_100);
+        assert_eq!(to_open(&library, Some(&older.path)), Some(older.id));
+        assert_eq!(to_open(&library, None), Some(newest.id));
+        assert_eq!(to_open(&library, Some("gone.png")), Some(newest.id));
     }
 }

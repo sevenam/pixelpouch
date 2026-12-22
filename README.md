@@ -35,7 +35,7 @@ cargo run -p pixelpouch-app --release
 
 ### Running
 
-PixelPouch lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
+PixelPouch opens in the editor, on the screenshot you viewed last, or else on the newest one. It lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
 
 The captured area flashes briefly when a screenshot is taken; turn that off under Settings if you'd rather not have it.
 
