@@ -37,14 +37,14 @@ $windowsInstaller = New-Object -ComObject WindowsInstaller.Installer
 
 # The product codes of the installed versions.
 function Installed {
-  @($windowsInstaller.RelatedProducts("{$($names.MSI_UPGRADE_CODE)}") | ForEach-Object { $_ })
+  $windowsInstaller.RelatedProducts("{$($names.MSI_UPGRADE_CODE)}") | ForEach-Object { $_ }
 }
 
 Installer '/i' $msi
 Assert (Test-Path $exe) "$exe is there"
 Assert (Test-Path $shortcut) 'the Start menu has it'
-Assert ((Installed).Count -eq 1) 'Windows knows of one version'
-$code = (Installed)[0]
+Assert (@(Installed).Count -eq 1) 'Windows knows of one version'
+$code = @(Installed)[0]
 "product-code=$code" >> $env:GITHUB_OUTPUT
 Assert ($windowsInstaller.ProductInfo($code, 'AssignmentType') -eq '0') 'it is installed for this user only'
 $info = (Get-Item $exe).VersionInfo
@@ -76,7 +76,7 @@ Release $summary
 Installer '/i' $other
 Assert $app.HasExited 'an upgrade has the running app quit'
 Assert (Test-Path $exe) 'the program is there after the upgrade'
-Assert ((Installed).Count -eq 1) 'the old version is gone'
+Assert (@(Installed).Count -eq 1) 'the old version is gone'
 Assert ($null -ne (Get-ItemProperty $run).$name) 'it still starts at login after the upgrade'
 
 $app = Start-Process $exe -PassThru
@@ -85,5 +85,5 @@ Installer '/x' $other
 Assert $app.HasExited 'removing it has the running app quit'
 Assert (-not (Test-Path (Split-Path $exe))) 'its folder is gone'
 Assert (-not (Test-Path $shortcut)) 'the Start menu entry is gone'
-Assert ((Installed).Count -eq 0) 'Windows no longer knows of it'
+Assert (@(Installed).Count -eq 0) 'Windows no longer knows of it'
 Assert ($null -eq (Get-ItemProperty $run).$name) 'it no longer starts at login'
