@@ -80,6 +80,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
 
       - name: Build
         run: |
@@ -117,6 +118,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
 
       - name: Import the certificate
         if: env.HAS_CERTIFICATE == 'true'
@@ -191,6 +193,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
 
       - name: Install WiX
         run: dotnet tool install --global wix --version 5.0.2
