@@ -12,6 +12,7 @@ on:
       - .github/release.yml
       - assets/**
       - packaging/**
+      - THIRD-PARTY-LICENSES.txt
       - Cargo.toml
       - crates/pixelpouch-app/Cargo.toml
       - crates/pixelpouch-app/build.rs

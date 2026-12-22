@@ -28,7 +28,7 @@ lipo -create -output "$app/Contents/MacOS/$APP_BIN" "${binaries[@]}"
 fill_in "$ROOT/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 cp "$ROOT/assets/icon/icon.icns" "$app/Contents/Resources/icon.icns"
-cp "$ROOT/LICENSE" "$app/Contents/Resources/LICENSE"
+cp "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-LICENSES.txt" "$app/Contents/Resources/"
 
 sign() {
   if [[ -n ${MACOS_SIGN_IDENTITY:-} ]]; then

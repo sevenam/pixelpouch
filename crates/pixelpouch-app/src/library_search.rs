@@ -13,6 +13,7 @@ use jiff::civil::Date;
 use pixelpouch_library::search::{self, SearchFilter, Token, TokenKind};
 use pixelpouch_library::{Kind, Library, Search};
 
+use crate::icons::{self, Icon, icon};
 use crate::library_grid;
 use crate::library_labels::{self, Labels};
 
@@ -147,15 +148,18 @@ impl SearchUi {
     /// may take the keyboard (not while a dialog is open).
     pub fn show(&mut self, ui: &mut egui::Ui, labels: &Labels, library: &Library, keys: bool) {
         ui.horizontal(|ui| {
+            ui.label(icon(Icon::Search));
             self.text_box(ui, keys);
             if !self.text.is_empty() && ui.button("Clear").clicked() {
                 self.set_text(String::new());
             }
-            ui.menu_button("Filter", |ui| self.filter_menu(ui, labels, library));
+            ui.menu_button((icon(Icon::Funnel), "Filter"), |ui| {
+                self.filter_menu(ui, labels, library);
+            });
             // Picking a range takes several clicks.
             let stay = egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            let dates = egui::containers::menu::MenuButton::new("Dates")
+            let dates = egui::containers::menu::MenuButton::new((icon(Icon::Calendar), "Dates"))
                 .config(stay)
                 .ui(ui, |ui| self.date_picker(ui));
             if dates.1.is_none() {
@@ -214,7 +218,7 @@ impl SearchUi {
             }
         }
         ui.separator();
-        ui.menu_button("App", |ui| {
+        ui.menu_button((icon(Icon::AppWindow), "App"), |ui| {
             let apps = library.source_apps().unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "could not list the apps");
                 Vec::new()
@@ -225,10 +229,10 @@ impl SearchUi {
             let labels = labels.list(kind).iter();
             labels.map(|l| l.name.clone()).collect()
         };
-        ui.menu_button("Category", |ui| {
+        ui.menu_button((icon(Icon::Folder), "Category"), |ui| {
             self.values(ui, &names(Kind::Category), SearchFilter::Category);
         });
-        ui.menu_button("Tag", |ui| {
+        ui.menu_button((icon(Icon::Tag), "Tag"), |ui| {
             self.values(ui, &names(Kind::Tag), SearchFilter::Tag);
         });
     }
@@ -276,14 +280,18 @@ impl SearchUi {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button("‹").on_hover_text("Month before").clicked() {
+            let before = ui.button(icon(Icon::ChevronLeft));
+            icons::name(&before, "Month before");
+            if before.on_hover_text("Month before").clicked() {
                 self.month = month.checked_sub(1.month()).ok();
             }
             ui.add_sized(
                 [DAY * 7.0 - 40.0, 20.0],
                 egui::Label::new(egui::RichText::new(month.strftime("%B %Y").to_string()).strong()),
             );
-            if ui.button("›").on_hover_text("Month after").clicked() {
+            let after = ui.button(icon(Icon::ChevronRight));
+            icons::name(&after, "Month after");
+            if after.on_hover_text("Month after").clicked() {
                 self.month = month.checked_add(1.month()).ok();
             }
         });

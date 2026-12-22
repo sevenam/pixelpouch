@@ -25,6 +25,7 @@ use pixelpouch_library::{Library, Screenshot, annotations};
 use crate::editor_canvas::Canvas;
 use crate::editor_details::{self, COPY_TEXT, DetailsPanel};
 use crate::editor_recent::Recent;
+use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
 use crate::library_actions::{self, Command};
 use crate::library_grid::Grid;
@@ -48,46 +49,53 @@ const HANDLE: f32 = 4.0;
 /// How many pixels the arrow keys move things with Shift.
 const BIG_NUDGE: f32 = 10.0;
 
-/// Each tool with its name, its key and what it does.
-const TOOLS: [(Tool, &str, egui::Key, &str); 7] = [
+/// Each tool with its icon, its name, its key and what it does.
+const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 7] = [
     (
         Tool::Select,
+        Icon::MousePointer2,
         "Select",
         egui::Key::V,
         "Select, move and resize",
     ),
     (
         Tool::Arrow,
+        Icon::MoveUpRight,
         "Arrow",
         egui::Key::A,
         "Draw an arrow, from its tail to its tip; with Shift, in steps of 45°",
     ),
     (
         Tool::Box,
+        Icon::Square,
         "Box",
         egui::Key::B,
         "Draw a box, from corner to corner; with Shift, a square",
     ),
     (
         Tool::Ellipse,
+        Icon::Circle,
         "Ellipse",
         egui::Key::E,
         "Draw an ellipse; with Shift, a circle",
     ),
     (
         Tool::Highlight,
+        Icon::Highlighter,
         "Highlight",
         egui::Key::H,
         "Mark an area like a marker pen",
     ),
     (
         Tool::Text,
+        Icon::Type,
         "Text",
         egui::Key::T,
         "Click to write there, or in text that is there already",
     ),
     (
         Tool::Pixelate,
+        Icon::Grid3x3,
         "Pixelate",
         egui::Key::P,
         "Make an area unreadable. For passwords and the like, a filled box is safer: large \
@@ -708,7 +716,7 @@ impl EditorPage {
             ui,
             true,
             false,
-            "‹ Library",
+            Face::Both(Icon::ChevronLeft, "Library"),
             "Back to the library (Esc, when nothing is selected)",
             Action::Ask(Asked::Close),
         );
@@ -717,7 +725,10 @@ impl EditorPage {
             Some(index) => format!("{} of {}", index + 1, place.count),
             None => format!("– of {}", place.count),
         };
-        for (label, key, to) in [("‹", "Page Up", Go::Previous), ("›", "Page Down", Go::Next)] {
+        for (image, key, to) in [
+            (Icon::ChevronLeft, "Page Up", Go::Previous),
+            (Icon::ChevronRight, "Page Down", Go::Next),
+        ] {
             let (name, arrow) = if to == Go::Previous {
                 ("Previous", "Left")
             } else {
@@ -727,7 +738,8 @@ impl EditorPage {
             let hint =
                 format!("{name} screenshot ({key}, or {arrow} arrow when nothing is selected)");
             let there_is = place.target(to).is_some();
-            button(ui, there_is, false, label, &hint, Action::Go(to));
+            let face = Face::Icon(image, name);
+            button(ui, there_is, false, face, &hint, Action::Go(to));
         }
         ui.separator();
         drop(button);
@@ -739,10 +751,12 @@ impl EditorPage {
         let hint = "Show details, category, tags and the text in it (I)";
         let mut button = tool_button(actions);
         let details = view.show_details;
-        button(ui, true, details, "Details", hint, Action::ToggleDetails);
+        let face = Face::Both(Icon::PanelRight, "Details");
+        button(ui, true, details, face, hint, Action::ToggleDetails);
         let hint = "Show the newest screenshots at the bottom";
         let recent = view.show_recent;
-        button(ui, true, recent, "Recent", hint, Action::ToggleRecent);
+        let face = Face::Both(Icon::PanelBottom, "Recent");
+        button(ui, true, recent, face, hint, Action::ToggleRecent);
     }
 
     fn toolbar(
@@ -759,72 +773,45 @@ impl EditorPage {
             };
             let mut button = tool_button(actions);
             ui.separator();
-            for (tool, label, key, hint) in TOOLS {
+            for (tool, image, label, key, hint) in TOOLS {
                 let chosen = open.editor.tool == tool;
                 let hint = format!("{label} ({}): {hint}", key.name());
-                button(ui, true, chosen, label, &hint, Action::Tool(tool));
+                let face = Face::Icon(image, label);
+                button(ui, true, chosen, face, &hint, Action::Tool(tool));
             }
             ui.separator();
-            let ctx = ui.ctx().clone();
-            let shortcut = |s| ctx.format_shortcut(s);
-            let (undo, redo) = (
-                format!("Take back the last change ({})", shortcut(&UNDO)),
-                format!(
-                    "Make it again ({} or {})",
-                    shortcut(&REDO),
-                    shortcut(&REDO_TOO)
-                ),
-            );
-            let (can_undo, can_redo) = (open.editor.can_undo(), open.editor.can_redo());
-            button(ui, can_undo, false, "Undo", &undo, Action::Undo);
-            button(ui, can_redo, false, "Redo", &redo, Action::Redo);
-            ui.separator();
-            let any = open.editor.has_selection();
-            let (duplicate, forward, backward) = (
-                format!("Copy the selection ({})", shortcut(&DUPLICATE)),
-                format!(
-                    "Move the selection up one place ({}); with Shift, above everything",
-                    shortcut(&FORWARD)
-                ),
-                format!(
-                    "Move the selection down one place ({}); with Shift, below everything",
-                    shortcut(&BACKWARD)
-                ),
-            );
-            let shift = ui.input(|i| i.modifiers.shift);
-            for (label, hint, action) in [
-                ("Duplicate", duplicate.as_str(), Action::Duplicate),
-                (
-                    "Forward",
-                    &forward,
-                    if shift {
-                        Action::ToFront
-                    } else {
-                        Action::Forward
-                    },
-                ),
-                (
-                    "Backward",
-                    &backward,
-                    if shift {
-                        Action::ToBack
-                    } else {
-                        Action::Backward
-                    },
-                ),
-                ("Delete", "Remove the selection (Del)", Action::Delete),
-            ] {
-                button(ui, any, false, label, hint, action);
-            }
+            drop(button);
+            change_bar(ui, &open.editor, actions);
+            let mut button = tool_button(actions);
             ui.separator();
             let fit = self.zoom == Zoom::Fit;
-            for (chosen, label, hint, action) in [
-                (false, "−", "Zoom out (-)", Action::ZoomBy(1.0 / ZOOM_STEP)),
-                (false, "+", "Zoom in (+)", Action::ZoomBy(ZOOM_STEP)),
-                (fit, "Fit", "Fit to the window (0)", Action::Zoom(Zoom::Fit)),
-                (false, "1:1", "Actual size (1)", Action::Zoom(Zoom::ACTUAL)),
+            for (chosen, face, hint, action) in [
+                (
+                    false,
+                    Face::Icon(Icon::ZoomOut, "Zoom out"),
+                    "Zoom out (-)",
+                    Action::ZoomBy(1.0 / ZOOM_STEP),
+                ),
+                (
+                    false,
+                    Face::Icon(Icon::ZoomIn, "Zoom in"),
+                    "Zoom in (+)",
+                    Action::ZoomBy(ZOOM_STEP),
+                ),
+                (
+                    fit,
+                    Face::Text("Fit"),
+                    "Fit to the window (0)",
+                    Action::Zoom(Zoom::Fit),
+                ),
+                (
+                    false,
+                    Face::Text("1:1"),
+                    "Actual size (1)",
+                    Action::Zoom(Zoom::ACTUAL),
+                ),
             ] {
-                button(ui, true, chosen, label, hint, action);
+                button(ui, true, chosen, face, hint, action);
             }
             ui.separator();
             drop(button);
@@ -844,19 +831,101 @@ impl EditorPage {
     }
 }
 
+/// What is on a button of the toolbar.
+#[derive(Debug, Clone, Copy)]
+enum Face<'a> {
+    /// An icon, and what it is called. The hint should say that too.
+    Icon(Icon, &'a str),
+    Both(Icon, &'a str),
+    Text(&'a str),
+}
+
 /// Draws buttons of the toolbar, which add an action when clicked.
 fn tool_button(
     actions: &mut Vec<Action>,
-) -> impl FnMut(&mut egui::Ui, bool, bool, &str, &str, Action) {
-    |ui, enabled, chosen, label, hint, action| {
-        let response = ui
-            .add_enabled(enabled, egui::Button::selectable(chosen, label).frame(true))
-            .on_hover_text(hint);
+) -> impl FnMut(&mut egui::Ui, bool, bool, Face<'_>, &str, Action) {
+    |ui, enabled, chosen, face, hint, action| {
+        let button = match face {
+            Face::Icon(image, _) => egui::Button::selectable(chosen, icon(image)),
+            Face::Both(image, text) => egui::Button::selectable(chosen, (icon(image), text)),
+            Face::Text(text) => egui::Button::selectable(chosen, text),
+        };
+        let response = ui.add_enabled(enabled, button.frame(true));
+        if let Face::Icon(_, name) = face {
+            icons::name(&response, name);
+        }
+        let response = response.on_hover_text(hint);
         if response.clicked() {
             // Or the keys would go to the button from now on.
             response.surrender_focus();
             actions.push(action);
         }
+    }
+}
+
+/// The buttons to undo and redo, and to do something with the selection.
+fn change_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
+    let mut button = tool_button(actions);
+    let ctx = ui.ctx().clone();
+    let shortcut = |s| ctx.format_shortcut(s);
+    let (undo, redo) = (
+        format!("Undo the last change ({})", shortcut(&UNDO)),
+        format!(
+            "Redo what was undone ({} or {})",
+            shortcut(&REDO),
+            shortcut(&REDO_TOO)
+        ),
+    );
+    let (can_undo, can_redo) = (editor.can_undo(), editor.can_redo());
+    let face = Face::Icon(Icon::Undo2, "Undo");
+    button(ui, can_undo, false, face, &undo, Action::Undo);
+    let face = Face::Icon(Icon::Redo2, "Redo");
+    button(ui, can_redo, false, face, &redo, Action::Redo);
+    ui.separator();
+    let any = editor.has_selection();
+    let (duplicate, forward, backward) = (
+        format!("Duplicate the selection ({})", shortcut(&DUPLICATE)),
+        format!(
+            "Move the selection up one place ({}); with Shift, above everything",
+            shortcut(&FORWARD)
+        ),
+        format!(
+            "Move the selection down one place ({}); with Shift, below everything",
+            shortcut(&BACKWARD)
+        ),
+    );
+    let shift = ui.input(|i| i.modifiers.shift);
+    for (face, hint, action) in [
+        (
+            Face::Icon(Icon::CopyPlus, "Duplicate"),
+            duplicate.as_str(),
+            Action::Duplicate,
+        ),
+        (
+            Face::Both(Icon::BringToFront, "Forward"),
+            &forward,
+            if shift {
+                Action::ToFront
+            } else {
+                Action::Forward
+            },
+        ),
+        (
+            Face::Both(Icon::SendToBack, "Backward"),
+            &backward,
+            if shift {
+                Action::ToBack
+            } else {
+                Action::Backward
+            },
+        ),
+        (
+            Face::Icon(Icon::Trash2, "Delete"),
+            "Delete the selection (Del)",
+            Action::Delete,
+        ),
+    ] {
+        button(ui, any, false, face, hint, action);
     }
 }
 
@@ -896,7 +965,7 @@ fn preview(
 
 /// The ways to get the screenshot out.
 fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    let copy = ui.button("Copy").on_hover_text(
+    let copy = ui.button((icon(Share::Copy.icon()), "Copy")).on_hover_text(
         "Copy the screenshot with everything on it (Ctrl+C, when nothing or all is selected)",
     );
     if copy.clicked() {
@@ -905,7 +974,7 @@ fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         actions.push(Action::Ask(Asked::Share(Share::Copy)));
     }
     let save_shortcut = ui.ctx().format_shortcut(&SAVE_AS);
-    ui.menu_button("Export", |ui| {
+    ui.menu_button((icon(Icon::Download), "Export"), |ui| {
         for (label, shortcut, hint, share) in [
             (
                 "Save as…",
@@ -921,7 +990,7 @@ fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             ),
             ("Copy path", "", "Copy where that file is", Share::CopyPath),
         ] {
-            let entry = egui::Button::new(label).shortcut_text(shortcut);
+            let entry = egui::Button::new((icon(share.icon()), label)).shortcut_text(shortcut);
             if ui.add(entry).on_hover_text(hint).clicked() {
                 actions.push(Action::Ask(Asked::Share(share)));
             }
@@ -934,7 +1003,7 @@ fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
 
 /// Something to take hold of the screenshot by: dragging on it draws.
 fn drag_button(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    let button = egui::Button::new("Drag out").sense(egui::Sense::DRAG);
+    let button = egui::Button::new((icon(Icon::HandGrab), "Drag out")).sense(egui::Sense::DRAG);
     let response = ui
         .add(button)
         .on_hover_cursor(egui::CursorIcon::Grab)
@@ -1349,7 +1418,7 @@ fn keyboard(ui: &egui::Ui, has_selection: bool, actions: &mut Vec<Action>) {
                 actions.push(action);
             }
         }
-        for (tool, _, key, _) in TOOLS {
+        for (tool, _, _, key, _) in TOOLS {
             if i.consume_key(Modifiers::NONE, key) {
                 actions.push(Action::Tool(tool));
             }

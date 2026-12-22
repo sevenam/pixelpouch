@@ -42,6 +42,7 @@ function Installed {
 
 Installer '/i' $msi
 Assert (Test-Path $exe) "$exe is there"
+Assert (Test-Path "$(Split-Path $exe)\THIRD-PARTY-LICENSES.txt") 'the licences are there'
 Assert (Test-Path $shortcut) 'the Start menu has it'
 Assert (@(Installed).Count -eq 1) 'Windows knows of one version'
 $code = @(Installed)[0]

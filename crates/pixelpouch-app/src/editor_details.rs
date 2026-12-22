@@ -8,6 +8,7 @@ use eframe::egui;
 use pixelpouch_library::search::Field;
 use pixelpouch_library::{Kind, Library, Screenshot, Search};
 
+use crate::icons::{Icon, icon};
 use crate::library_actions::Command;
 use crate::library_grid;
 use crate::library_labels::{self, CategoryPick, Labels, TagEntry};
@@ -273,15 +274,18 @@ fn file_buttons(ui: &mut egui::Ui, s: &Screenshot, text: Option<&str>) -> Option
     ui.horizontal_wrapped(|ui| {
         let has_text = text.is_some_and(|t| !t.is_empty());
         let copy_text = ui
-            .add_enabled(has_text, egui::Button::new("Copy text"))
+            .add_enabled(
+                has_text,
+                egui::Button::new((icon(Icon::ScanText), "Copy text")),
+            )
             .on_hover_text(format!(
                 "Copy the text in the screenshot ({})",
                 ui.ctx().format_shortcut(&COPY_TEXT)
             ))
             .on_disabled_hover_text(no_text(text.is_some()));
-        let show_file = ui.button("Show file");
+        let show_file = ui.button((icon(Icon::FolderOpen), "Show file"));
         let delete = ui
-            .button("Delete screenshot…")
+            .button((icon(Icon::Trash2), "Delete screenshot…"))
             .on_hover_text("Delete the whole screenshot, not just what is selected on it");
         for (button, command) in [
             (copy_text, Command::CopyText(s.id)),

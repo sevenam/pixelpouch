@@ -15,6 +15,7 @@ ditto "$mount/$APP_NAME.app" "$copy/$APP_NAME.app"
 app=$copy/$APP_NAME.app
 exe=$app/Contents/MacOS/$APP_BIN
 codesign --verify --deep --strict --verbose=2 "$app"
+[[ -s $app/Contents/Resources/THIRD-PARTY-LICENSES.txt ]]
 lipo "$exe" -verify_arch arm64 x86_64
 [[ $("$exe" --version) == "$APP_NAME $VERSION" ]]
 if [[ -n ${NOTARY_KEY:-} ]]; then

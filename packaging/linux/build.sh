@@ -33,8 +33,8 @@ build_deb() {
   install -d "$root/usr/share/doc/$APP_BIN"
   {
     cat "$ROOT/LICENSE"
-    printf '\n\nThe Noto Sans fonts in the program:\n\n'
-    cat "$ROOT/crates/pixelpouch-editor/fonts/OFL.txt"
+    printf '\n\n'
+    cat "$ROOT/THIRD-PARTY-LICENSES.txt"
   } >"$root/usr/share/doc/$APP_BIN/copyright"
   chmod 644 "$root/usr/share/doc/$APP_BIN/copyright"
 
@@ -89,6 +89,7 @@ build_appimage() {
     "$work/runtime" 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
   install_files "$appdir"
+  install -Dm644 -t "$appdir/usr/share/doc/$APP_BIN" "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-LICENSES.txt"
   # Loaded when it starts, and not on every system.
   for lib in libXcursor.so.1 libXi.so.6 libXrandr.so.2 libxkbcommon.so.0 libxkbcommon-x11.so.0; do
     libs+=(--library "$(ldconfig -p | awk -v lib="$lib" '$1 == lib && /x86-64/ { print $NF; exit }')")

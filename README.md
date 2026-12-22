@@ -185,4 +185,4 @@ Pushing a version tag builds the installers and publishes them; see [packaging/R
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled Noto Sans fonts are under the [SIL Open Font License](crates/pixelpouch-editor/fonts/OFL.txt).
+MIT — see [LICENSE](LICENSE). The icons are from [Lucide](https://lucide.dev). The licences of the bundled icons and fonts are in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
