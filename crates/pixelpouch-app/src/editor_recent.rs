@@ -223,9 +223,11 @@ mod tests {
             ..egui::RawInput::default()
         };
         let mut clicked = None;
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             clicked = recent.show(ui, library, 0, thumbs, open).or(clicked);
         });
+        // Nothing is painted; egui panics if textures are dropped unnoticed.
+        output.textures_delta.clear();
         clicked
     }
 
