@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Tries the disk image in target/dist: checks what is in it, and starts and
+# quits the app. Meant for CI.
+set -euo pipefail
+# shellcheck source=../common.sh
+source "$(dirname "$0")/../common.sh"
+
+mount=$(mktemp -d)
+copy=$(mktemp -d)
+hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$DIST"/*.dmg
+trap 'hdiutil detach "$mount" -force || true' EXIT
+[[ $(readlink "$mount/Applications") == /Applications ]]
+ditto "$mount/$APP_NAME.app" "$copy/$APP_NAME.app"
+
+app=$copy/$APP_NAME.app
+exe=$app/Contents/MacOS/$APP_BIN
+codesign --verify --deep --strict --verbose=2 "$app"
+lipo "$exe" -verify_arch arm64 x86_64
+[[ $("$exe" --version) == "$APP_NAME $VERSION" ]]
+if [[ -n ${NOTARY_KEY:-} ]]; then
+  xcrun stapler validate "$app"
+  spctl --assess --type execute --verbose=2 "$app"
+fi
+
+"$exe" & pid=$!
+sleep 15
+kill -0 "$pid"
+"$exe" --quit
+wait "$pid"

@@ -1,0 +1,312 @@
+# Builds the installers. For a version tag (v1.2.3, or v1.2.3-rc.1 for a
+# pre-release) it also publishes them as a GitHub release; packaging/README.md
+# has the steps. Otherwise they are only kept with the run, unsigned.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/release.yml
+      - assets/**
+      - packaging/**
+      - Cargo.toml
+      - crates/pixelpouch-app/Cargo.toml
+      - crates/pixelpouch-app/build.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare the tag with Cargo.toml
+        id: version
+        run: |
+          source packaging/common.sh
+          echo "version=$VERSION" >>"$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$VERSION" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but the version in Cargo.toml is $VERSION."
+            exit 1
+          fi
+
+  linux:
+    name: Linux
+    needs: prepare
+    # The oldest one that will be around for a while: the packages need its
+    # glibc (2.39) or a newer one.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxcb1-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev \
+            libgbm-dev libegl1-mesa-dev libdrm-dev \
+            dpkg-dev desktop-file-utils lintian xvfb dbus-x11 mesa-vulkan-drivers
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
+
+      - name: Build
+        run: |
+          source packaging/common.sh
+          cargo build --release --locked -p "$APP_CRATE"
+
+      - name: Package
+        run: packaging/linux/build.sh
+
+      - name: Try the packages
+        run: packaging/linux/test.sh
+
+      - name: Keep the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-linux
+          path: target/dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    needs: prepare
+    runs-on: macos-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
+    env:
+      HAS_CERTIFICATE: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_CERTIFICATE != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
+
+      - name: Import the certificate
+        if: env.HAS_CERTIFICATE == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(openssl rand -hex 24)
+          base64 --decode <<<"$CERTIFICATE" >"$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+            sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          if [[ -z $identity ]]; then
+            echo "::error::MACOS_CERTIFICATE has no Developer ID Application certificate."
+            exit 1
+          fi
+          echo "MACOS_SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
+          if [[ -n $API_KEY ]]; then
+            printf '%s\n' "$API_KEY" >"$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >>"$GITHUB_ENV"
+          fi
+
+      - name: Build and package
+        env:
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: packaging/macos/build.sh
+
+      - name: Try the disk image
+        run: packaging/macos/test.sh
+
+      - name: Remove the certificate
+        if: always() && env.HAS_CERTIFICATE == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+      - name: Keep the disk image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-macos
+          path: target/dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    needs: prepare
+    runs-on: windows-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
+    permissions:
+      contents: read
+      id-token: write # to log in to Azure for signing
+    env:
+      HAS_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && vars.AZURE_SIGNING_ACCOUNT != '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'pull_request' }}
+          cache-on-failure: true
+
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Build
+        run: |
+          source packaging/common.sh
+          cargo build --release --locked -p "$APP_CRATE"
+
+      - name: Log in to Azure
+        if: env.HAS_SIGNING == 'true'
+        uses: Azure/login@d15488eb7f3005571fa6967c48811bf2fe576819 # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign the program
+        if: env.HAS_SIGNING == 'true'
+        uses: Azure/artifact-signing-action@208f8af4bf26cf2af8597424e3cb5582801523ba # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\release
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Package
+        run: packaging/windows/build.sh
+
+      - name: Sign the installer
+        if: env.HAS_SIGNING == 'true'
+        uses: Azure/artifact-signing-action@208f8af4bf26cf2af8597424e3cb5582801523ba # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\target\dist
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Try the installer
+        id: try
+        shell: pwsh
+        run: packaging/windows/test.ps1
+
+      - name: Write the winget manifest
+        run: packaging/windows/winget.sh "$PRODUCT_CODE"
+        env:
+          PRODUCT_CODE: ${{ steps.try.outputs.product-code }}
+
+      - name: Check the winget manifest
+        shell: pwsh
+        run: |
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest target\dist-winget --disable-interactivity
+            # A warning is no reason to stop.
+            if ($LASTEXITCODE -notin 0, -1978335192) { exit 1 }
+            exit 0
+          }
+          Write-Output "::warning::There is no winget here to check the manifest with."
+
+      - name: Keep the installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-windows
+          path: target/dist/*
+          if-no-files-found: error
+
+      - name: Keep the winget manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget-manifest
+          path: target/dist-winget/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [prepare, linux, macos, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installers-*
+          path: dist
+          merge-multiple: true
+
+      - name: Make the checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * >../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+
+      # The files are all there before anyone can see the release.
+      - name: Publish the release
+        run: |
+          options=(--verify-tag --title "$VERSION" --generate-notes)
+          if [[ $VERSION == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft "${options[@]}" dist/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false

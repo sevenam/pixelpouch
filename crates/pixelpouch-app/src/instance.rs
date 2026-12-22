@@ -6,7 +6,7 @@
 //! capture), and exits, so the running instance does it instead.
 
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name};
@@ -65,6 +65,31 @@ pub fn claim(request: Option<Request>) -> Option<Claim> {
         }
     }
     None
+}
+
+/// How long [`quit_running`] waits for the other instance.
+const QUIT_TIME: Duration = Duration::from_secs(15);
+
+/// Asks the running instance to quit, and waits until it has. Returns whether
+/// none is running any more.
+pub fn quit_running() -> bool {
+    let Ok(name) = socket_name() else {
+        return false;
+    };
+    if forward(&name, Some(Request::Quit)).is_err() {
+        return true;
+    }
+    let started = Instant::now();
+    while started.elapsed() < QUIT_TIME {
+        std::thread::sleep(Duration::from_millis(100));
+        if forward(&name, None).is_err() {
+            // The socket closes a moment before the process is gone, and
+            // Windows can't replace its file until then.
+            std::thread::sleep(Duration::from_millis(500));
+            return true;
+        }
+    }
+    false
 }
 
 /// Sent instead of a request to check that the other instance is alive.

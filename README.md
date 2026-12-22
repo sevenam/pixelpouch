@@ -2,6 +2,18 @@
 
 A desktop screenshot capture, library and editor app written in Rust ([egui](https://github.com/emilk/egui) on wgpu).
 
+## Installing
+
+Download the installer for your system from the [latest release](https://github.com/sevenam/pixelpouch/releases/latest):
+
+- **Windows** 10 or later: the `.msi`. It installs for you only, so it needs no administrator.
+- **macOS** 12 or later: open the `.dmg` and drag PixelPouch to Applications.
+- **Linux** (x64, from Ubuntu 24.04, Debian 13 or Fedora 40): the `.deb`, installed with `sudo apt install ./pixelpouch_*.deb`, or the `.AppImage`, which runs as it is after `chmod +x`.
+
+To check a download, compare it with `SHA256SUMS.txt` in the release (`sha256sum --check --ignore-missing SHA256SUMS.txt`).
+
+PixelPouch asks GitHub once a day whether there is a newer version and then shows a link to it at the top of the window. It sends nothing about you or your screenshots, and can be turned off under **Settings › About**.
+
 ## Workspace layout
 
 | Crate | Purpose |
@@ -29,6 +41,7 @@ The captured area flashes briefly when a screenshot is taken; turn that off unde
 
 ```sh
 pixelpouch                      # open the window (or focus the running one)
+pixelpouch --quit               # quit the running one
 pixelpouch --hidden             # start in the tray (used for start at login)
 pixelpouch --capture region     # or window, fullscreen; the running instance takes it
 pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen)
@@ -143,6 +156,10 @@ To find screenshots by the text in them on Linux, PixelPouch uses Tesseract if i
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## Releases
+
+Pushing a version tag builds the installers and publishes them; see [packaging/README.md](packaging/README.md).
 
 ## Conventions
 

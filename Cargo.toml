@@ -72,11 +72,17 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 clipboard-win = "5"
 # Drags files into other apps. On Linux it only works with GTK windows.
 drag = "2.2"
+# Asks GitHub whether there is a newer release.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+semver = "1"
+# Puts the icon and version into the Windows executable.
+winresource = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",
     "clipboard",
     "default_fonts",
+    "links",
     "accesskit",
     "wayland",
     "x11",

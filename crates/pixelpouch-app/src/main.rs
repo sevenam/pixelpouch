@@ -24,6 +24,7 @@ mod share;
 mod text_reader;
 mod thumbnails;
 mod tray;
+mod updates;
 mod zoom;
 
 use anyhow::Context as _;
@@ -33,13 +34,15 @@ use crate::app::{CaptureKind, Startup};
 use crate::events::Request;
 
 const USAGE: &str = "\
-Usage: pixelpouch [--hidden | --capture region|window|fullscreen]
+Usage: pixelpouch [--hidden | --capture region|window|fullscreen | --quit | --version]
 
   --hidden     start in the tray without opening the window
   --capture    take a capture; if PixelPouch is already running, it takes it
   --capture-region, --capture-window, --capture-fullscreen
                the same as --capture region, window or fullscreen, for
                binding to a desktop keyboard shortcut (e.g. on Wayland)
+  --quit       quit the running PixelPouch, and wait until it has
+  --version    print the version
 
 With no options the window opens, or the running PixelPouch comes to the front.";
 
@@ -50,8 +53,17 @@ enum Args {
         hidden: bool,
         capture: Option<CaptureKind>,
     },
+    /// Quit the running instance. The Windows uninstaller also has the login
+    /// item removed, which the installer doesn't know about.
+    Quit {
+        forget_login: bool,
+    },
+    Version,
     Help,
 }
+
+/// Not in the usage text: only the uninstaller needs it.
+const FORGET_LOGIN_FLAG: &str = "--quit-and-forget-login";
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut hidden = false;
@@ -59,6 +71,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Args::Help),
+            "-V" | "--version" => return Ok(Args::Version),
+            "--quit" => {
+                return Ok(Args::Quit {
+                    forget_login: false,
+                });
+            }
+            FORGET_LOGIN_FLAG => return Ok(Args::Quit { forget_login: true }),
             autostart::HIDDEN_FLAG => hidden = true,
             "--capture" => {
                 let kind = args.next().ok_or("--capture needs a kind")?;
@@ -85,6 +104,20 @@ fn main() -> anyhow::Result<()> {
         Ok(Args::Run { hidden, capture }) => (hidden, capture),
         Ok(Args::Help) => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        Ok(Args::Version) => {
+            println!("{} {}", pixelpouch_core::APP_NAME, pixelpouch_core::VERSION);
+            return Ok(());
+        }
+        Ok(Args::Quit { forget_login }) => {
+            // The instance that is quitting has to be gone first, or it could
+            // put the login item back.
+            let gone = instance::quit_running();
+            if forget_login && let Err(e) = autostart::set(false) {
+                tracing::warn!(error = %e, "could not remove the login item");
+            }
+            anyhow::ensure!(gone, "the running PixelPouch did not quit");
             return Ok(());
         }
         Err(e) => {
@@ -121,6 +154,8 @@ fn main() -> anyhow::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(pixelpouch_core::APP_NAME)
+            .with_app_id(pixelpouch_core::APP_ID)
+            .with_icon(window_icon())
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([480.0, 320.0])
             // Login launches and captures start in the tray.
@@ -146,6 +181,17 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
     .context("failed to run the application window")
+}
+
+/// The icon of the window and the taskbar.
+fn window_icon() -> eframe::egui::IconData {
+    // On macOS that would replace the icon of the app bundle, which has the
+    // margins macOS icons should have. An empty one leaves it alone.
+    if cfg!(target_os = "macos") {
+        return eframe::egui::IconData::default();
+    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/icon-256.png"))
+        .unwrap_or_default()
 }
 
 /// wgpu configuration with a single default backend per platform.
@@ -231,5 +277,13 @@ mod tests {
         assert!(parse(&["--capture", "everything"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
         assert_eq!(parse(&["--help"]), Ok(Args::Help));
+    }
+
+    #[test]
+    fn quit_and_version_are_understood() {
+        assert_eq!(parse(&["--version"]), Ok(Args::Version));
+        for (flag, forget_login) in [("--quit", false), (FORGET_LOGIN_FLAG, true)] {
+            assert_eq!(parse(&[flag]), Ok(Args::Quit { forget_login }));
+        }
     }
 }

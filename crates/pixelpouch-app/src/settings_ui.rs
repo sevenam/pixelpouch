@@ -7,7 +7,7 @@ use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
 use crate::library_upkeep::{Activity, Work};
-use crate::text_reader;
+use crate::{text_reader, updates};
 
 /// How the parts of the app that talk to the OS are doing.
 #[derive(Debug)]
@@ -17,7 +17,15 @@ pub struct SystemStatus<'a> {
     pub autostart_error: Option<&'a str>,
     /// `None` when reading text is turned off.
     pub text_reader: Option<text_reader::Status>,
+    pub updates: &'a updates::Status,
     pub library: LibraryStatus,
+}
+
+/// What was asked for on the settings screen.
+#[derive(Debug, Default)]
+pub struct Asked {
+    pub library: Option<LibraryRequest>,
+    pub check_for_updates: bool,
 }
 
 /// How the library is doing.
@@ -45,15 +53,11 @@ pub enum LibraryRequest {
 
 /// Draws the settings form, editing `settings` in place. Returns what was
 /// asked for the library, whose folder isn't changed here.
-pub fn show(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    status: &SystemStatus<'_>,
-) -> Option<LibraryRequest> {
-    let mut request = None;
+pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) -> Asked {
+    let mut asked = Asked::default();
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(ui, "Library", |ui| {
-            request = library(ui, settings, &status.library);
+            asked.library = library(ui, settings, &status.library);
         });
         section(ui, "Text in screenshots", |ui| {
             text(ui, settings, status.text_reader.as_ref());
@@ -63,8 +67,63 @@ pub fn show(
             hotkeys(ui, &mut settings.hotkeys, status.hotkeys);
         });
         section(ui, "System", |ui| system(ui, settings, status));
+        section(ui, "About", |ui| {
+            asked.check_for_updates = about(ui, settings, status.updates);
+        });
     });
-    request
+    asked
+}
+
+/// The version and whether there is a newer one. Returns whether to look for
+/// one now.
+fn about(ui: &mut egui::Ui, settings: &mut Settings, status: &updates::Status) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "{} {}",
+            pixelpouch_core::APP_NAME,
+            pixelpouch_core::VERSION
+        ));
+        ui.hyperlink_to("Website", updates::REPOSITORY);
+    });
+    ui.checkbox(
+        &mut settings.check_for_updates,
+        "Look for a new version once a day",
+    )
+    .on_hover_text(
+        "PixelPouch asks GitHub for the number of the latest version. It sends nothing about you \
+         or your screenshots, and installs nothing by itself.",
+    );
+    ui.horizontal(|ui| {
+        let check = ui
+            .add_enabled(
+                *status != updates::Status::Checking,
+                egui::Button::new("Check now"),
+            )
+            .clicked();
+        match status {
+            updates::Status::Unknown => {}
+            updates::Status::Checking => {
+                ui.weak("Checking…");
+            }
+            updates::Status::UpToDate => {
+                ui.weak("This is the latest version.");
+            }
+            updates::Status::Available(version) => {
+                ui.hyperlink_to(
+                    format!("Version {version} is available"),
+                    updates::release_page(version),
+                );
+            }
+            updates::Status::Failed(e) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Could not look for a new version: {e}"),
+                );
+            }
+        }
+        check
+    })
+    .inner
 }
 
 fn system(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {

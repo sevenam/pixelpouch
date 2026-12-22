@@ -1,0 +1,57 @@
+<!-- The Windows installer. It installs for the current user only, so it needs no administrator. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$(APP_NAME)" Manufacturer="$(PUBLISHER)" Version="$(NUMERIC_VERSION)"
+           UpgradeCode="$(MSI_UPGRADE_CODE)" Scope="perUser" Compressed="yes">
+    <!-- 1.2.3-rc.1 and 1.2.3 are the same version to Windows. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="$(ROOT)/assets/icon/icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="$(REPOSITORY)" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="$(APP_NAME)" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <Component Id="App" Directory="INSTALLFOLDER" Guid="*">
+        <File Id="AppExe" Source="$(EXE)" Name="$(APP_BIN).exe" KeyPath="yes" />
+      </Component>
+      <Component Id="StartMenu" Directory="ProgramMenuFolder" Guid="*">
+        <Shortcut Id="StartMenuShortcut" Name="$(APP_NAME)" Description="$(APP_SUMMARY)"
+                  Target="[INSTALLFOLDER]$(APP_BIN).exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\$(APP_NAME)" Name="StartMenu" Type="integer" Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="Folders" Directory="INSTALLFOLDER" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\$(APP_NAME)" Name="Installed" Type="integer" Value="1"
+                       KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      </Component>
+    </Feature>
+
+    <!-- It keeps running in the tray, and Windows can't replace a running program. -->
+    <CustomAction Id="QuitForUpgrade" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]$(APP_BIN).exe&quot; --quit"
+                  Execute="immediate" Return="ignore" />
+    <!-- The app made its login item, so the installer doesn't know of it. -->
+    <CustomAction Id="QuitForUninstall" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]$(APP_BIN).exe&quot; --quit-and-forget-login"
+                  Execute="immediate" Return="ignore" />
+    <!-- After a double click on the installer; not when winget runs it silently. -->
+    <CustomAction Id="StartApp" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]$(APP_BIN).exe&quot;"
+                  Execute="immediate" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="QuitForUpgrade" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED OR REINSTALL" />
+      <Custom Action="QuitForUninstall" Before="InstallValidate"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StartApp" After="InstallFinalize" Condition="NOT Installed AND UILevel &gt;= 4" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
