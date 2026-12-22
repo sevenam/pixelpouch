@@ -35,6 +35,9 @@ jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
 # Draws annotations, on screen and into copies alike.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# Shapes, wraps and measures text annotations.
+cosmic-text = "0.19"
+sys-locale = "0.3"
 rayon = "1"
 bytemuck = "1"
 # The desktop portal, for capture and global shortcuts on Wayland. async-io
@@ -64,6 +67,7 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",
+    "clipboard",
     "default_fonts",
     "accesskit",
     "wayland",

@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
-use pixelpouch_editor::{Look, Object, Point, Rect, Shape, Style};
+use pixelpouch_editor::{Lettering, Look, Object, Point, Rect, Shape, Style, Text};
 
 use super::*;
 use crate::thumbs::{ThumbRequest, read_image, render_source};
-use crate::{CaptureMode, NewCapture, Task};
+use crate::{CaptureMode, NewCapture, Search, Task, ViewQuery};
 
 fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(1_790_000_000_250 + secs * 1000)
@@ -108,6 +108,41 @@ fn a_rebuilt_index_still_has_them() {
     assert_eq!(found.record, saved.record);
     assert_eq!(read(&lib.file_path(&found)).expect("read"), document());
     assert_eq!(lib.find("2020/01/other.png").expect("find"), None);
+}
+
+#[test]
+fn text_in_them_is_found() {
+    let (_dir, mut lib, shot) = library();
+    let look = Lettering {
+        size: 16.0,
+        bold: false,
+        outline: None,
+        background: None,
+    };
+    let text = Text::new(Point::new(5.0, 5.0), "Broken\nbutton", look, None);
+    let mut with_text = document();
+    with_text
+        .objects
+        .push(Object::new(Shape::Text(text), Style::for_size(60, 40)));
+    let found = |lib: &Library, words: &str| {
+        let query = ViewQuery {
+            search: Search::parse(words),
+            ..ViewQuery::default()
+        };
+        !lib.order(&query).expect("search").ids.is_empty()
+    };
+    lib.save_annotations(shot.id, &with_text, at(5))
+        .expect("save");
+    assert!(found(&lib, "broken button") && !found(&lib, "other"));
+    // Also after the index is made anew, and not once the text is gone.
+    lib.rebuild(&Task::QUIET).expect("rebuild");
+    assert!(found(&lib, "button"));
+    let shot = lib.find(&shot.path).expect("find").expect("there");
+    lib.save_annotations(shot.id, &document(), at(6))
+        .expect("save");
+    assert!(!found(&lib, "button"));
+    let sidecar = sidecar::read(&lib.file_path(&shot)).expect("read");
+    assert_eq!(sidecar.expect("sidecar").annotation_text, None);
 }
 
 #[test]

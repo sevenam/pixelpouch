@@ -53,9 +53,11 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 ### Editing
 
-**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next.
+**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next.
 
 Pixelating hides what is under it in thumbnails and copies, but the original file still shows it. For passwords and the like use a filled box: large or simple text can sometimes be guessed from the squares.
+
+With **Text**, click where to write and type; `Enter` starts a new line, and `Esc` or a click elsewhere ends typing. Drag a corner to change the font size, or a side to break lines there. An outline or background keeps text readable on a busy screenshot. Latin, Greek and Cyrillic use a bundled font and look the same on every computer; other scripts and emoji use the fonts of the system. Searching the library finds screenshots by the text written on them.
 
 Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer and copied images show the annotations.
 
@@ -64,6 +66,7 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | Click, `Shift`+click, drag over an empty area | Select one, add or remove one, select all in an area |
 | Drag; drag a handle | Move; resize |
 | `Shift` while drawing or resizing | Keep an arrow to steps of 45°, make a box square or an ellipse round |
+| Double-click or `Enter` on text | Change what it says |
 | Arrow keys, with `Shift` | Move by 1 or 10 pixels |
 | `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
@@ -137,4 +140,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The bundled Noto Sans fonts are under the [SIL Open Font License](crates/pixelpouch-editor/fonts/OFL.txt).

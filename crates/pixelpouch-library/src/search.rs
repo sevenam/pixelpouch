@@ -445,9 +445,10 @@ impl Library {
         Ok(found > half)
     }
 
-    /// Makes the text of a screenshot's annotations searchable, instead of
-    /// what was there before; `None` if it has none (any more).
-    pub fn set_annotation_text(&self, id: i64, text: Option<&str>) -> Result<()> {
+    /// Makes a text searchable as if it was in a screenshot's annotations,
+    /// which [`Library::save_annotations`] does with what is in them.
+    #[cfg(test)]
+    pub(crate) fn set_annotation_text(&self, id: i64, text: Option<&str>) -> Result<()> {
         // Fails if there is no such screenshot.
         self.get(id)?;
         Self::set_text(&self.conn, "annotations", id, text)?;
