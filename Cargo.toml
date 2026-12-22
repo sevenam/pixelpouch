@@ -31,6 +31,10 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1"
 fast_image_resize = { version = "6", default-features = false, features = ["std", "image"] }
 jiff = "1"
+# Compresses the parts of a PNG at the same time.
+flate2 = "1"
+crc32fast = "1"
+simd-adler32 = "0.3"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
 # Draws annotations, on screen and into copies alike.
@@ -64,6 +68,10 @@ global-hotkey = "0.11"
 auto-launch = "0.6"
 interprocess = "2"
 arboard = { version = "3", features = ["wayland-data-control"] }
+# Puts images on the clipboard on Windows; arboard uses it too.
+clipboard-win = "5"
+# Drags files into other apps. On Linux it only works with GTK windows.
+drag = "2.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",

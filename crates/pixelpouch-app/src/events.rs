@@ -12,6 +12,7 @@ use eframe::egui;
 use crate::app::{CaptureKind, Section};
 use crate::library_location::MoveNews;
 use crate::library_upkeep::News;
+use crate::share::Done;
 
 /// Something the user asked the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub enum Event {
     TextRead(Option<i64>),
     /// The thread that looks after the library's folder has something to say.
     Upkeep(News),
+    /// Copying or saving screenshots in the background is done.
+    Shared(Done),
     /// Moving the library to another folder got further.
     Move(Box<MoveNews>),
 }

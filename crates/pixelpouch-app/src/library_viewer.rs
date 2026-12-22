@@ -23,6 +23,7 @@ use crate::library_actions::{self, Command};
 use crate::library_grid::{self, Grid};
 use crate::library_labels::{self, CategoryPick, Labels, TagEntry};
 use crate::library_search::highlighted;
+use crate::share::{SAVE_AS, Share};
 use crate::thumbnails::Thumbnails;
 use crate::zoom::{Moves, ZOOM_STEP, Zoom};
 
@@ -615,7 +616,7 @@ impl Viewer {
     }
 
     /// Esc closes; arrows, Page Up/Down, Space, Home and End move; + - 0 1
-    /// zoom; I toggles the details; Ctrl+C, Ctrl+Shift+C (copy the text),
+    /// zoom; I toggles the details; Ctrl+C, Ctrl+Shift+C (copy the text), Ctrl+S,
     /// Delete, E, F and T act on the image.
     fn keyboard(
         &mut self,
@@ -662,7 +663,16 @@ impl Viewer {
         }
         let current = || vec![self.current.clone()];
         if library_actions::copy_requested(ui) {
-            input.action = Some(ViewerAction::Command(Command::Copy(current())));
+            input.action = Some(ViewerAction::Command(Command::Share(
+                Share::Copy,
+                current(),
+            )));
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SAVE_AS)) {
+            input.action = Some(ViewerAction::Command(Command::Share(
+                Share::SaveAs,
+                current(),
+            )));
         }
         if ui.input_mut(|i| i.consume_shortcut(&COPY_TEXT)) {
             input.action = Some(ViewerAction::Command(Command::CopyText(self.current.id)));
@@ -912,9 +922,22 @@ fn details(
 fn file_buttons(ui: &mut egui::Ui, s: &Screenshot, text: Option<&str>) -> Option<Command> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Copy").clicked() {
-            action = Some(Command::Copy(vec![s.clone()]));
-        }
+        let mut share = |ui: &mut egui::Ui, label, hint: &str, share| {
+            if ui.button(label).on_hover_text(hint).clicked() {
+                action = Some(Command::Share(share, vec![s.clone()]));
+            }
+        };
+        let hint = "Copy the image, with its annotations (Ctrl+C)";
+        share(ui, "Copy", hint, Share::Copy);
+        let hint = "Copy a file, to paste into a folder or an app that takes files";
+        share(ui, "Copy as file", hint, Share::CopyFile);
+        let hint = "Copy where that file is";
+        share(ui, "Copy path", hint, Share::CopyPath);
+        let hint = format!(
+            "Save a copy as PNG, JPEG or WebP ({})",
+            ui.ctx().format_shortcut(&SAVE_AS)
+        );
+        share(ui, "Save as…", &hint, Share::SaveAs);
         let has_text = text.is_some_and(|t| !t.is_empty());
         if ui
             .add_enabled(has_text, egui::Button::new("Copy text"))

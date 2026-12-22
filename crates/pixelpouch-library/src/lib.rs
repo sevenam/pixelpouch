@@ -33,6 +33,7 @@ pub mod annotations;
 pub mod labels;
 pub mod layout;
 mod ocr;
+pub mod png;
 pub mod relocate;
 mod scan;
 mod schema;
