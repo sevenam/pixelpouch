@@ -10,6 +10,8 @@ Download the installer for your system from the [latest release](https://github.
 - **macOS** 12 or later: open the `.dmg` and drag PixelPouch to Applications.
 - **Linux** (x64, from Ubuntu 24.04, Debian 13 or Fedora 40): the `.deb`, installed with `sudo apt install ./pixelpouch_*.deb`, or the `.AppImage`, which runs as it is after `chmod +x`.
 
+The installers aren't signed yet, so your system warns about them. On Windows choose **More info**, then **Run anyway**. On macOS try to open PixelPouch once, then choose **Open Anyway** under **System Settings › Privacy & Security**.
+
 To check a download, compare it with `SHA256SUMS.txt` in the release (`sha256sum --check --ignore-missing SHA256SUMS.txt`).
 
 PixelPouch asks GitHub once a day whether there is a newer version and then shows a link to it at the top of the window. It sends nothing about you or your screenshots, and can be turned off under **Settings › About**.
