@@ -37,7 +37,7 @@ $windowsInstaller = New-Object -ComObject WindowsInstaller.Installer
 
 # The product codes of the installed versions.
 function Installed {
-  @($windowsInstaller.RelatedProducts($names.MSI_UPGRADE_CODE) | ForEach-Object { $_ })
+  @($windowsInstaller.RelatedProducts("{$($names.MSI_UPGRADE_CODE)}") | ForEach-Object { $_ })
 }
 
 Installer '/i' $msi
@@ -57,6 +57,7 @@ Assert (-not $app.HasExited) 'it starts and keeps running'
 
 # As an upgrade does: another product code, over the running app. The app is
 # started from the login item afterwards, which must survive that.
+if (-not (Test-Path $run)) { New-Item $run -Force | Out-Null }
 Set-ItemProperty $run $name "`"$exe`" --hidden"
 $other = "$env:TEMP\upgrade.msi"
 Copy-Item $msi $other
