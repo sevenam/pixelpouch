@@ -746,19 +746,19 @@ fn open_library(
 /// Top-level sections reachable from the navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Section {
+    Editor,
     #[default]
     Library,
-    Editor,
     Settings,
 }
 
 impl Section {
-    const ALL: [Self; 3] = [Self::Library, Self::Editor, Self::Settings];
+    const ALL: [Self; 3] = [Self::Editor, Self::Library, Self::Settings];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Library => "Library",
             Self::Editor => "Editor",
+            Self::Library => "Library",
             Self::Settings => "Settings",
         }
     }
