@@ -266,6 +266,10 @@ pub struct Settings {
     pub version: u32,
     /// Folder holding the screenshot library.
     pub library_dir: PathBuf,
+    /// The library folder that was open last. If that is this one and it is
+    /// gone, its drive may not be connected, so no new library is made there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_library: Option<PathBuf>,
     /// Format for newly saved captures.
     pub image_format: ImageFormat,
     /// Global hotkeys.
@@ -285,6 +289,7 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             library_dir: default_library_dir(),
+            last_library: None,
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,

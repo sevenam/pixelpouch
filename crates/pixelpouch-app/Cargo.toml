@@ -30,6 +30,7 @@ arboard.workspace = true
 directories.workspace = true
 image.workspace = true
 jiff.workspace = true
+notify.workspace = true
 thread-priority.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

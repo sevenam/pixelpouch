@@ -8,6 +8,13 @@
 //! ```json
 //! {
 //!   "version": 1,
+//!   "capture": {
+//!     "at": "2026-11-16T13:03:22.5Z",
+//!     "mode": "window",
+//!     "source_app": "Firefox",
+//!     "window_title": "Rust - Firefox"
+//!   },
+//!   "favourite": true,
 //!   "category": { "id": "3f2a…", "name": "Web" },
 //!   "tags": [{ "id": "91c0…", "name": "bug" }]
 //! }
@@ -18,11 +25,12 @@
 //! one rewrites only that file. The `name` here is what it was called when
 //! the sidecar was written, for when `labels.json` is lost too. Keys this
 //! build doesn't know (annotations, or ones from a newer build) are kept as
-//! they are. A screenshot with nothing to keep has no sidecar.
+//! they are.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +46,54 @@ pub struct LabelRef {
     pub name: String,
 }
 
+/// How a screenshot was taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureInfo {
+    /// When, as an RFC 3339 timestamp.
+    pub at: String,
+    /// [`CaptureMode::as_str`](crate::CaptureMode::as_str).
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+}
+
+/// A time as sidecars write it.
+#[must_use]
+pub fn format_time(t: SystemTime) -> String {
+    jiff::Timestamp::from_millisecond(crate::to_millis(t))
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_string()
+}
+
+/// Reads [`format_time`]'s output.
+#[must_use]
+pub fn parse_time(text: &str) -> Option<SystemTime> {
+    let t: jiff::Timestamp = text.parse().ok()?;
+    Some(crate::from_millis(t.as_millisecond()))
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
 /// The contents of a sidecar file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sidecar {
     #[serde(default)]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureInfo>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favourite: bool,
+    /// When it was last edited, as an RFC 3339 timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    /// What is written on it, to search for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<LabelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -54,7 +105,11 @@ pub struct Sidecar {
 
 impl Sidecar {
     fn is_empty(&self) -> bool {
-        self.category.is_none() && self.tags.is_empty() && self.other.is_empty()
+        *self
+            == Self {
+                version: self.version,
+                ..Self::default()
+            }
     }
 }
 
@@ -93,6 +148,15 @@ pub fn update(file: &Path, change: impl FnOnce(&mut Sidecar)) -> io::Result<()> 
     sidecar.version = VERSION;
     let bytes = serde_json::to_vec_pretty(&sidecar).map_err(io::Error::other)?;
     write_atomic(&path_for(file), &bytes)
+}
+
+/// Moves a sidecar that can't be parsed out of the way, to
+/// `<file>.json.bak`, so a new one can be written.
+pub(crate) fn set_aside(file: &Path) -> io::Result<()> {
+    let path = path_for(file);
+    let mut backup = path.clone().into_os_string();
+    backup.push(".bak");
+    std::fs::rename(path, backup)
 }
 
 /// Removes the sidecar of `file`, if it has one.

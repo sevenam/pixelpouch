@@ -310,6 +310,19 @@ impl Grid {
         self.layout = None;
     }
 
+    /// Selects nothing, for when the ids are no longer the same.
+    pub fn clear_selection(&mut self) {
+        self.selection = Selection::default();
+    }
+
+    /// Selects these screenshots, with the focus on the first.
+    pub fn select(&mut self, ids: &[i64]) {
+        if let Some(first) = ids.first() {
+            self.select_only(*first);
+            self.selection.ids.extend(ids);
+        }
+    }
+
     /// Unselects screenshots that are gone.
     pub fn forget(&mut self, ids: &[i64]) {
         let s = &mut self.selection;
@@ -533,11 +546,18 @@ impl Grid {
 
     /// Grid keys: arrows, Page Up/Down, Home/End move the focus; Space
     /// toggles it; Enter opens it; F stars it; T tags it; Ctrl+A, Ctrl+C,
-    /// Delete and Escape act on the selection.
+    /// Delete and Escape act on the selection; Ctrl+Z undoes a delete.
     fn keyboard(&mut self, ui: &egui::Ui, library: &Library, page_rows: usize) -> Option<Command> {
         use egui::Key;
+        if ui.ctx().egui_wants_keyboard_input() {
+            return None;
+        }
+        // Also when the last one was deleted.
+        if ui.input_mut(|i| i.consume_shortcut(&library_actions::UNDO)) {
+            return Some(Command::UndoDelete);
+        }
         let count = self.len(library);
-        if count == 0 || ui.ctx().egui_wants_keyboard_input() {
+        if count == 0 {
             return None;
         }
         let modifiers = ui.input(|i| i.modifiers);

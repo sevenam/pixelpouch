@@ -134,6 +134,16 @@ impl TextReader {
         self.shared.wake.notify_one();
     }
 
+    /// Reads these too, before any others, where they aren't waiting already.
+    pub fn read_all(&self, ids: &[i64]) {
+        let mut state = self.shared.lock();
+        let queued: HashSet<i64> = state.queue.iter().copied().collect();
+        for id in ids.iter().rev().filter(|id| !queued.contains(id)) {
+            state.queue.push_front(*id);
+        }
+        self.shared.wake.notify_one();
+    }
+
     /// Makes it wait, or carry on, before the next screenshot.
     pub fn set_paused(&self, paused: bool) {
         let mut state = self.shared.lock();
@@ -177,7 +187,7 @@ fn run(
         tracing::debug!(error = ?e, "could not lower the text reader's priority");
     }
     let engine = engine()?;
-    let mut library = Library::open(root)?;
+    let mut library = Library::open_existing(root)?;
     let pending = library.without_recognized_text()?;
     tracing::info!(
         engine = engine.name(),
@@ -341,6 +351,7 @@ mod tests {
         let ids = [save(&library, 5), save(&library, 6)];
         reader.read(ids[0]);
         reader.read(ids[1]);
+        reader.read_all(&ids);
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         assert!(matches!(
             reader.status(),

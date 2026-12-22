@@ -18,6 +18,7 @@ serde_json.workspace = true
 fast_image_resize.workspace = true
 jiff.workspace = true
 jpeg-encoder.workspace = true
+trash.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 
 [dev-dependencies]

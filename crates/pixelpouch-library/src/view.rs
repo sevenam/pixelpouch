@@ -257,7 +257,8 @@ impl Library {
                     .map_err(db_err)?;
             }
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        self.write_sidecars(ids)
     }
 
     /// SQLite's plan for a view's query, for tests and benchmarks.
@@ -314,6 +315,10 @@ mod tests {
     fn library() -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().expect("dir");
         let mut lib = Library::open_in_memory(dir.path()).expect("open");
+        // Where sidecars go.
+        for month in ["2026/01", "2026/02"] {
+            std::fs::create_dir_all(dir.path().join(month)).expect("mkdir");
+        }
         let mut records = vec![
             rec("2026/01/b.png", noon(0, 0), Some("firefox"), 300),
             rec("2026/01/a.png", noon(0, 60), Some("Code"), 100),

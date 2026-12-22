@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,8 +10,8 @@ use pixelpouch_capture::{
 };
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_library::{
-    CaptureMode, GroupBy, Kind, Library, NewCapture, SaveResult, Screenshot, SortBy, ViewQuery,
-    Writer,
+    CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, RebuildReport,
+    SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, move_to_trash,
 };
 
 use crate::clipboard::Clipboard;
@@ -20,10 +21,12 @@ use crate::instance;
 use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
 use crate::library_labels::{Filter, LabelUi, Labels};
+use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
+use crate::library_upkeep::{Activity, News, Upkeep};
 use crate::library_viewer::{self, Browse, Loader, Viewer, ViewerAction};
 use crate::region_overlay::{Outcome, RegionOverlay};
-use crate::settings_ui;
+use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
 use crate::text_reader::{self, TextReader};
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
@@ -140,12 +143,35 @@ struct LastCapture {
     saved: Result<Screenshot, String>,
 }
 
+/// Screenshots about to be deleted.
+#[derive(Debug)]
+struct PendingDelete {
+    items: Vec<Screenshot>,
+    /// They can't go to the trash, for this reason, so they would be gone
+    /// for good.
+    no_trash: Option<String>,
+}
+
+/// Why there is no library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// Its folder isn't there; it is opened when it is.
+    Unavailable,
+    /// Its index is broken, and can be made anew.
+    BrokenIndex,
+    Other,
+}
+
 /// The open library: a background writer for new captures, a connection
 /// of its own on the UI thread for reading, and the grid's thumbnails.
 #[derive(Debug)]
 struct LibraryState {
     writer: Option<Writer>,
     reader: Option<Library>,
+    /// Keeps the index in line with the files, or waits for the library to
+    /// be there.
+    upkeep: Option<Upkeep>,
+    trouble: Option<Trouble>,
     /// Reads the text in screenshots; `None` when that is turned off.
     text_reader: Option<TextReader>,
     /// Text was read that the search in the grid now finds.
@@ -169,7 +195,11 @@ struct LibraryState {
     /// Full-size images for the viewer.
     loader: Loader,
     /// Screenshots waiting for the user to confirm deleting them.
-    pending_delete: Option<Vec<Screenshot>>,
+    pending_delete: Option<PendingDelete>,
+    /// What was deleted last, to undo that.
+    deleted: Option<Deleted>,
+    /// Asking whether to rebuild the index.
+    confirm_rebuild: bool,
     /// The outcome of the last copy or delete, for a few seconds.
     notice: Option<Notice>,
 }
@@ -177,13 +207,27 @@ struct LibraryState {
 /// How often search results change at most because of newly read text.
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// What the system calls where deleted files go.
+const TRASH: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "trash"
+};
+
 /// How long a notice stays up.
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+/// The same for one that takes longer to read or act on.
+const LONG_NOTICE_TIME: Duration = Duration::from_secs(10);
+
+/// How many captures that could not be saved are kept to try again.
+const MAX_UNSAVED: usize = 10;
 
 #[derive(Debug)]
 struct Notice {
     text: String,
     error: bool,
+    /// Offers to undo the last delete.
+    undo: bool,
     since: Instant,
 }
 
@@ -192,8 +236,18 @@ impl Notice {
         Self {
             text: text.into(),
             error,
+            undo: false,
             since: Instant::now(),
         }
+    }
+
+    fn time_left(&self) -> Duration {
+        let time = if self.undo || self.error {
+            LONG_NOTICE_TIME
+        } else {
+            NOTICE_TIME
+        };
+        time.saturating_sub(self.since.elapsed())
     }
 }
 
@@ -206,15 +260,96 @@ fn screenshots(n: usize) -> String {
     }
 }
 
+/// "1 file", "3 files".
+fn files(n: usize) -> String {
+    if n == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// What a rescan found.
+fn scan_summary(report: &ScanReport) -> String {
+    let parts: Vec<String> = [
+        (report.added.len(), "added"),
+        (report.removed.len(), "removed"),
+        (report.renamed.len(), "renamed"),
+        (report.changed.len(), "changed"),
+        (report.unreadable.len(), "could not be read"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if parts.is_empty() {
+        "The library is up to date.".to_owned()
+    } else {
+        format!("Rescanned the library: {}.", parts.join(", "))
+    }
+}
+
+/// What an import did.
+fn import_summary(report: &ImportReport) -> String {
+    let mut text = if report.cancelled {
+        format!("Stopped after importing {}.", files(report.added.len()))
+    } else {
+        format!("Imported {}.", files(report.added.len()))
+    };
+    if report.duplicates > 0 {
+        let _ = write!(text, " {} already in the library.", report.duplicates);
+    }
+    if !report.failed.is_empty() {
+        let _ = write!(text, " {} could not be read.", report.failed.len());
+    }
+    text
+}
+
+impl Drop for LibraryState {
+    fn drop(&mut self) {
+        // What was deleted last is only kept for undoing that.
+        if self.deleted.is_some()
+            && let Some(reader) = &self.reader
+        {
+            reader.clear_undo();
+        }
+    }
+}
+
 impl LibraryState {
-    fn open(ctx: &egui::Context, root: &Path, sender: &EventSender) -> Self {
+    /// Opens the library at `root`. One that `existed` isn't made anew if
+    /// its folder is gone.
+    fn open(ctx: &egui::Context, root: &Path, existed: bool, sender: &EventSender) -> Self {
         let mut errors = Vec::new();
-        let reader = Library::open(root)
+        let opened = if existed {
+            Library::open_existing(root)
+        } else {
+            Library::open(root)
+        };
+        let trouble = opened.as_ref().err().map(|e| match e {
+            Error::LibraryUnavailable(_) => Trouble::Unavailable,
+            Error::Database(_) => Trouble::BrokenIndex,
+            _ => Trouble::Other,
+        });
+        let reader = opened
             .inspect_err(|e| {
                 tracing::warn!(error = %e, root = %root.display(), "could not open the library");
                 errors.push(e.to_string());
             })
             .ok();
+        if let Some(reader) = &reader {
+            // From a run that didn't end well.
+            reader.clear_undo();
+        }
+        let news = {
+            let sender = sender.clone();
+            move |news| sender.send(Event::Upkeep(news))
+        };
+        let upkeep = match trouble {
+            None => Some(Upkeep::spawn(root, news)),
+            Some(Trouble::Unavailable) => Some(Upkeep::wait_for(root, news)),
+            Some(_) => None,
+        };
         let sender = sender.clone();
         let writer = Writer::spawn(root, move |saved| {
             sender.send(Event::Saved(Box::new(saved)));
@@ -227,6 +362,8 @@ impl LibraryState {
         let mut state = Self {
             writer,
             reader,
+            upkeep,
+            trouble,
             text_reader: None,
             search_outdated: false,
             searched: Instant::now(),
@@ -242,6 +379,8 @@ impl LibraryState {
             viewer: None,
             loader: Loader::new(ctx),
             pending_delete: None,
+            deleted: None,
+            confirm_rebuild: false,
             notice: None,
         };
         state.refresh();
@@ -296,6 +435,90 @@ impl LibraryState {
             self.searched = Instant::now();
         } else {
             ctx.request_repaint_after(left);
+        }
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        self.upkeep.as_ref().and_then(Upkeep::activity)
+    }
+
+    /// Whether a dialog is open that takes the keyboard.
+    fn has_dialog(&self) -> bool {
+        self.pending_delete.is_some() || self.confirm_rebuild || self.label_ui.is_open()
+    }
+
+    /// Has the text in these screenshots read.
+    fn read_text_of(&self, ids: &[i64]) {
+        if let Some(text_reader) = &self.text_reader {
+            text_reader.read_all(ids);
+        }
+    }
+
+    /// The files were compared with the index.
+    fn scanned(&mut self, result: Result<ScanReport, Error>, asked: bool) {
+        match result {
+            Ok(report) => {
+                if !report.is_unchanged() {
+                    self.read_text_of(&report.added);
+                    self.read_text_of(&report.changed);
+                    self.grid.forget(&report.removed);
+                    if !report.changed.is_empty() {
+                        self.loader.reset();
+                    }
+                    self.refresh();
+                }
+                if asked {
+                    self.notice = Some(Notice::new(scan_summary(&report), false));
+                }
+            }
+            Err(Error::Cancelled) => {}
+            Err(e) => self.failed("Could not rescan the library", &e),
+        }
+    }
+
+    /// The index was made anew, so every id is another one.
+    fn rebuilt(&mut self, result: Result<RebuildReport, Error>) {
+        match result {
+            Ok(report) => {
+                self.viewer = None;
+                self.pending_delete = None;
+                self.loader.reset();
+                self.grid.clear_selection();
+                self.filter = Filter::default();
+                self.refresh();
+                let mut text = format!(
+                    "Rebuilt the index with {}.",
+                    screenshots(report.screenshots)
+                );
+                if !report.unreadable.is_empty() {
+                    let _ = write!(
+                        text,
+                        " {} could not be read.",
+                        files(report.unreadable.len())
+                    );
+                }
+                self.notice = Some(Notice::new(text, !report.unreadable.is_empty()));
+            }
+            Err(Error::Cancelled) => {
+                self.notice = Some(Notice::new("The index was left as it was.", false));
+            }
+            Err(e) => self.failed("Could not rebuild the index", &e),
+        }
+    }
+
+    fn imported(&mut self, result: Result<ImportReport, Error>) {
+        // Also after an error, as some may have been added before it.
+        self.refresh();
+        match result {
+            Ok(report) => {
+                self.read_text_of(&report.added);
+                self.grid.select(&report.added);
+                self.notice = Some(Notice::new(
+                    import_summary(&report),
+                    !report.failed.is_empty(),
+                ));
+            }
+            Err(e) => self.failed("Could not import the folder", &e),
         }
     }
 
@@ -385,7 +608,6 @@ fn grid_toolbar(
     favourites_only: &mut bool,
     search: &mut SearchUi,
     (found, selected): (usize, usize),
-    notice: &mut Option<Notice>,
 ) {
     ui.horizontal_wrapped(|ui| {
         view_controls(ui, view, favourites_only, search);
@@ -421,29 +643,44 @@ fn grid_toolbar(
             ui.separator();
             ui.label(format!("{selected} selected"));
         }
-        if notice.is_some() {
-            ui.separator();
-            show_notice(ui, notice);
-        }
     });
 }
 
-/// Shows a recent notice, and forgets it after a few seconds.
-fn show_notice(ui: &mut egui::Ui, notice: &mut Option<Notice>) {
+/// Shows a recent notice at the bottom of the window, over what is there so
+/// that nothing moves, and forgets it after a few seconds. Returns whether to
+/// undo the last delete.
+fn show_notice(ctx: &egui::Context, notice: &mut Option<Notice>) -> bool {
     let Some(n) = notice else {
-        return;
+        return false;
     };
-    let left = NOTICE_TIME.saturating_sub(n.since.elapsed());
+    let left = n.time_left();
     if left.is_zero() {
         *notice = None;
-        return;
+        return false;
     }
-    if n.error {
-        ui.colored_label(ui.visuals().error_fg_color, &n.text);
-    } else {
-        ui.weak(&n.text);
-    }
-    ui.ctx().request_repaint_after(left);
+    ctx.request_repaint_after(left);
+    egui::Area::new(egui::Id::unique("library-notice"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0])
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if n.error {
+                            ui.colored_label(ui.visuals().error_fg_color, &n.text);
+                        } else {
+                            ui.label(&n.text);
+                        }
+                        n.undo
+                            && ui
+                                .button("Undo")
+                                .on_hover_text("Ctrl+Z also undoes it")
+                                .clicked()
+                    })
+                    .inner
+                })
+                .inner
+        })
+        .inner
 }
 
 /// How a finished capture was taken, as the library records it.
@@ -474,6 +711,22 @@ fn list_windows(backend: &impl CaptureBackend, frozen: &FrozenDesktop) -> Window
         "windows listed"
     );
     picker
+}
+
+/// Opens the library the settings name, and remembers that it was there.
+fn open_library(
+    ctx: &egui::Context,
+    settings: &mut Settings,
+    sender: &EventSender,
+) -> LibraryState {
+    let root = &settings.library_dir;
+    let existed = settings.last_library.as_ref() == Some(root);
+    let mut library = LibraryState::open(ctx, root, existed, sender);
+    library.read_text(settings.recognize_text, root, sender);
+    if library.reader.is_some() {
+        settings.last_library = Some(root.clone());
+    }
+    library
 }
 
 /// Top-level sections reachable from the navigation bar.
@@ -520,6 +773,13 @@ pub struct PixelPouchApp {
     editor_target: Option<Screenshot>,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
+    /// Captures that could not be saved, to be saved when the library is
+    /// back.
+    unsaved: Vec<NewCapture>,
+    /// Asking about a new folder for the library.
+    location_prompt: Option<Prompt>,
+    /// The library is being moved.
+    mover: Option<Mover>,
     /// Hotkeys, the tray, other instances and the library writer report here.
     events: mpsc::Receiver<Event>,
     sender: EventSender,
@@ -558,7 +818,7 @@ impl PixelPouchApp {
     /// listener. Runs on the main thread with the event loop running, as
     /// the tray and hotkeys require on macOS and Windows.
     pub fn new(ctx: &egui::Context, store: Option<SettingsStore>, startup: Startup) -> Self {
-        let settings = store
+        let mut settings = store
             .as_ref()
             .map_or_else(Settings::default, SettingsStore::load_or_default);
         tracing::info!(library = %settings.library_dir.display(), "settings loaded");
@@ -606,12 +866,12 @@ impl PixelPouchApp {
             }
         }
 
-        let mut library = LibraryState::open(ctx, &settings.library_dir, &sender);
-        library.read_text(settings.recognize_text, &settings.library_dir, &sender);
+        let saved = settings.clone();
+        let library = open_library(ctx, &mut settings, &sender);
 
         Self {
             section: Section::default(),
-            saved: settings.clone(),
+            saved,
             settings,
             store,
             save_error: None,
@@ -627,6 +887,9 @@ impl PixelPouchApp {
             editor_target: None,
             last_capture: None,
             capture_error: None,
+            unsaved: Vec::new(),
+            location_prompt: None,
+            mover: None,
             events,
             sender,
             tray,
@@ -656,6 +919,16 @@ impl PixelPouchApp {
                     self.capture_saved(ctx, *saved);
                     None
                 }
+                Event::Upkeep(news) => {
+                    self.upkeep_news(ctx, news);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::Move(news) => {
+                    self.move_news(ctx, *news);
+                    ctx.request_repaint();
+                    None
+                }
                 Event::TextRead(id) => {
                     if let Some(id) = id {
                         self.library.text_read(id);
@@ -668,6 +941,309 @@ impl PixelPouchApp {
                 tracing::debug!(?request, "handling request");
                 self.handle_request(ctx, request);
             }
+        }
+    }
+
+    fn upkeep_news(&mut self, ctx: &egui::Context, news: News) {
+        match news {
+            News::Progress => {}
+            News::Scanned { result, asked } => self.library.scanned(result, asked),
+            News::Rebuilt(result) => {
+                let done = result.is_ok();
+                self.library.rebuilt(result);
+                if done {
+                    self.editor_target = None;
+                    self.library.read_text(
+                        self.settings.recognize_text,
+                        &self.settings.library_dir,
+                        &self.sender,
+                    );
+                }
+            }
+            News::Imported(result) => self.library.imported(result),
+            News::Gone | News::Back => self.reopen_library(ctx),
+        }
+    }
+
+    /// Opens the library again, after its folder went away or came back.
+    fn reopen_library(&mut self, ctx: &egui::Context) {
+        self.library = open_library(ctx, &mut self.settings, &self.sender);
+        self.save_unsaved();
+    }
+
+    /// Tries again to save captures that could not be saved.
+    fn save_unsaved(&mut self) {
+        if self.library.reader.is_none() {
+            return;
+        }
+        if let Some(writer) = &self.library.writer {
+            for capture in std::mem::take(&mut self.unsaved) {
+                writer.save(capture, self.settings.image_format);
+            }
+            self.capture_error = None;
+        }
+    }
+
+    /// Does what was asked for the library in the settings.
+    fn library_request(&mut self, request: LibraryRequest) {
+        let upkeep = self.library.upkeep.as_ref();
+        match request {
+            LibraryRequest::Relocate(picked) => {
+                if picked == self.settings.library_dir {
+                } else if self.library.count.is_some_and(|n| n > 0) {
+                    self.location_prompt = Some(Prompt::new(picked));
+                } else {
+                    // There is nothing to move.
+                    self.settings.library_dir = picked;
+                }
+            }
+            LibraryRequest::Rebuild => self.library.confirm_rebuild = true,
+            LibraryRequest::Rescan => {
+                if let Some(upkeep) = upkeep {
+                    upkeep.scan();
+                }
+                self.section = Section::Library;
+            }
+            LibraryRequest::Import(from) => {
+                if let Some(upkeep) = upkeep {
+                    upkeep.import(from);
+                }
+                self.section = Section::Library;
+            }
+            LibraryRequest::Cancel => {
+                if let Some(upkeep) = upkeep {
+                    upkeep.cancel();
+                }
+            }
+        }
+    }
+
+    /// The dialogs about where the library is, over any section.
+    fn location_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mover) = &self.mover {
+            mover.show(ctx);
+        }
+        self.rebuild_dialog(ctx);
+        let Some(prompt) = &self.location_prompt else {
+            return;
+        };
+        let count = usize::try_from(self.library.count.unwrap_or_default()).unwrap_or(usize::MAX);
+        let current = &self.settings.library_dir;
+        let Some(answer) = prompt.show(ctx, current, &screenshots(count)) else {
+            return;
+        };
+        self.location_prompt = None;
+        match answer {
+            Answer::Cancel => {}
+            Answer::Switch(to) => self.settings.library_dir = to,
+            Answer::Move(to) => self.move_library(to),
+        }
+    }
+
+    fn move_library(&mut self, to: PathBuf) {
+        let sender = self.sender.clone();
+        let from = self.settings.library_dir.clone();
+        tracing::info!(from = %from.display(), to = %to.display(), "moving the library");
+        // What it stored in the old index from now on would be lost.
+        self.library.text_reader = None;
+        match Mover::copy(from, to, move |news| {
+            sender.send(Event::Move(Box::new(news)));
+        }) {
+            Ok(mover) => self.mover = Some(mover),
+            Err(e) => self.move_failed(&e.into()),
+        }
+    }
+
+    /// The library stays where it is.
+    fn move_failed(&mut self, e: &Error) {
+        self.library.read_text(
+            self.settings.recognize_text,
+            &self.settings.library_dir,
+            &self.sender,
+        );
+        self.section = Section::Library;
+        if matches!(e, Error::Cancelled) {
+            self.library.notice = Some(Notice::new("The library was not moved.", false));
+        } else {
+            self.library.failed("The library was not moved", e);
+        }
+    }
+
+    fn move_news(&mut self, ctx: &egui::Context, news: MoveNews) {
+        match news {
+            MoveNews::Progress => {}
+            MoveNews::Copied(Err(e)) => {
+                self.mover = None;
+                self.move_failed(&e);
+            }
+            MoveNews::Copied(Ok(relocation)) => {
+                self.mover = None;
+                // Written before anything is removed, or a crash would leave
+                // the settings pointing at a library that is gone. Dropping
+                // `relocation` removes the copy.
+                let mut settings = self.settings.clone();
+                settings.library_dir = relocation.target().to_path_buf();
+                settings.last_library = Some(settings.library_dir.clone());
+                if let Some(store) = &self.store
+                    && let Err(e) = store.save(&settings)
+                {
+                    self.move_failed(&e);
+                    return;
+                }
+                let before = std::mem::replace(&mut self.settings, settings);
+                // Opens the new library; the old one's writer finishes first.
+                self.apply_changes(ctx);
+                if let Some(e) = self.library.error.clone()
+                    && self.library.reader.is_none()
+                {
+                    self.settings = before;
+                    self.apply_changes(ctx);
+                    self.move_failed(&Error::BadFolder(e));
+                    return;
+                }
+                let sender = self.sender.clone();
+                let finishing = Mover::finish(relocation, move |news| {
+                    sender.send(Event::Move(Box::new(news)));
+                });
+                self.section = Section::Library;
+                match finishing {
+                    Ok(mover) => self.mover = Some(mover),
+                    Err(e) => self
+                        .library
+                        .failed("The old library was not removed", &e.into()),
+                }
+            }
+            MoveNews::Finished(report) => {
+                self.mover = None;
+                if report.late > 0
+                    && let Some(upkeep) = &self.library.upkeep
+                {
+                    upkeep.scan();
+                }
+                let to = self.settings.library_dir.display();
+                self.library.notice = Some(if report.left > 0 {
+                    Notice::new(
+                        format!(
+                            "Moved the library to {to}. {} could not be removed from the old \
+                             folder.",
+                            files(report.left)
+                        ),
+                        true,
+                    )
+                } else {
+                    Notice::new(format!("Moved the library to {to}."), false)
+                });
+            }
+        }
+    }
+
+    /// Asks before rebuilding the index.
+    fn rebuild_dialog(&mut self, ctx: &egui::Context) {
+        if !self.library.confirm_rebuild {
+            return;
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("rebuild-index")).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.heading("Rebuild the index?");
+            ui.add_space(4.0);
+            ui.label(
+                "PixelPouch reads every screenshot again to make a new index. Your screenshots, \
+                 categories, tags and favourites are kept.",
+            );
+            if self.settings.recognize_text {
+                ui.label("The text in them is read again afterwards, which can take a while.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Rebuild").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            answer.get_or_insert(false);
+        }
+        if let Some(rebuild) = answer {
+            self.library.confirm_rebuild = false;
+            if rebuild && let Some(upkeep) = &self.library.upkeep {
+                upkeep.rebuild();
+                self.section = Section::Library;
+            }
+        }
+    }
+
+    /// What to show instead of a library that isn't open.
+    fn no_library_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(trouble) = self.library.trouble else {
+            return;
+        };
+        let folder = self.settings.library_dir.display().to_string();
+        let error = self.library.error.clone().unwrap_or_default();
+        let mut reopen = false;
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.heading(if trouble == Trouble::Unavailable {
+                "The library isn't available"
+            } else {
+                "The library could not be opened"
+            });
+            ui.add_space(4.0);
+            ui.monospace(&folder);
+            ui.add_space(4.0);
+            match trouble {
+                Trouble::Unavailable => {
+                    ui.label(
+                        "This folder is missing or empty. If it is on a drive or network that \
+                         isn't connected, connect it: the library opens by itself.",
+                    );
+                }
+                Trouble::BrokenIndex => {
+                    ui.colored_label(ui.visuals().error_fg_color, &error);
+                    ui.label(
+                        "Its index can be made anew from the files. Your screenshots, \
+                         categories, tags and favourites are kept.",
+                    );
+                }
+                Trouble::Other => {
+                    ui.colored_label(ui.visuals().error_fg_color, &error);
+                }
+            }
+            if !self.unsaved.is_empty() {
+                ui.label(format!(
+                    "{} waiting to be saved when it opens. Don't quit PixelPouch before then.",
+                    screenshots(self.unsaved.len())
+                ));
+            }
+            ui.add_space(12.0);
+            if ui.button("Try again").clicked() {
+                reopen = true;
+            }
+            if trouble == Trouble::BrokenIndex && ui.button("Make a new index").clicked() {
+                // Nothing else has it open, as it can't be opened.
+                match Library::set_index_aside(&self.settings.library_dir) {
+                    Ok(()) => reopen = true,
+                    Err(e) => self.library.error = Some(e.to_string()),
+                }
+            }
+            if trouble == Trouble::Unavailable
+                && ui
+                    .button("Start an empty library there")
+                    .on_hover_text("For when the old one is gone for good.")
+                    .clicked()
+            {
+                self.settings.last_library = None;
+                reopen = true;
+            }
+            if ui.button("Use another folder…").clicked() {
+                self.section = Section::Settings;
+            }
+        });
+        if reopen {
+            self.reopen_library(ui.ctx());
         }
     }
 
@@ -1034,6 +1610,9 @@ impl PixelPouchApp {
         saved: Result<Screenshot, String>,
     ) -> bool {
         let failed = if let Err(e) = &saved {
+            if self.unsaved.len() < MAX_UNSAVED {
+                self.unsaved.push(capture.clone());
+            }
             self.capture_error = Some(format!(
                 "The capture could not be saved to the library: {e}"
             ));
@@ -1054,11 +1633,8 @@ impl PixelPouchApp {
         if self.settings.library_dir != self.saved.library_dir {
             tracing::info!(library = %self.settings.library_dir.display(), "library location changed");
             // Saves still queued for the old library finish first.
-            self.library = LibraryState::open(ctx, &self.settings.library_dir, &self.sender);
-        }
-        if self.settings.library_dir != self.saved.library_dir
-            || self.settings.recognize_text != self.saved.recognize_text
-        {
+            self.reopen_library(ctx);
+        } else if self.settings.recognize_text != self.saved.recognize_text {
             self.library.read_text(
                 self.settings.recognize_text,
                 &self.settings.library_dir,
@@ -1114,25 +1690,43 @@ impl PixelPouchApp {
         ui.add_space(4.0);
     }
 
-    fn library_ui(&mut self, ui: &mut egui::Ui) {
-        self.library.update_search(ui.ctx());
-        // The viewer gets the whole page; the rest is the grid's header.
-        if self.library.viewer.is_none() {
-            self.library_header(ui);
-        }
+    /// What went wrong with a capture, and what isn't saved yet.
+    fn unsaved_ui(&mut self, ui: &mut egui::Ui) {
         if let Some(err) = &self.capture_error {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 format!("Capture failed: {err}"),
             );
         }
-        if let Some(err) = &self.library.error {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("The library could not be opened: {err}"),
-            );
+        if !self.unsaved.is_empty() && self.library.reader.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} could not be saved and will be lost if you quit.",
+                    screenshots(self.unsaved.len())
+                ));
+                if ui.button("Try again").clicked() {
+                    self.save_unsaved();
+                }
+            });
         }
-        let keys = self.library.pending_delete.is_none() && !self.library.label_ui.is_open();
+    }
+
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
+        self.library.update_search(ui.ctx());
+        // The viewer gets the whole page; the rest is the grid's header.
+        if self.library.viewer.is_none() {
+            self.library_header(ui);
+        }
+        self.unsaved_ui(ui);
+        if self.library.reader.is_none() {
+            self.no_library_ui(ui);
+            return;
+        }
+        if let Some(err) = &self.library.error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        let keys =
+            !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
         let view = &mut self.settings.library;
         let LibraryState {
             reader: Some(reader),
@@ -1177,9 +1771,6 @@ impl PixelPouchApp {
         });
         thumbs.begin_frame();
         let command = if let Some(open) = viewer {
-            if notice.is_some() {
-                ui.horizontal(|ui| show_notice(ui, notice));
-            }
             let browse = Browse {
                 grid,
                 library: reader,
@@ -1197,7 +1788,7 @@ impl PixelPouchApp {
             }
         } else {
             let counts = (grid.len(reader), grid.selected_count());
-            grid_toolbar(ui, view, favourites_only, search, counts, notice);
+            grid_toolbar(ui, view, favourites_only, search, counts);
             ui.add_space(4.0);
             #[allow(clippy::cast_precision_loss)]
             let cell = view.thumbnail_size() as f32;
@@ -1213,6 +1804,11 @@ impl PixelPouchApp {
         .or(command)
         .or_else(|| label_ui.dialogs(ui.ctx(), labels, reader));
         thumbs.end_frame();
+        let command = if show_notice(ui.ctx(), notice) {
+            Some(Command::UndoDelete)
+        } else {
+            command
+        };
         if let Some(command) = command {
             self.run_library_command(ui.ctx(), command);
         }
@@ -1252,6 +1848,11 @@ impl PixelPouchApp {
                 settings_ui::text_progress(ui, progress);
             }
         });
+        if let Some(activity) = self.library.activity()
+            && settings_ui::library_progress(ui, activity)
+        {
+            self.library_request(LibraryRequest::Cancel);
+        }
         if let Some(last) = &self.last_capture {
             let (w, h) = last.capture.image.dimensions();
             let source = match (
@@ -1327,19 +1928,21 @@ impl PixelPouchApp {
             Command::Reveal(items) => {
                 library_actions::reveal(items.iter().map(|s| reader.file_path(s)).collect());
             }
-            Command::Delete(items) => self.library.pending_delete = Some(items),
+            Command::Delete(items) => {
+                self.library.pending_delete = Some(PendingDelete {
+                    items,
+                    no_trash: None,
+                });
+            }
+            Command::UndoDelete => self.undo_delete(),
             Command::Favourite(items, star) => {
                 let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
                 if let Some(reader) = &mut self.library.reader {
-                    match reader.set_favourites(&ids, star) {
-                        Ok(()) => self.library.grid.reset(),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not change favourites");
-                            self.library.notice = Some(Notice::new(
-                                format!("Could not change favourites: {e}"),
-                                true,
-                            ));
-                        }
+                    let result = reader.set_favourites(&ids, star);
+                    // Also if only a sidecar could not be written.
+                    self.library.grid.reset();
+                    if let Err(e) = result {
+                        self.library.failed("Could not change favourites", &e);
                     }
                 }
             }
@@ -1477,21 +2080,35 @@ impl PixelPouchApp {
 
     /// Asks before deleting, and deletes.
     fn delete_dialog(&mut self, ctx: &egui::Context) {
-        let Some(items) = &self.library.pending_delete else {
+        let Some(pending) = &self.library.pending_delete else {
             return;
         };
-        let n = items.len();
+        let n = pending.items.len();
         let mut confirmed = false;
         let mut cancelled = false;
         let modal = egui::Modal::new(egui::Id::unique("delete-screenshots")).show(ctx, |ui| {
             ui.set_max_width(380.0);
-            ui.heading(if n == 1 {
-                "Delete this screenshot?".to_owned()
+            let for_good = if pending.no_trash.is_some() {
+                " for good"
             } else {
-                format!("Delete {n} screenshots?")
+                ""
+            };
+            ui.heading(if n == 1 {
+                format!("Delete this screenshot{for_good}?")
+            } else {
+                format!("Delete {n} screenshots{for_good}?")
             });
             ui.add_space(4.0);
-            ui.label("The files are deleted from the library folder. This can't be undone.");
+            if let Some(why) = &pending.no_trash {
+                ui.label(format!(
+                    "It wasn't possible to move to the {TRASH}: {why}. Deleting for good can't \
+                     be undone."
+                ));
+            } else if n == 1 {
+                ui.label(format!("The file goes to the {TRASH}."));
+            } else {
+                ui.label(format!("The files go to the {TRASH}."));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Delete").clicked() {
@@ -1501,7 +2118,10 @@ impl PixelPouchApp {
                     cancelled = true;
                 }
             });
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            // Not for what can't be undone.
+            if pending.no_trash.is_none()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
                 confirmed = true;
             }
         });
@@ -1509,15 +2129,17 @@ impl PixelPouchApp {
             cancelled = true;
         }
         if confirmed {
-            let items = self.library.pending_delete.take().unwrap_or_default();
-            self.delete_screenshots(&items);
+            if let Some(pending) = self.library.pending_delete.take() {
+                self.delete_screenshots(pending);
+            }
         } else if cancelled {
             self.library.pending_delete = None;
         }
     }
 
-    fn delete_screenshots(&mut self, items: &[Screenshot]) {
-        let Some(reader) = &self.library.reader else {
+    fn delete_screenshots(&mut self, pending: PendingDelete) {
+        let PendingDelete { items, no_trash } = pending;
+        let Some(reader) = &mut self.library.reader else {
             return;
         };
         // The selection moves to what takes the first one's place.
@@ -1527,11 +2149,35 @@ impl PixelPouchApp {
             .min();
         let mut gone = Vec::new();
         let mut errors = Vec::new();
-        for s in items {
-            match reader.delete(s.id) {
-                Ok(()) => gone.push(s.id),
+        if no_trash.is_some() {
+            for s in &items {
+                match reader.delete(s.id) {
+                    Ok(()) => gone.push(s.id),
+                    Err(e) => {
+                        tracing::warn!(error = %e, id = s.id, "could not delete");
+                        errors.push(e.to_string());
+                    }
+                }
+            }
+        } else {
+            let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
+            match reader.trash(&ids, &move_to_trash) {
+                Ok(deleted) => {
+                    gone.clone_from(&deleted.ids);
+                    if !deleted.failed.is_empty() {
+                        // Ask again, about those that are left.
+                        self.library.pending_delete = Some(PendingDelete {
+                            items: items
+                                .into_iter()
+                                .filter(|s| deleted.failed.contains(&s.id))
+                                .collect(),
+                            no_trash: Some(deleted.error.clone().unwrap_or_default()),
+                        });
+                    }
+                    self.library.deleted = Some(deleted).filter(Deleted::can_undo);
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, id = s.id, "could not delete");
+                    tracing::warn!(error = %e, "could not delete");
                     errors.push(e.to_string());
                 }
             }
@@ -1548,14 +2194,39 @@ impl PixelPouchApp {
                 grid.select_only(id);
             }
         }
-        self.library.notice = Some(if let Some(first) = errors.first() {
-            Notice::new(
+        if let Some(first) = errors.first() {
+            self.library.notice = Some(Notice::new(
                 format!("Could not delete {}: {first}", screenshots(errors.len())),
                 true,
-            )
-        } else {
-            Notice::new(format!("Deleted {}.", screenshots(gone.len())), false)
-        });
+            ));
+        } else if !gone.is_empty() {
+            let text = format!("Deleted {}.", screenshots(gone.len()));
+            self.library.notice = Some(Notice {
+                undo: no_trash.is_none() && self.library.deleted.is_some(),
+                ..Notice::new(text, false)
+            });
+        }
+    }
+
+    /// Brings back what was deleted last.
+    fn undo_delete(&mut self) {
+        let state = &mut self.library;
+        let (Some(deleted), Some(reader)) = (state.deleted.take(), &mut state.reader) else {
+            return;
+        };
+        let (ids, result) = reader.undo_delete(deleted);
+        state.read_text_of(&ids);
+        state.refresh();
+        state.grid.select(&ids);
+        match result {
+            Ok(()) => {
+                state.notice = Some(Notice::new(
+                    format!("Brought back {}.", screenshots(ids.len())),
+                    false,
+                ));
+            }
+            Err(e) => state.failed("Could not bring everything back", &e),
+        }
     }
 
     fn editor_ui(&self, ui: &mut egui::Ui) {
@@ -1588,8 +2259,14 @@ impl PixelPouchApp {
             tray_error: self.tray_error.as_deref(),
             autostart_error: self.autostart_error.as_deref(),
             text_reader: self.library.text_reader.as_ref().map(TextReader::status),
+            library: LibraryStatus {
+                open: self.library.reader.is_some(),
+                activity: self.library.activity(),
+            },
         };
-        settings_ui::show(ui, &mut self.settings, &status);
+        if let Some(request) = settings_ui::show(ui, &mut self.settings, &status) {
+            self.library_request(request);
+        }
     }
 }
 
@@ -1633,6 +2310,7 @@ impl eframe::App for PixelPouchApp {
             }
         });
 
+        self.location_dialogs(ui.ctx());
         self.apply_changes(ui.ctx());
     }
 }

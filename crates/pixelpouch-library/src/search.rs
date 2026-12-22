@@ -450,7 +450,8 @@ impl Library {
     pub fn set_annotation_text(&self, id: i64, text: Option<&str>) -> Result<()> {
         // Fails if there is no such screenshot.
         self.get(id)?;
-        Self::set_text(&self.conn, "annotations", id, text)
+        Self::set_text(&self.conn, "annotations", id, text)?;
+        self.write_sidecars(&[id])
     }
 
     pub(crate) fn set_text(

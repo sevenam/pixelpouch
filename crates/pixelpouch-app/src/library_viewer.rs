@@ -112,6 +112,11 @@ impl Loader {
         }
     }
 
+    /// Forgets what was decoded, for when files changed.
+    pub fn reset(&mut self) {
+        self.slots.clear();
+    }
+
     /// Asks for these screenshots, most wanted first, and forgets the
     /// decoded images of any others.
     pub fn want(&mut self, library: &Library, items: &[&Screenshot]) {
@@ -661,6 +666,9 @@ impl Viewer {
         if pressed(Key::I) {
             *show_details = !*show_details;
         }
+        if ui.input_mut(|i| i.consume_shortcut(&library_actions::UNDO)) {
+            input.action = Some(ViewerAction::Command(Command::UndoDelete));
+        }
         let current = || vec![self.current.clone()];
         if library_actions::copy_requested(ui) {
             input.action = Some(ViewerAction::Command(Command::Copy(current())));
@@ -923,6 +931,7 @@ fn details(
                     pixelpouch_library::CaptureMode::Region => "Region",
                     pixelpouch_library::CaptureMode::Window => "Window",
                     pixelpouch_library::CaptureMode::FullScreen => "Full screen",
+                    pixelpouch_library::CaptureMode::Imported => "Imported image",
                 },
             );
             row(ui, "Favourite", if s.favourite { "Yes" } else { "No" });

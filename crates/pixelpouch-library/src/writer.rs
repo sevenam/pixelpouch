@@ -49,7 +49,8 @@ impl Writer {
     /// writer's thread after each save.
     ///
     /// The library is opened on that thread; if it can't be, every save
-    /// reports why (and tries to open it again first).
+    /// reports why (and tries to open it again first). It must have been
+    /// opened once before, as the writer doesn't make a new one.
     pub fn spawn(
         root: impl Into<PathBuf>,
         on_done: impl Fn(SaveResult) + Send + 'static,
@@ -105,7 +106,7 @@ fn run(root: &Path, rx: &mpsc::Receiver<Job>, on_done: &dyn Fn(SaveResult)) {
     for job in rx {
         let result = match &mut library {
             Some(library) => Ok(&*library),
-            slot @ None => Library::open(root).map(|l| &*slot.insert(l)),
+            slot @ None => Library::open_existing(root).map(|l| &*slot.insert(l)),
         }
         .and_then(|library: &Library| library.save(&job.capture, job.format));
         let elapsed = job.queued.elapsed();

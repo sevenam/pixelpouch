@@ -51,6 +51,16 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 `app:`, `tag:` and `category:` take the one with exactly that name or, if there is none, those with a word starting with it.
 
+### The library folder
+
+Screenshots are ordinary image files in the library folder (**Settings › Library**), so you can work with them outside PixelPouch too. PNG, JPEG and WebP images that are added, renamed, changed or removed there show up in the library by themselves; on network drives that don't report changes, use **Rescan**.
+
+- **Moving:** pick another folder under **Change folder…** to move the library there, or to switch to one without moving anything. The originals are removed only after everything was copied and checked, so a move that fails or is cancelled leaves the library as it was.
+- **Importing:** **Import folder…** copies the images in a folder into the library and leaves out those it has already.
+- **Deleting** moves files to the trash or Recycle Bin. **Undo** (`Ctrl+Z`) brings back what was deleted last.
+- **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
+- **Backups:** each image has a `.json` file next to it with its tags, category and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
+
 ### Wayland
 
 Wayland doesn't let apps read the screen or see other windows, so in a Wayland session (detected from `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`) PixelPouch goes through the [desktop portal](https://flatpak.github.io/xdg-desktop-portal/). This needs `xdg-desktop-portal` with a backend for your desktop (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, …), which GNOME and KDE Plasma install by default.
