@@ -53,13 +53,17 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 ### Editing
 
-**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. The colour, line width and arrowheads (filled or open, at one end or both) apply to the selection and to what is drawn next. Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer and copied images show the annotations.
+**Edit** in the viewer (`E`), or **Open in editor** in the library's context menu, opens a screenshot in the editor. Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), highlights, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next.
+
+Pixelating hides what is under it in thumbnails and copies, but the original file still shows it. For passwords and the like use a filled box: large or simple text can sometimes be guessed from the squares.
+
+Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails, the viewer and copied images show the annotations.
 
 | | |
 | --- | --- |
 | Click, `Shift`+click, drag over an empty area | Select one, add or remove one, select all in an area |
 | Drag; drag a handle | Move; resize |
-| `Shift` while drawing an arrow or dragging an end | Keep it to steps of 45° |
+| `Shift` while drawing or resizing | Keep an arrow to steps of 45°, make a box square or an ellipse round |
 | Arrow keys, with `Shift` | Move by 1 or 10 pixels |
 | `Ctrl+D`, `Delete`, `Ctrl+A` | Duplicate, delete, select all |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |

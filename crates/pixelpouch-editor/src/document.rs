@@ -13,6 +13,10 @@
 //! An arrow may also have `"head": "open"`, and `"double": true` for a head at
 //! both ends.
 //!
+//! A box may have `"fill"`, a colour, `"corner"`, how round its corners are, and
+//! `"outline": false`. An `ellipse` is the same, without corners. `pixelate`
+//! has a `"rect"` and a `"block"`, the size of its squares, and no colour.
+//!
 //! Objects are listed from the back to the front. What this build doesn't
 //! know, such as a type or a key from a newer one, is kept as it is. A
 //! change that older builds must not touch gets a new [`VERSION`]; they then
@@ -20,6 +24,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
 use crate::render;
 
@@ -30,6 +35,10 @@ pub const VERSION: u64 = 1;
 const MAX_COORDINATE: f32 = 1e6;
 /// Line widths beyond this too.
 const MAX_WIDTH: f32 = 1e4;
+
+/// How large the squares of [`Shape::Pixelate`] can be. Smaller ones would
+/// hide too little.
+pub const BLOCKS: std::ops::RangeInclusive<f32> = 8.0..=64.0;
 
 /// Why annotations could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +143,29 @@ pub struct Ends {
     pub double: bool,
 }
 
+/// What a box looks like, besides its [`Style`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// It is an ellipse, not a rectangle.
+    pub ellipse: bool,
+    /// It has a line around it. One without is only filled.
+    pub outline: bool,
+    pub fill: Option<Color>,
+    /// The radius of a rectangle's corners.
+    pub corner: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            ellipse: false,
+            outline: true,
+            fill: None,
+            corner: 0.0,
+        }
+    }
+}
+
 /// What an object is, and where.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -143,8 +175,15 @@ pub enum Shape {
         to: Point,
         ends: Ends,
     },
-    /// The outline of a rectangle; the line is centred on `rect`.
-    Box { rect: Rect },
+    /// A rectangle or ellipse; the line around it is centred on `rect`.
+    Box { rect: Rect, look: Look },
+    /// Hides what is under it: that part of the screenshot in coarse
+    /// squares, without the annotations below it. It has no [`Style`].
+    Pixelate {
+        rect: Rect,
+        /// The side of a square.
+        block: f32,
+    },
     /// Something from a newer build. It is kept, but not drawn, and can't
     /// be selected.
     Unknown,
@@ -177,13 +216,14 @@ impl Object {
                 let reach = render::arrow_reach(self.style.width, *ends);
                 Some(Rect::from_corners(*from, *to).expand(reach))
             }
-            Shape::Box { rect } => Some(render::outline(rect, self.style.width).0),
+            Shape::Box { rect, look } => Some(Frame::new(rect, self.style.width, look).outer.rect),
+            Shape::Pixelate { rect, .. } => Some(*rect),
             Shape::Unknown => None,
         }
     }
 
     /// Whether anything of it may be drawn in `area`. Errs on the side of
-    /// yes, but not for the inside of a box.
+    /// yes, but not for the inside of a box that isn't filled.
     #[must_use]
     pub fn may_draw_in(&self, area: &Rect) -> bool {
         // Smooth edges reach into the next pixel.
@@ -192,11 +232,7 @@ impl Object {
             Shape::Arrow { from, to, ends } => area
                 .expand(render::arrow_reach(self.style.width, *ends))
                 .meets_segment(*from, *to),
-            Shape::Box { rect } => {
-                let (outer, inner) = render::outline(rect, self.style.width);
-                outer.meets(&area) && !inner.contains_rect(&area)
-            }
-            Shape::Unknown => false,
+            _ => self.meets(&area),
         }
     }
 
@@ -207,16 +243,19 @@ impl Object {
             Shape::Arrow { from, to, .. } => area
                 .expand(self.style.width / 2.0)
                 .meets_segment(*from, *to),
-            Shape::Box { rect } => {
-                let (outer, inner) = render::outline(rect, self.style.width);
-                outer.meets(area) && !inner.contains_rect(area)
+            Shape::Box { rect, look } => {
+                let frame = Frame::new(rect, self.style.width, look);
+                let hollow = look.fill.is_none() && frame.inner.contains_rect(area);
+                frame.outer.meets(area) && !hollow
             }
+            Shape::Pixelate { rect, .. } => rect.meets(area),
             Shape::Unknown => false,
         }
     }
 
     /// Whether a click at `p` is on it, or no more than `reach` beside it.
-    /// Only the outline of a box counts, so what is in it can be clicked.
+    /// Only the outline of a box counts if it isn't filled, so what is in it
+    /// can be clicked.
     #[must_use]
     pub fn is_at(&self, p: Point, reach: f32) -> bool {
         match &self.shape {
@@ -224,11 +263,12 @@ impl Object {
                 p.distance_to_segment(*from, *to) <= self.style.width / 2.0 + reach
                     || render::in_arrow_head(p, *from, *to, self.style.width, *ends)
             }
-            Shape::Box { rect } => {
-                let (outer, inner) = render::outline(rect, self.style.width);
-                let inner = inner.expand(-reach);
-                outer.expand(reach).contains(p) && !inner.contains(p)
+            Shape::Box { rect, look } => {
+                let frame = Frame::new(rect, self.style.width, look);
+                let hollow = look.fill.is_none() && frame.inner.expand(-reach).contains(p);
+                frame.outer.expand(reach).contains(p) && !hollow
             }
+            Shape::Pixelate { rect, .. } => rect.expand(reach).contains(p),
             Shape::Unknown => false,
         }
     }
@@ -239,7 +279,7 @@ impl Object {
                 *from = *from + by;
                 *to = *to + by;
             }
-            Shape::Box { rect } => *rect = rect.translate(by),
+            Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => *rect = rect.translate(by),
             Shape::Unknown => {}
         }
     }
@@ -261,12 +301,24 @@ impl Object {
                     set("double", json!(true));
                 }
             }
-            Shape::Box { rect } => {
-                set("type", json!("box"));
-                set(
-                    "rect",
-                    numbers(&[rect.min.x, rect.min.y, rect.width(), rect.height()]),
-                );
+            Shape::Box { rect, look } => {
+                set("type", json!(if look.ellipse { "ellipse" } else { "box" }));
+                set("rect", rect_numbers(rect));
+                if let Some(fill) = look.fill {
+                    set("fill", json!(fill.to_hex()));
+                }
+                if look.corner > 0.0 {
+                    set("corner", number(look.corner));
+                }
+                if !look.outline {
+                    set("outline", json!(false));
+                }
+            }
+            Shape::Pixelate { rect, block } => {
+                set("type", json!("pixelate"));
+                set("rect", rect_numbers(rect));
+                set("block", number(*block));
+                return Value::Object(map);
             }
             Shape::Unknown => return Value::Object(map),
         }
@@ -315,13 +367,25 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
             };
             (shape, &["from", "to", "head", "double"])
         }
-        "box" => {
-            let [x, y, w, h] = read_numbers(map.get("rect")?)?;
-            let min = Point::new(x, y);
-            let shape = Shape::Box {
-                rect: Rect::from_corners(min, min + Point::new(w, h)),
+        kind @ ("box" | "ellipse") => {
+            let look = Look {
+                ellipse: kind == "ellipse",
+                outline: map.get("outline").map_or(Some(true), Value::as_bool)?,
+                fill: match map.get("fill") {
+                    Some(fill) => Some(Color::from_hex(fill.as_str()?)?),
+                    None => None,
+                },
+                corner: map.get("corner").map_or(Some(0.0), read_number)?.max(0.0),
             };
-            (shape, &["rect"])
+            let rect = read_rect(map)?;
+            let shape = Shape::Box { rect, look };
+            (shape, &["rect", "fill", "corner", "outline"])
+        }
+        "pixelate" => {
+            let block = read_number(map.get("block")?).filter(|b| BLOCKS.contains(b))?;
+            let rect = read_rect(map)?;
+            let shape = Shape::Pixelate { rect, block };
+            return Some((shape, Style::for_size(1, 1), &["rect", "block"]));
         }
         _ => return None,
     };
@@ -344,6 +408,16 @@ fn number(n: f32) -> Value {
 
 fn numbers(all: &[f32]) -> Value {
     all.iter().copied().map(number).collect()
+}
+
+fn rect_numbers(rect: &Rect) -> Value {
+    numbers(&[rect.min.x, rect.min.y, rect.width(), rect.height()])
+}
+
+fn read_rect(map: &Map<String, Value>) -> Option<Rect> {
+    let [x, y, w, h] = read_numbers(map.get("rect")?)?;
+    let min = Point::new(x, y);
+    Some(Rect::from_corners(min, min + Point::new(w, h)))
 }
 
 fn read_number(value: &Value) -> Option<f32> {
@@ -431,6 +505,7 @@ mod tests {
         Object::new(
             Shape::Box {
                 rect: Rect::from_corners(min, min + Point::new(w, h)),
+                look: Look::default(),
             },
             style(),
         )
@@ -488,10 +563,42 @@ mod tests {
     }
 
     #[test]
+    fn looks_and_pixelated_areas_are_saved() {
+        let json = json!({"version": 1, "objects": [
+            {"type": "box", "rect": [1, 2, 30, 40], "color": "#e5343d", "width": 4,
+             "fill": "#ffe10066", "corner": 8, "outline": false},
+            {"type": "ellipse", "rect": [1, 2, 30, 40], "color": "#e5343d", "width": 4},
+            {"type": "pixelate", "rect": [1, 2, 30, 40], "block": 16},
+            {"type": "pixelate", "rect": [1, 2, 30, 40], "block": 0},
+        ]});
+        let doc = Document::from_json(json.clone()).expect("read");
+        let Shape::Box { look, .. } = doc.objects[0].shape else {
+            panic!("not a box");
+        };
+        assert!(!look.outline && !look.ellipse && look.fill.is_some());
+        assert!(matches!(doc.objects[1].shape, Shape::Box { look, .. } if look.ellipse));
+        assert!(matches!(doc.objects[2].shape, Shape::Pixelate { .. }));
+        assert_eq!(doc.objects[3].shape, Shape::Unknown);
+        assert_eq!(doc.to_json(), json);
+    }
+
+    #[test]
+    fn a_filled_box_is_hit_inside() {
+        let mut b = boxed(10.0, 10.0, 100.0, 50.0);
+        let middle = Point::new(60.0, 35.0);
+        let within = Rect::from_corners(middle, Point::new(70.0, 40.0));
+        assert!(!b.is_at(middle, 4.0) && !b.meets(&within) && !b.may_draw_in(&within));
+        if let Shape::Box { look, .. } = &mut b.shape {
+            look.fill = Some(style().color);
+        }
+        assert!(b.is_at(middle, 4.0) && b.meets(&within) && b.may_draw_in(&within));
+    }
+
+    #[test]
     fn what_a_newer_build_wrote_is_kept() {
         let json = json!({"version": 1, "crop": [0, 0, 5, 5], "objects": [
             {"type": "star", "points": 5},
-            {"type": "box", "rect": [1, 2, 3, 4], "color": "#e5343d", "width": 4, "fill": "#fff"},
+            {"type": "box", "rect": [1, 2, 3, 4], "color": "#e5343d", "width": 4, "shadow": 3},
             {"type": "arrow", "from": "somewhere", "to": [1, 2], "color": "#e5343d", "width": 4},
         ]});
         let doc = Document::from_json(json.clone()).expect("read");

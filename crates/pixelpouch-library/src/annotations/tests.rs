@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
-use pixelpouch_editor::{Object, Point, Rect, Shape, Style};
+use pixelpouch_editor::{Look, Object, Point, Rect, Shape, Style};
 
 use super::*;
 use crate::thumbs::{ThumbRequest, read_image, render_source};
@@ -30,9 +30,13 @@ fn library() -> (tempfile::TempDir, Library, Screenshot) {
 fn document() -> Document {
     let rect = Rect::from_corners(Point::new(10.0, 10.0), Point::new(50.0, 30.0));
     let mut document = Document::default();
-    document
-        .objects
-        .push(Object::new(Shape::Box { rect }, Style::for_size(60, 40)));
+    document.objects.push(Object::new(
+        Shape::Box {
+            rect,
+            look: Look::default(),
+        },
+        Style::for_size(60, 40),
+    ));
     document
 }
 

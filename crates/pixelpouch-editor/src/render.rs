@@ -9,28 +9,12 @@ use image::RgbaImage;
 use rayon::prelude::*;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Transform};
 
-use crate::document::{Color, Ends, Head, Object, Shape};
+use crate::document::{Color, Ends, Head, Object, Shape, Style};
+use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
 
 /// Side of a tile, in pixels.
 pub const TILE: u32 = 256;
-
-/// The outer and inner edge of a box's line. The line covers whole pixels
-/// where `rect` and `width` are whole numbers, so it is sharp.
-pub(crate) fn outline(rect: &Rect, width: f32) -> (Rect, Rect) {
-    let before = (width / 2.0).floor();
-    let after = width - before;
-    let by = |d: f32| Point::new(d, d);
-    let outer = Rect {
-        min: rect.min - by(before),
-        max: rect.max + by(after),
-    };
-    let inner = Rect {
-        min: rect.min + by(after),
-        max: rect.max - by(before),
-    };
-    (outer, inner)
-}
 
 /// How long an arrow's head is, and how far it reaches to each side. An open
 /// one is wider, or its lines would run into that of the arrow.
@@ -160,21 +144,23 @@ fn push_polygon(path: &mut PathBuilder, corners: &[Point]) {
     path.close();
 }
 
-fn push_rect(path: &mut PathBuilder, r: &Rect) {
-    path.move_to(r.min.x, r.min.y);
-    path.line_to(r.max.x, r.min.y);
-    path.line_to(r.max.x, r.max.y);
-    path.line_to(r.min.x, r.max.y);
-    path.close();
+/// Something to do to the pixels of a tile.
+enum Layer {
+    /// Fill an area with a colour.
+    Fill(Path, FillRule, Color),
+    /// Show the screenshot in squares of this size, in this area.
+    Pixelate(Rect, f32),
 }
 
-/// The area an object fills, and by which rule.
-fn path(object: &Object) -> Option<(Path, FillRule)> {
+/// What it takes to draw an object, in order.
+fn layers(object: &Object) -> Vec<Layer> {
     let mut path = PathBuilder::new();
-    let width = object.style.width;
-    let rule = match &object.shape {
+    let Style { color, width } = object.style;
+    match &object.shape {
         Shape::Arrow { from, to, ends } => {
-            let arrow = Arrow::new(*from, *to, width, *ends)?;
+            let Some(arrow) = Arrow::new(*from, *to, width, *ends) else {
+                return Vec::new();
+            };
             // All one path, whose parts go around the same way, so that a
             // see-through arrow isn't darker where they overlap.
             push_polygon(&mut path, &arrow.line(*ends));
@@ -186,19 +172,89 @@ fn path(object: &Object) -> Option<(Path, FillRule)> {
                     }
                 }
             }
-            FillRule::Winding
+            let path = path.finish();
+            path.map(|path| Layer::Fill(path, FillRule::Winding, color))
+                .into_iter()
+                .collect()
         }
-        Shape::Box { rect } => {
-            let (outer, inner) = outline(rect, width);
-            push_rect(&mut path, &outer);
-            if inner.width() > 0.0 && inner.height() > 0.0 {
-                push_rect(&mut path, &inner);
+        Shape::Box { rect, look } => {
+            let frame = Frame::new(rect, width, look);
+            let fill = look.fill.and_then(|color| {
+                let mut path = PathBuilder::new();
+                frame.middle.push(&mut path);
+                Some(Layer::Fill(path.finish()?, FillRule::Winding, color))
+            });
+            let line = look.outline.then(|| {
+                frame.outer.push(&mut path);
+                if !frame.inner.is_empty() {
+                    frame.inner.push(&mut path);
+                }
+                Some(Layer::Fill(path.finish()?, FillRule::EvenOdd, color))
+            });
+            fill.into_iter().chain(line.flatten()).collect()
+        }
+        Shape::Pixelate { rect, block } => vec![Layer::Pixelate(*rect, *block)],
+        Shape::Unknown => Vec::new(),
+    }
+}
+
+/// Replaces what is in `area` of a tile by `base` in squares of `block`
+/// pixels, each the mean of what is there. The squares are the same wherever
+/// `area` starts, so they don't flicker while it is moved.
+fn pixelate(base: &RgbaImage, tile: Tile, area: &Rect, block: f32, out: &mut [u8]) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pixel =
+        |n: f32, start: u32, size: u32| (n.round().max(0.0) as u32).clamp(start, start + size);
+    let (left, right) = (
+        pixel(area.min.x, tile.x, tile.width),
+        pixel(area.max.x, tile.x, tile.width),
+    );
+    let (top, bottom) = (
+        pixel(area.min.y, tile.y, tile.height),
+        pixel(area.max.y, tile.y, tile.height),
+    );
+    let block = pixel(block, 1, u32::MAX - 1);
+    if left == right || top == bottom {
+        return;
+    }
+    let row = tile.width as usize * 4;
+    for by in top / block..bottom.div_ceil(block) {
+        for bx in left / block..right.div_ceil(block) {
+            let mean = mean(base, bx * block, by * block, block);
+            let from = (left.max(bx * block) - tile.x) as usize * 4;
+            let to = (right.min((bx + 1) * block) - tile.x) as usize * 4;
+            for y in top.max(by * block)..bottom.min((by + 1) * block) {
+                let start = (y - tile.y) as usize * row;
+                for p in out[start + from..start + to].as_chunks_mut().0 {
+                    *p = mean;
+                }
             }
-            FillRule::EvenOdd
         }
-        Shape::Unknown => return None,
-    };
-    path.finish().map(|path| (path, rule))
+    }
+}
+
+/// The mean of a square of an image, premultiplied.
+fn mean(image: &RgbaImage, x: u32, y: u32, side: u32) -> [u8; 4] {
+    let right = (x + side).min(image.width()) as usize * 4;
+    let stride = image.width() as usize * 4;
+    let mut sum = [0_u64; 4];
+    let mut count = 0;
+    for y in y..(y + side).min(image.height()) {
+        let start = y as usize * stride;
+        for p in image.as_raw()[start + x as usize * 4..start + right]
+            .as_chunks::<4>()
+            .0
+        {
+            let alpha = u64::from(p[3]);
+            for (sum, c) in sum.iter_mut().zip([p[0], p[1], p[2], u8::MAX]) {
+                *sum += u64::from(c) * alpha;
+            }
+            count += 1;
+        }
+    }
+    let whole = (count * u64::from(u8::MAX)).max(1);
+    #[allow(clippy::cast_possible_truncation)] // the mean of bytes
+    sum.map(|s| ((s + whole / 2) / whole) as u8)
 }
 
 /// How an image is divided into tiles, numbered row by row.
@@ -312,8 +368,7 @@ pub fn changed<'a>(before: &'a [Object], after: &'a [Object]) -> Vec<&'a Object>
 
 struct Part<'a> {
     object: &'a Object,
-    path: Path,
-    rule: FillRule,
+    layers: Vec<Layer>,
 }
 
 /// Objects ready to be drawn.
@@ -334,7 +389,10 @@ impl<'a> Scene<'a> {
     pub fn new(objects: &'a [Object]) -> Self {
         let parts = objects
             .iter()
-            .filter_map(|object| path(object).map(|(path, rule)| Part { object, path, rule }))
+            .map(|object| Part {
+                object,
+                layers: layers(object),
+            })
             .collect();
         Self { parts }
     }
@@ -344,17 +402,18 @@ impl<'a> Scene<'a> {
     pub fn draw(&self, base: &RgbaImage, tile: Tile, out: &mut [u8]) {
         copy_premultiplied(base, tile, out);
         let area = tile.rect();
-        let Some(mut pixels) = PixmapMut::from_bytes(out, tile.width, tile.height) else {
-            debug_assert!(false, "a tile has pixels, and `out` has its size");
-            return;
-        };
         let place = Transform::from_translate(-area.min.x, -area.min.y);
-        for part in &self.parts {
-            if part.object.may_draw_in(&area) {
-                let Color { r, g, b, a } = part.object.style.color;
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(r, g, b, a);
-                pixels.fill_path(&part.path, &paint, part.rule, place, None);
+        let parts = self.parts.iter().filter(|p| p.object.may_draw_in(&area));
+        for layer in parts.flat_map(|p| &p.layers) {
+            match layer {
+                Layer::Fill(path, rule, Color { r, g, b, a }) => {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(*r, *g, *b, *a);
+                    if let Some(mut pixels) = PixmapMut::from_bytes(out, tile.width, tile.height) {
+                        pixels.fill_path(path, &paint, *rule, place, None);
+                    }
+                }
+                Layer::Pixelate(area, block) => pixelate(base, tile, area, *block, out),
             }
         }
     }
@@ -449,7 +508,7 @@ mod tests {
     use image::Rgba;
 
     use super::*;
-    use crate::document::Style;
+    use crate::document::Look;
 
     const RED: Rgba<u8> = Rgba([0xe5, 0x34, 0x3d, 0xff]);
 
@@ -463,7 +522,8 @@ mod tests {
     fn boxed(x: f32, y: f32, w: f32, h: f32, width: f32) -> Object {
         let min = Point::new(x, y);
         let rect = Rect::from_corners(min, min + Point::new(w, h));
-        Object::new(Shape::Box { rect }, style(width))
+        let look = Look::default();
+        Object::new(Shape::Box { rect, look }, style(width))
     }
 
     fn arrow(from: (f32, f32), to: (f32, f32)) -> Object {
@@ -532,6 +592,13 @@ mod tests {
         u8::try_from(n % 256).expect("small")
     }
 
+    fn look(object: &mut Object) -> &mut Look {
+        match &mut object.shape {
+            Shape::Box { look, .. } => look,
+            _ => panic!("not a box"),
+        }
+    }
+
     fn noise(width: u32, height: u32) -> RgbaImage {
         RgbaImage::from_fn(width, height, |x, y| {
             let n = x.wrapping_mul(31).wrapping_add(y.wrapping_mul(17)) % 251;
@@ -571,13 +638,33 @@ mod tests {
             );
             let mut moved = b.clone();
             moved.translate(Point::new(7.0, -13.0));
+            let mut round = a.clone();
+            look(&mut round).corner = 40.0;
+            let mut ellipse = a.clone();
+            look(&mut ellipse).ellipse = true;
+            let mut filled = ellipse.clone();
+            look(&mut filled).fill = Some(Color {
+                r: 9,
+                g: 99,
+                b: 200,
+                a: 90,
+            });
+            let hidden = |x: f32, block| {
+                let min = Point::new(x, 200.0);
+                let rect = Rect::from_corners(min, min + Point::new(333.0, 222.0));
+                Object::new(Shape::Pixelate { rect, block }, style(4.0))
+            };
             vec![
                 vec![a.clone()],
                 vec![a.clone(), b.clone()],
                 vec![a.clone(), b.clone(), c.clone()],
                 vec![a.clone(), moved.clone(), c.clone()],
                 vec![c.clone(), moved.clone(), a.clone()],
-                vec![c, a],
+                vec![c.clone(), a],
+                vec![round, b.clone()],
+                vec![ellipse, b.clone(), hidden(100.0, 20.0)],
+                vec![filled.clone(), hidden(107.0, 20.0), b.clone()],
+                vec![hidden(107.0, 33.0), filled, b],
                 vec![],
             ]
         };
@@ -599,6 +686,69 @@ mod tests {
             before = after;
         }
         assert!(shown == base);
+    }
+
+    #[test]
+    fn a_highlight_is_only_filled() {
+        let mut image = RgbaImage::from_pixel(100, 100, Rgba([100, 100, 100, 255]));
+        let mut b = boxed(20.0, 20.0, 40.0, 30.0, 6.0);
+        *look(&mut b) = Look {
+            outline: false,
+            fill: Some(Color {
+                r: 255,
+                g: 255,
+                b: 0,
+                a: 0x80,
+            }),
+            ..Look::default()
+        };
+        flatten(&mut image, &[b]);
+        let changed = image.pixels().filter(|p| p.0[0] != 100).count();
+        assert_eq!(changed, 40 * 30);
+        assert_eq!(*image.get_pixel(20, 49), Rgba([178, 178, 50, 255]));
+    }
+
+    #[test]
+    fn round_corners_are_cut_off() {
+        let base = RgbaImage::from_pixel(200, 200, Rgba([255; 4]));
+        let mut b = boxed(20.0, 20.0, 160.0, 100.0, 4.0);
+        let drawn = |b: &Object| {
+            let mut image = base.clone();
+            flatten(&mut image, std::slice::from_ref(b));
+            move |x, y| *image.get_pixel(x, y) == RED
+        };
+        look(&mut b).corner = 30.0;
+        let round = drawn(&b);
+        assert!(!round(20, 20) && round(100, 20) && round(20, 70));
+        // On the arc, 30 from the centre of the corner.
+        assert!(round(28, 28));
+        look(&mut b).ellipse = true;
+        let ellipse = drawn(&b);
+        assert!(ellipse(100, 20) && ellipse(20, 70) && !ellipse(60, 20) && !ellipse(28, 28));
+    }
+
+    #[test]
+    fn pixelating_leaves_no_detail_and_hides_what_is_below() {
+        let base = noise(600, 400);
+        let rect = Rect::from_corners(Point::new(250.0, 101.0), Point::new(300.0, 200.0));
+        let hide = Object::new(Shape::Pixelate { rect, block: 20.0 }, style(4.0));
+        let mut image = base.clone();
+        let below = boxed(240.0, 150.0, 100.0, 10.0, 6.0);
+        flatten(&mut image, &[below.clone(), hide.clone()]);
+        let mut without = base.clone();
+        flatten(&mut without, &[hide]);
+        for y in 101..200 {
+            for x in 250..300 {
+                let p = image.get_pixel(x, y);
+                assert_eq!(p, without.get_pixel(x, y));
+                // The same all over its square, also across tiles.
+                let (left, top) = ((x / 20 * 20).max(250), (y / 20 * 20).max(101));
+                assert_eq!(p, image.get_pixel(left, top));
+            }
+        }
+        assert_eq!(without.get_pixel(249, 150), base.get_pixel(249, 150));
+        assert_eq!(without.get_pixel(300, 150), base.get_pixel(300, 150));
+        assert_eq!(without.get_pixel(270, 200), base.get_pixel(270, 200));
     }
 
     #[test]
