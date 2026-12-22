@@ -9,7 +9,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use pixelpouch_editor::{Color, Document, Editor, Ends, Handle, Head, Hover, Point, Tool};
+use pixelpouch_editor::document::BLOCKS;
+use pixelpouch_editor::editor::main_color;
+use pixelpouch_editor::{
+    Change, Color, Document, Editor, Ends, Handle, Head, Hover, Look, Point, Shape, Tool,
+};
 use pixelpouch_library::image::RgbaImage;
 use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
 
@@ -31,6 +35,40 @@ const HANDLE: f32 = 4.0;
 /// How many pixels the arrow keys move things with Shift.
 const BIG_NUDGE: f32 = 10.0;
 
+const TOOLS: [(Tool, &str, &str); 6] = [
+    (Tool::Select, "Select", "Select, move and resize"),
+    (
+        Tool::Arrow,
+        "Arrow",
+        "Draw an arrow, from its tail to its tip; with Shift, in steps of 45°",
+    ),
+    (
+        Tool::Box,
+        "Box",
+        "Draw a box, from corner to corner; with Shift, a square",
+    ),
+    (
+        Tool::Ellipse,
+        "Ellipse",
+        "Draw an ellipse; with Shift, a circle",
+    ),
+    (
+        Tool::Highlight,
+        "Highlight",
+        "Mark an area like a marker pen",
+    ),
+    (
+        Tool::Pixelate,
+        "Pixelate",
+        "Make an area unreadable. For passwords and the like, a filled box is safer: large \
+         or simple text can sometimes be guessed from the squares.",
+    ),
+];
+
+/// How round corners can be made, in pixels of the screenshot.
+const CORNERS: std::ops::RangeInclusive<f32> = 0.0..=100.0;
+/// How opaque a box's fill is at first.
+const FILL_ALPHA: u8 = 0x40;
 /// The line widths to choose from, in pixels of the screenshot.
 const WIDTHS: std::ops::RangeInclusive<f32> = 1.0..=40.0;
 /// Colours that stand out on most screenshots, one of them being that of
@@ -117,9 +155,7 @@ enum Action {
     SelectAll,
     Nudge(f32, f32),
     Cancel,
-    Color(Color),
-    Width(f32),
-    Ends(Ends),
+    Restyle(Change),
 }
 
 const DUPLICATE: egui::KeyboardShortcut =
@@ -297,7 +333,7 @@ impl EditorPage {
         for action in &actions {
             match *action {
                 Action::Close => {}
-                Action::Tool(tool) => editor.tool = tool,
+                Action::Tool(tool) => editor.choose(tool),
                 Action::ZoomBy(by) => zoom_by = Some(by),
                 Action::Zoom(to) => *zoom = to,
                 Action::Delete => editor.delete(),
@@ -311,9 +347,7 @@ impl EditorPage {
                 Action::Cancel => {
                     editor.cancel();
                 }
-                Action::Color(color) => editor.set_color(color),
-                Action::Width(width) => editor.set_width(width),
-                Action::Ends(ends) => editor.set_ends(ends),
+                Action::Restyle(change) => editor.restyle(change),
             }
         }
         canvas(ui, open, zoom, zoom_by);
@@ -349,15 +383,7 @@ impl EditorPage {
                 return;
             };
             ui.separator();
-            for (tool, label, hint) in [
-                (Tool::Select, "Select", "Select, move and resize"),
-                (
-                    Tool::Arrow,
-                    "Arrow",
-                    "Draw an arrow, from its tail to its tip; with Shift, in steps of 45°",
-                ),
-                (Tool::Box, "Box", "Draw a box, from corner to corner"),
-            ] {
+            for (tool, label, hint) in TOOLS {
                 let chosen = open.editor.tool == tool;
                 button(ui, true, chosen, label, hint, Action::Tool(tool));
             }
@@ -421,68 +447,154 @@ impl EditorPage {
     }
 }
 
-/// The colour, line width and arrow heads of the selection, or of what is
-/// drawn next.
+/// How the selection looks, or what is drawn next.
 fn style_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
-    let style = editor.style();
-    let current = style.color;
+    let subject = editor.subject();
+    let mut change = None;
+    let (color, style) = match &subject {
+        Some(object) => (main_color(object), object.style),
+        None => (Some(editor.style().color), editor.style()),
+    };
+    if let Some(color) = color {
+        change = color_picker(ui, color).map(Change::Color);
+        ui.separator();
+    }
+    let shape = subject.as_ref().map(|o| &o.shape);
+    let has_line = match shape {
+        Some(Shape::Box { look, .. }) => look.outline,
+        Some(Shape::Pixelate { .. }) => false,
+        _ => true,
+    };
+    if has_line {
+        change = slider(ui, "Width", style.width, WIDTHS)
+            .map(Change::Width)
+            .or(change);
+    }
+    match shape {
+        Some(Shape::Arrow { ends, .. }) => {
+            ui.separator();
+            change = arrow_bar(ui, *ends).map(Change::Ends).or(change);
+        }
+        Some(Shape::Box { look, .. }) => {
+            if has_line {
+                ui.separator();
+            }
+            change = box_bar(ui, look, style.color, editor.has_selection()).or(change);
+        }
+        Some(Shape::Pixelate { block, .. }) => {
+            change = slider(ui, "Squares", *block, BLOCKS)
+                .map(Change::Block)
+                .or(change);
+        }
+        Some(Shape::Unknown) | None => {}
+    }
+    actions.extend(change.map(Action::Restyle));
+}
+
+/// Returns the colour picked, if any.
+fn color_picker(ui: &mut egui::Ui, current: Color) -> Option<Color> {
+    let mut picked = None;
     for (name, [r, g, b]) in PALETTE {
         // Keeps how see-through it is.
         let color = Color { r, g, b, ..current };
         if swatch(ui, name, color, color == current).clicked() {
-            actions.push(Action::Color(color));
+            picked = Some(color);
         }
     }
+    custom_color(ui, current, "Any colour, and how see-through it is").or(picked)
+}
+
+/// A button that opens a picker for any colour.
+fn custom_color(ui: &mut egui::Ui, current: Color, hint: &str) -> Option<Color> {
     let mut custom = [current.r, current.g, current.b, current.a];
     let response = ui
         .color_edit_button_srgba_unmultiplied(&mut custom)
-        .on_hover_text("Any colour, and how see-through it is");
-    if response.changed() {
-        let [r, g, b, a] = custom;
-        actions.push(Action::Color(Color { r, g, b, a }));
-    }
-    ui.separator();
-    ui.label("Width");
-    let mut width = style.width;
-    let slider = ui.add(
-        egui::Slider::new(&mut width, WIDTHS)
-            .integer()
-            .suffix(" px"),
-    );
-    if slider.changed() {
-        actions.push(Action::Width(width));
-    }
+        .on_hover_text(hint);
+    let [r, g, b, a] = custom;
+    response.changed().then_some(Color { r, g, b, a })
+}
+
+fn slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    mut value: f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> Option<f32> {
+    ui.label(label);
+    let slider = ui.add(egui::Slider::new(&mut value, range).integer().suffix(" px"));
     if slider.drag_stopped() {
         // Or the arrow keys would go to it from now on.
         slider.surrender_focus();
     }
-    let Some(ends) = editor.ends() else {
-        return;
-    };
-    ui.separator();
+    slider.changed().then_some(value)
+}
+
+/// A button that is on or off; returns whether it was clicked.
+fn toggle(ui: &mut egui::Ui, on: bool, label: &str, hint: &str) -> bool {
+    let response = ui.selectable_label(on, label).on_hover_text(hint);
+    if response.clicked() {
+        response.surrender_focus();
+    }
+    response.clicked()
+}
+
+fn arrow_bar(ui: &mut egui::Ui, ends: Ends) -> Option<Ends> {
+    let mut new = None;
     ui.label("Head");
     for (head, label, hint) in [
         (Head::Filled, "Filled", "A solid arrowhead"),
         (Head::Open, "Open", "An arrowhead of two lines"),
     ] {
-        let response = ui
-            .selectable_label(ends.head == head, label)
-            .on_hover_text(hint);
-        if response.clicked() {
-            response.surrender_focus();
-            actions.push(Action::Ends(Ends { head, ..ends }));
+        if toggle(ui, ends.head == head, label, hint) {
+            new = Some(Ends { head, ..ends });
         }
     }
-    let response = ui
-        .selectable_label(ends.double, "Both ends")
-        .on_hover_text("An arrowhead at the tail as well");
-    if response.clicked() {
-        response.surrender_focus();
-        actions.push(Action::Ends(Ends {
+    if toggle(
+        ui,
+        ends.double,
+        "Both ends",
+        "An arrowhead at the tail as well",
+    ) {
+        new = Some(Ends {
             double: !ends.double,
             ..ends
-        }));
+        });
     }
+    new
+}
+
+/// `line` is the colour of the line around the box, and `selected` whether
+/// it is one that exists already.
+fn box_bar(ui: &mut egui::Ui, look: &Look, line: Color, selected: bool) -> Option<Change> {
+    let mut change = None;
+    if look.outline {
+        if toggle(ui, look.fill.is_some(), "Fill", "Fill it with a colour") {
+            let fill = Color {
+                a: FILL_ALPHA,
+                ..line
+            };
+            change = Some(Change::Fill(look.fill.is_none().then_some(fill)));
+        }
+        if let Some(fill) = look.fill {
+            let hint = "The colour of the fill, and how see-through it is";
+            change = custom_color(ui, fill, hint)
+                .map(|c| Change::Fill(Some(c)))
+                .or(change);
+        }
+    }
+    if selected
+        && look.fill.is_some()
+        && toggle(ui, look.outline, "Outline", "Draw a line around it")
+    {
+        change = Some(Change::Outline(!look.outline));
+    }
+    if !look.ellipse {
+        ui.separator();
+        change = slider(ui, "Corners", look.corner, CORNERS)
+            .map(Change::Corner)
+            .or(change);
+    }
+    change
 }
 
 /// A button to pick a colour; `chosen` marks the current one.

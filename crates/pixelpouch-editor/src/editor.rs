@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::document::{Color, Document, Ends, Object, Shape, Style};
+use crate::document::{BLOCKS, Color, Document, Ends, Look, Object, Shape, Style};
 use crate::geometry::{Point, Rect};
 
 /// How much of what is moved has to stay on the screenshot, so that it
@@ -25,6 +25,67 @@ pub enum Tool {
     Arrow,
     /// Draw a box, from corner to corner.
     Box,
+    Ellipse,
+    /// Draw a see-through area without a line around it.
+    Highlight,
+    /// Draw an area that hides what is in it.
+    Pixelate,
+}
+
+/// A change to how objects look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Change {
+    /// See [`main_color`].
+    Color(Color),
+    Width(f32),
+    Ends(Ends),
+    /// Fill boxes with a colour, or not. One without either would be
+    /// invisible, so it gets a line around it then.
+    Fill(Option<Color>),
+    /// Whether boxes have a line around them; those that aren't filled keep
+    /// it.
+    Outline(bool),
+    /// How round the corners of boxes are.
+    Corner(f32),
+    /// The size of the squares of pixelated areas.
+    Block(f32),
+}
+
+/// The colour that an object is known by: that of its line, or its fill if
+/// it has no line. `None` if it has neither.
+#[must_use]
+pub fn main_color(object: &Object) -> Option<Color> {
+    match &object.shape {
+        Shape::Box { look, .. } if !look.outline => look.fill,
+        Shape::Arrow { .. } | Shape::Box { .. } => Some(object.style.color),
+        Shape::Pixelate { .. } | Shape::Unknown => None,
+    }
+}
+
+impl Change {
+    /// Makes this change, if it is one for this kind of object.
+    fn apply(self, object: &mut Object) {
+        let style = &mut object.style;
+        match (self, &mut object.shape) {
+            (_, Shape::Unknown) => {}
+            (Self::Color(color), Shape::Box { look, .. }) if !look.outline => {
+                look.fill = Some(color);
+            }
+            (Self::Color(color), _) => style.color = color,
+            (Self::Width(width), _) => style.width = width,
+            (Self::Ends(new), Shape::Arrow { ends, .. }) => *ends = new,
+            (Self::Fill(fill), Shape::Box { look, .. }) => {
+                look.fill = fill;
+                look.outline |= fill.is_none();
+            }
+            (Self::Outline(outline), Shape::Box { look, .. }) => {
+                look.outline = outline || look.fill.is_none();
+            }
+            (Self::Corner(corner), Shape::Box { look, .. }) => look.corner = corner,
+            (Self::Block(new), Shape::Pixelate { block, .. }) => *block = new,
+            _ => {}
+        }
+    }
 }
 
 /// A point of an object to drag it by.
@@ -77,6 +138,18 @@ enum Gesture {
     Draw { start: Point },
 }
 
+/// How new objects look.
+#[derive(Debug, Clone, Copy)]
+struct Defaults {
+    style: Style,
+    ends: Ends,
+    /// Of boxes and ellipses.
+    look: Look,
+    /// The colour of highlights.
+    highlight: Color,
+    block: f32,
+}
+
 /// The annotations of a screenshot being edited.
 #[derive(Debug, Clone)]
 pub struct Editor {
@@ -84,10 +157,8 @@ pub struct Editor {
     /// Places in the document's list of objects.
     selected: BTreeSet<usize>,
     pub tool: Tool,
-    /// For new objects.
-    style: Style,
-    /// For new arrows.
-    ends: Ends,
+    /// How new objects look.
+    new: Defaults,
     gesture: Option<Gesture>,
     /// Of the screenshot.
     area: Rect,
@@ -100,7 +171,7 @@ pub struct Editor {
 pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
     match &object.shape {
         Shape::Arrow { from, to, .. } => vec![(Handle::From, *from), (Handle::To, *to)],
-        Shape::Box { rect } => {
+        Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => {
             let c = rect.center();
             let x = [(-1, rect.min.x), (0, c.x), (1, rect.max.x)];
             let y = [(-1, rect.min.y), (0, c.y), (1, rect.max.y)];
@@ -136,26 +207,47 @@ fn line_end(anchor: Point, p: Point, snap: bool) -> Point {
     (anchor + by).round()
 }
 
+/// The corner of a box opposite to `anchor`: the whole pixel nearest to `p`,
+/// or with `snap` one that makes it square.
+fn box_corner(anchor: Point, p: Point, snap: bool) -> Point {
+    if !snap {
+        return p.round();
+    }
+    let by = p - anchor;
+    let side = by.x.abs().max(by.y.abs()).round();
+    anchor + Point::new(side.copysign(by.x), side.copysign(by.y))
+}
+
 /// Moves a handle of `object` by `by`. With `snap`, an arrow keeps to steps
-/// of 45 degrees.
+/// of 45 degrees, and a box dragged by a corner becomes square.
 fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
     match (&mut object.shape, handle) {
         (Shape::Arrow { from, to, .. }, Handle::From) => *from = line_end(*to, *from + by, snap),
         (Shape::Arrow { from, to, .. }, Handle::To) => *to = line_end(*from, *to + by, snap),
-        (Shape::Box { rect }, Handle::Side(h, v)) => {
-            let Rect { mut min, mut max } = *rect;
-            match h {
-                -1 => min.x = (min.x + by.x).round(),
-                1 => max.x = (max.x + by.x).round(),
-                _ => {}
-            }
-            match v {
-                -1 => min.y = (min.y + by.y).round(),
-                1 => max.y = (max.y + by.y).round(),
-                _ => {}
+        (Shape::Box { rect, .. } | Shape::Pixelate { rect, .. }, Handle::Side(h, v)) => {
+            let Rect { min, max } = *rect;
+            // The sides that move, and those that stay.
+            let (x, stays_x) = if h < 0 {
+                (min.x, max.x)
+            } else {
+                (max.x, min.x)
+            };
+            let (y, stays_y) = if v < 0 {
+                (min.y, max.y)
+            } else {
+                (max.y, min.y)
+            };
+            let stays = Point::new(stays_x, stays_y);
+            let mut corner = Point::new(x, y);
+            if h != 0 && v != 0 {
+                corner = box_corner(stays, corner + by, snap);
+            } else if h != 0 {
+                corner.x = (x + by.x).round();
+            } else {
+                corner.y = (y + by.y).round();
             }
             // Dragged past the opposite side, it turns over.
-            *rect = Rect::from_corners(min, max);
+            *rect = Rect::from_corners(stays, corner);
         }
         _ => {}
     }
@@ -171,8 +263,20 @@ impl Editor {
             document,
             selected: BTreeSet::new(),
             tool: Tool::default(),
-            style: Style::for_size(width, height),
-            ends: Ends::default(),
+            new: Defaults {
+                style: Style::for_size(width, height),
+                ends: Ends::default(),
+                look: Look::default(),
+                highlight: Color {
+                    r: 0xff,
+                    g: 0xe1,
+                    b: 0x00,
+                    a: 0x66,
+                },
+                block: (size.x.max(size.y) / 100.0)
+                    .round()
+                    .clamp(*BLOCKS.start(), *BLOCKS.end()),
+            },
             gesture: None,
             area: Rect::from_corners(Point::default(), size),
             slop: 0.0,
@@ -199,51 +303,92 @@ impl Editor {
         !self.selected.is_empty()
     }
 
-    /// The style to show: that of the selection, or its first object, else
-    /// that of new objects.
+    /// Chooses a tool. One that draws lets go of the selection, so that the
+    /// looks shown and changed are those of what it draws.
+    pub fn choose(&mut self, tool: Tool) {
+        self.pointer_up();
+        self.tool = tool;
+        if tool != Tool::Select {
+            self.selected.clear();
+        }
+    }
+
+    /// The object whose looks to show: the first selected one, else what the
+    /// tool would draw.
+    #[must_use]
+    pub fn subject(&self) -> Option<Object> {
+        let selected = self.selection().next().cloned();
+        selected.or_else(|| self.new_object(Point::default()))
+    }
+
+    /// The colour and line width of new objects.
     #[must_use]
     pub fn style(&self) -> Style {
-        self.selection().next().map_or(self.style, |o| o.style)
+        self.new.style
     }
 
-    /// The same for the ends of arrows; `None` if this is not about arrows.
-    #[must_use]
-    pub fn ends(&self) -> Option<Ends> {
-        let selected = self.selection().find_map(|o| match o.shape {
-            Shape::Arrow { ends, .. } => Some(ends),
-            _ => None,
-        });
-        selected.or_else(|| (self.tool == Tool::Arrow).then_some(self.ends))
-    }
-
-    /// Gives the selected objects this colour, and new ones from now on.
-    pub fn set_color(&mut self, color: Color) {
-        self.style.color = color;
-        self.change_selected(|o| o.style.color = color);
-    }
-
-    /// Gives the selected objects this line width, and new ones from now on.
-    pub fn set_width(&mut self, width: f32) {
-        self.style.width = width;
-        self.change_selected(|o| o.style.width = width);
-    }
-
-    /// Gives the selected arrows these ends, and new ones from now on.
-    pub fn set_ends(&mut self, new: Ends) {
-        self.ends = new;
-        self.change_selected(|o| {
-            if let Shape::Arrow { ends, .. } = &mut o.shape {
-                *ends = new;
-            }
-        });
-    }
-
-    fn change_selected(&mut self, change: impl Fn(&mut Object)) {
-        // A drag under way would bring the old style back.
+    /// Changes how the selected objects look, and new ones like them from
+    /// now on.
+    pub fn restyle(&mut self, change: Change) {
+        // A drag under way would bring the old looks back.
         self.pointer_up();
-        for &i in &self.selected {
-            change(&mut self.document.objects[i]);
+        let highlight = self
+            .subject()
+            .is_some_and(|o| matches!(o.shape, Shape::Box { look, .. } if !look.outline));
+        let new = &mut self.new;
+        match change {
+            Change::Color(color) | Change::Fill(Some(color)) if highlight => new.highlight = color,
+            Change::Color(color) => new.style.color = color,
+            Change::Width(width) => new.style.width = width,
+            Change::Ends(ends) => new.ends = ends,
+            Change::Fill(fill) if !highlight => new.look.fill = fill,
+            Change::Corner(corner) if !highlight => new.look.corner = corner,
+            Change::Block(block) => new.block = block,
+            // Only for what is selected: a tool either draws lines or not.
+            Change::Fill(_) | Change::Corner(_) | Change::Outline(_) => {}
         }
+        for &i in &self.selected {
+            change.apply(&mut self.document.objects[i]);
+        }
+    }
+
+    /// What the tool draws, starting at `p`.
+    fn new_object(&self, p: Point) -> Option<Object> {
+        let rect = Rect::from_corners(p, p);
+        let Defaults {
+            style,
+            ends,
+            look,
+            highlight,
+            block,
+        } = self.new;
+        let shape = match self.tool {
+            Tool::Select => return None,
+            Tool::Arrow => Shape::Arrow {
+                from: p,
+                to: p,
+                ends,
+            },
+            Tool::Box => Shape::Box { rect, look },
+            Tool::Ellipse => Shape::Box {
+                rect,
+                look: Look {
+                    ellipse: true,
+                    corner: 0.0,
+                    ..look
+                },
+            },
+            Tool::Highlight => Shape::Box {
+                rect,
+                look: Look {
+                    outline: false,
+                    fill: Some(highlight),
+                    ..Look::default()
+                },
+            },
+            Tool::Pixelate => Shape::Pixelate { rect, block },
+        };
+        Some(Object::new(shape, style))
     }
 
     /// The handles to show: those of the selected object, if it is one.
@@ -315,18 +460,10 @@ impl Editor {
     pub fn pointer_down(&mut self, p: Point, add: bool, reach: f32, slop: f32) {
         self.pointer_up();
         self.slop = slop;
-        let shape = match self.tool {
-            Tool::Select => return self.select_down(p, add, reach),
-            Tool::Arrow => Shape::Arrow {
-                from: p.round(),
-                to: p.round(),
-                ends: self.ends,
-            },
-            Tool::Box => Shape::Box {
-                rect: Rect::from_corners(p.round(), p.round()),
-            },
+        let Some(object) = self.new_object(p.round()) else {
+            return self.select_down(p, add, reach);
         };
-        self.document.objects.push(Object::new(shape, self.style));
+        self.document.objects.push(object);
         self.selected = BTreeSet::from([self.document.objects.len() - 1]);
         self.gesture = Some(Gesture::Draw { start: p.round() });
     }
@@ -375,7 +512,8 @@ impl Editor {
     }
 
     /// The pointer moved to `p`, and is still down. With `snap` (Shift), an
-    /// arrow being drawn or changed keeps to steps of 45 degrees.
+    /// arrow being drawn or changed keeps to steps of 45 degrees, and a box
+    /// is square.
     pub fn pointer_move(&mut self, p: Point, snap: bool) {
         let objects = &mut self.document.objects;
         match &mut self.gesture {
@@ -419,7 +557,9 @@ impl Editor {
                 if let Some(object) = objects.last_mut() {
                     match &mut object.shape {
                         Shape::Arrow { to, .. } => *to = line_end(*start, p, snap),
-                        Shape::Box { rect } => *rect = Rect::from_corners(*start, p.round()),
+                        Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => {
+                            *rect = Rect::from_corners(*start, box_corner(*start, p, snap));
+                        }
                         Shape::Unknown => {}
                     }
                 }
@@ -583,7 +723,7 @@ impl Editor {
 fn length(object: &Object) -> f32 {
     match &object.shape {
         Shape::Arrow { from, to, .. } => from.distance(*to),
-        Shape::Box { rect } => rect.width().max(rect.height()),
+        Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => rect.width().max(rect.height()),
         Shape::Unknown => 0.0,
     }
 }
@@ -650,7 +790,7 @@ mod tests {
 
     fn rect(o: &Object) -> Rect {
         match o.shape {
-            Shape::Box { rect } => rect,
+            Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => rect,
             _ => panic!("not a box: {o:?}"),
         }
     }
@@ -798,12 +938,11 @@ mod tests {
         };
         let mut e = three();
         let before = e.objects().to_vec();
-        assert_eq!(e.ends(), None);
         e.selected = BTreeSet::from([0, 1]);
-        assert_eq!(e.ends(), Some(Ends::default()));
-        e.set_color(blue);
-        e.set_width(9.0);
-        e.set_ends(open);
+        assert_eq!(e.subject().as_ref(), Some(&before[0]));
+        e.restyle(Change::Color(blue));
+        e.restyle(Change::Width(9.0));
+        e.restyle(Change::Ends(open));
         let style = Style {
             color: blue,
             width: 9.0,
@@ -811,14 +950,95 @@ mod tests {
         assert_eq!(e.objects()[0].style, style);
         assert_eq!(e.objects()[1].style, style);
         assert_eq!(e.objects()[2], before[2]);
-        assert_eq!(e.ends(), Some(open));
-        // The one of an object is shown while that is selected.
+        // The looks of an object are shown while that is selected.
         e.selected = BTreeSet::from([2]);
-        assert_eq!(e.style(), before[2].style);
+        assert_eq!(e.subject().as_ref(), Some(&before[2]));
         draw(&mut e, Tool::Arrow, p(10.0, 10.0), p(90.0, 10.0));
         let new = &e.objects()[3];
         assert_eq!(new.style, style);
         assert!(matches!(new.shape, Shape::Arrow { ends, .. } if ends == open));
+    }
+
+    #[test]
+    fn shift_makes_squares() {
+        let mut e = editor();
+        for tool in [Tool::Box, Tool::Ellipse, Tool::Highlight, Tool::Pixelate] {
+            e.tool = tool;
+            e.pointer_down(p(100.0, 100.0), true, REACH, SLOP);
+            e.pointer_move(p(60.0, 170.0), true);
+            let drawn = rect(e.objects().last().expect("drawn"));
+            assert_eq!(drawn, Rect::from_corners(p(30.0, 100.0), p(100.0, 170.0)));
+            e.pointer_up();
+            // By a corner, about the opposite one.
+            e.pointer_down(p(30.0, 170.0), true, REACH, SLOP);
+            e.pointer_move(p(80.0, 110.0), true);
+            let drawn = rect(e.objects().last().expect("drawn"));
+            assert_eq!(drawn, Rect::from_corners(p(80.0, 100.0), p(100.0, 120.0)));
+            // A side alone can't.
+            e.cancel();
+            e.pointer_down(p(100.0, 135.0), true, REACH, SLOP);
+            e.pointer_move(p(150.0, 300.0), true);
+            let drawn = rect(e.objects().last().expect("drawn"));
+            assert_eq!(drawn, Rect::from_corners(p(30.0, 100.0), p(150.0, 170.0)));
+            e.delete();
+        }
+    }
+
+    #[test]
+    fn choosing_a_tool_shows_what_it_draws() {
+        let mut e = editor();
+        draw(&mut e, Tool::Highlight, p(10.0, 10.0), p(90.0, 90.0));
+        let before = e.objects().to_vec();
+        e.choose(Tool::Ellipse);
+        let subject = e.subject().expect("an ellipse");
+        assert!(matches!(subject.shape, Shape::Box { look, .. } if look.ellipse && look.outline));
+        e.restyle(Change::Width(11.0));
+        assert_eq!(e.objects(), before);
+        assert_eq!(e.subject().map(|o| o.style.width), Some(11.0));
+    }
+
+    #[test]
+    fn a_box_is_never_without_line_and_fill() {
+        let look = |e: &Editor| match e.objects()[0].shape {
+            Shape::Box { look, .. } => look,
+            _ => panic!("not a box"),
+        };
+        let mut e = editor();
+        let blue = Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 99,
+        };
+        draw(&mut e, Tool::Box, p(10.0, 10.0), p(90.0, 90.0));
+        e.restyle(Change::Outline(false));
+        assert!(look(&e).outline);
+        e.restyle(Change::Fill(Some(blue)));
+        e.restyle(Change::Outline(false));
+        assert!(!look(&e).outline);
+        e.restyle(Change::Fill(None));
+        assert_eq!(look(&e), Look::default());
+    }
+
+    #[test]
+    fn highlights_have_a_colour_of_their_own() {
+        let mut e = editor();
+        let red = e.style().color;
+        draw(&mut e, Tool::Highlight, p(10.0, 10.0), p(90.0, 90.0));
+        let yellow = main_color(&e.objects()[0]).expect("colour");
+        assert!(yellow != red && yellow.a < 255);
+        let green = Color {
+            r: 0,
+            g: 200,
+            ..yellow
+        };
+        e.restyle(Change::Color(green));
+        assert_eq!(main_color(&e.objects()[0]), Some(green));
+        draw(&mut e, Tool::Highlight, p(10.0, 110.0), p(90.0, 190.0));
+        assert_eq!(main_color(&e.objects()[1]), Some(green));
+        draw(&mut e, Tool::Box, p(110.0, 110.0), p(190.0, 190.0));
+        assert_eq!(main_color(&e.objects()[2]), Some(red));
+        assert!(matches!(e.objects()[2].shape, Shape::Box { look, .. } if look == Look::default()));
     }
 
     #[test]

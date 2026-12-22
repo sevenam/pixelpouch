@@ -12,10 +12,11 @@
 
 pub mod document;
 pub mod editor;
+mod frame;
 pub mod geometry;
 pub mod render;
 
-pub use document::{Color, Document, Ends, Head, Object, Shape, Style};
-pub use editor::{Editor, Handle, Hover, Tool};
+pub use document::{Color, Document, Ends, Head, Look, Object, Shape, Style};
+pub use editor::{Change, Editor, Handle, Hover, Tool};
 pub use geometry::{Point, Rect};
 pub use pixelpouch_core::{Error, Result};
