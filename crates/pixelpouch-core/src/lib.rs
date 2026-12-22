@@ -65,6 +65,19 @@ pub enum Error {
         supported: u32,
     },
 
+    /// The library folder isn't there, or is empty where a library was: it
+    /// may be on a drive or network that isn't connected.
+    #[error("the library folder {0} is not available")]
+    LibraryUnavailable(std::path::PathBuf),
+
+    /// A folder can't be used for what was asked; says why.
+    #[error("{0}")]
+    BadFolder(String),
+
+    /// Files could not be moved to the trash.
+    #[error("could not move to the trash: {0}")]
+    Trash(String),
+
     /// An image could not be encoded or decoded.
     #[error("image error: {0}")]
     Image(String),

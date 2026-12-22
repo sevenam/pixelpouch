@@ -17,6 +17,10 @@
 //! index in the same database. That includes the text recognised in a
 //! screenshot, once [`Library::set_recognized_text`] has stored it.
 //!
+//! [`Library::scan`] brings the index in line with the files when they were
+//! changed outside the app, and [`Library::rebuild`] makes it anew from the
+//! files and sidecars. [`relocate`] moves a library to another folder.
+//!
 //! [`Library`] is the synchronous API. [`Writer`] runs saves on a
 //! background thread so a capture never blocks the UI. [`thumbs`] keeps a
 //! cache of thumbnails under `.pixelpouch/thumbs`, made on capture and on
@@ -25,10 +29,13 @@
 pub mod labels;
 pub mod layout;
 mod ocr;
+pub mod relocate;
+mod scan;
 mod schema;
 pub mod search;
 pub mod sidecar;
 pub mod thumbs;
+mod trash_can;
 mod view;
 mod writer;
 
@@ -37,15 +44,17 @@ use std::time::{Duration, SystemTime};
 
 use image::RgbaImage;
 use pixelpouch_core::settings::ImageFormat;
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, params};
 
 pub use image;
 pub use labels::{Kind, Label, PALETTE, RestoreReport, Rgb, Rule};
 pub use pixelpouch_core::ocr::{RecognizedText, RecognizedWord};
 pub use pixelpouch_core::settings::{GroupBy, SortBy};
 pub use pixelpouch_core::{Error, Result};
+pub use scan::{ImportReport, RebuildReport, ScanReport, Task};
 pub use schema::SCHEMA_VERSION;
 pub use search::Search;
+pub use trash_can::{Deleted, move_to_trash};
 pub use view::{CategoryFilter, Group, Order, ViewQuery};
 pub use writer::{SaveResult, Writer};
 
@@ -70,6 +79,9 @@ pub enum CaptureMode {
     Region,
     Window,
     FullScreen,
+    /// It wasn't taken by PixelPouch: it was imported, or put in the
+    /// library folder by something else.
+    Imported,
 }
 
 impl CaptureMode {
@@ -81,6 +93,7 @@ impl CaptureMode {
             Self::Region => "region",
             Self::Window => "window",
             Self::FullScreen => "screen",
+            Self::Imported => "imported",
         }
     }
 
@@ -91,6 +104,7 @@ impl CaptureMode {
             "region" => Some(Self::Region),
             "window" => Some(Self::Window),
             "screen" => Some(Self::FullScreen),
+            "imported" => Some(Self::Imported),
             _ => None,
         }
     }
@@ -227,6 +241,31 @@ fn screenshot_from_row(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
     })
 }
 
+/// What [`Library::insert_with`] does about an entry with the same path.
+#[derive(Debug, Clone, Copy)]
+enum OnConflict {
+    Fail,
+    Keep,
+    Replace,
+}
+
+impl OnConflict {
+    fn clause(self) -> &'static str {
+        match self {
+            Self::Fail => "",
+            Self::Keep => "ON CONFLICT (path) DO NOTHING",
+            Self::Replace => {
+                "ON CONFLICT (path) DO UPDATE SET captured_at = excluded.captured_at, \
+                 width = excluded.width, height = excluded.height, \
+                 file_size = excluded.file_size, source_app = excluded.source_app, \
+                 window_title = excluded.window_title, capture_mode = excluded.capture_mode, \
+                 content_hash = excluded.content_hash, category_id = excluded.category_id, \
+                 modified_at = excluded.modified_at, in_sidecar = 0"
+            }
+        }
+    }
+}
+
 /// An open library: its root folder and a connection to its index.
 ///
 /// Each `Library` has its own connection; open one per thread. The index is
@@ -248,6 +287,62 @@ impl Library {
         Self::setup(root, conn)
     }
 
+    /// Opens a library that was there before, for when a new one must not be
+    /// made by accident because the drive it is on isn't connected. An index
+    /// that is gone is still made anew if there are any files.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        if !Self::is_available(&root) {
+            return Err(Error::LibraryUnavailable(root));
+        }
+        Self::open(root)
+    }
+
+    /// Whether there is a library at `root`, or files to make one of.
+    #[must_use]
+    pub fn is_available(root: &Path) -> bool {
+        Self::has_index(root)
+            || std::fs::read_dir(root).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name() != std::ffi::OsStr::new(INDEX_DIR))
+            })
+    }
+
+    /// Whether the index of the library at `root` is there. While a library
+    /// is open, `false` means that its folder went away.
+    #[must_use]
+    pub fn has_index(root: &Path) -> bool {
+        root.join(INDEX_DIR).join(INDEX_FILE).is_file()
+    }
+
+    /// Moves an index that can't be opened out of the way, so the next
+    /// [`Library::open`] makes a new one, to be filled by
+    /// [`Library::scan`]. No connection to it may be open.
+    pub fn set_index_aside(root: &Path) -> Result<()> {
+        let dir = root.join(INDEX_DIR);
+        // The log first: with a new index of the same name, it would be
+        // taken for that one's.
+        for suffix in ["-wal", "-shm", ""] {
+            let name = format!("{INDEX_FILE}{suffix}");
+            match std::fs::rename(dir.join(&name), dir.join(format!("{name}.bak"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if this library's folder went away since it was opened.
+    fn check_available(&self) -> Result<()> {
+        let in_memory = self.conn.path().is_none_or(str::is_empty);
+        if in_memory || Self::has_index(&self.root) {
+            Ok(())
+        } else {
+            Err(Error::LibraryUnavailable(self.root.clone()))
+        }
+    }
+
     /// A library at `root` whose index is in memory only, for tests.
     pub fn open_in_memory(root: impl Into<PathBuf>) -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(db_err)?;
@@ -259,13 +354,24 @@ impl Library {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
             .map_err(db_err)?;
         // With WAL, NORMAL is safe against corruption; a power cut may lose
-        // the last commits, which a rescan (#18) recovers from the files.
+        // the last commits, which a rescan recovers from the files.
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_err)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(db_err)?;
+        // Taking the write lock up front waits for another connection's
+        // transaction; taking it after a read would fail at once instead.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
+        let is_new = schema::version(&conn)? == 0;
         schema::migrate(&mut conn)?;
-        Ok(Self { root, conn })
+        let mut library = Self { root, conn };
+        if is_new {
+            // The index may have been deleted. Without this, the next change
+            // to a category or tag would write a `labels.json` without the
+            // ones there were.
+            library.restore_definitions()?;
+        }
+        Ok(library)
     }
 
     /// The library folder.
@@ -292,6 +398,8 @@ impl Library {
     /// This does the slow work (encoding); call it through a [`Writer`]
     /// from UI code.
     pub fn save(&self, capture: &NewCapture, format: ImageFormat) -> Result<Screenshot> {
+        // Or the file would go into the folder a drive is mounted on.
+        self.check_available()?;
         let bytes = layout::encode(&capture.image, format)?;
         let label = capture
             .source_app
@@ -317,12 +425,13 @@ impl Library {
             edited_at: None,
             category,
         };
-        // The file is safely on disk even if indexing fails; a rescan (#18)
-        // picks it up.
-        let id = self.insert(&record)?;
-        if category.is_some()
-            && let Err(e) = self.write_sidecars(&[id])
-        {
+        // The file is safely on disk even if indexing fails; a rescan picks
+        // it up. One running now may have done so already, with less to go
+        // by.
+        let modified = scan::modified_at(&self.file_path(&record));
+        let id = Self::insert_with(&self.conn, &record, modified, OnConflict::Replace)?
+            .ok_or_else(|| Error::Database("the capture was not indexed".into()))?;
+        if let Err(e) = self.write_sidecars(&[id]) {
             tracing::warn!(error = %e, id, "could not write the sidecar of a new capture");
         }
         Ok(Screenshot { id, record })
@@ -337,12 +446,20 @@ impl Library {
         format: ImageFormat,
         bytes: &[u8],
     ) -> Result<String> {
-        for n in 1..=MAX_SAME_NAME {
-            let relative = format!(
+        self.write_free_name(bytes, |n| {
+            format!(
                 "{}.{}",
                 layout::relative_stem(captured_at, label, n),
                 format.extension()
-            );
+            )
+        })
+    }
+
+    /// Writes `bytes` under the first free one of the relative paths
+    /// `name(1)`, `name(2)`, … and returns it.
+    fn write_free_name(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
+        for n in 1..=MAX_SAME_NAME {
+            let relative = name(n);
             match layout::write_new(&layout::absolute(&self.root, &relative), bytes) {
                 Ok(()) => return Ok(relative),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -351,7 +468,7 @@ impl Library {
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "too many captures with the same name",
+            "too many files with the same name",
         )
         .into())
     }
@@ -359,7 +476,7 @@ impl Library {
     /// Adds an index entry for a file that is already in the library folder.
     /// Returns its id.
     pub fn insert(&self, record: &Record) -> Result<i64> {
-        Self::insert_with(&self.conn, record)
+        Self::insert_with(&self.conn, record, None, OnConflict::Fail).map(Option::unwrap_or_default)
     }
 
     /// Adds many index entries in one transaction, much faster than
@@ -368,38 +485,53 @@ impl Library {
         let tx = self.conn.transaction().map_err(db_err)?;
         let ids = records
             .iter()
-            .map(|r| Self::insert_with(&tx, r))
+            .map(|r| {
+                Self::insert_with(&tx, r, None, OnConflict::Fail).map(Option::unwrap_or_default)
+            })
             .collect::<Result<_>>()?;
         tx.commit().map_err(db_err)?;
         Ok(ids)
     }
 
-    fn insert_with(conn: &Connection, r: &Record) -> Result<i64> {
+    /// Adds an index entry; `None` if there is one for the path already and
+    /// that was to be kept.
+    fn insert_with(
+        conn: &Connection,
+        r: &Record,
+        modified_at: Option<i64>,
+        on_conflict: OnConflict,
+    ) -> Result<Option<i64>> {
         let mut stmt = conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "INSERT INTO screenshots (path, captured_at, width, height, file_size, \
                  source_app, window_title, capture_mode, content_hash, favourite, edited_at, \
-                 name, category_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )
+                 name, category_id, modified_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 {} RETURNING id",
+                on_conflict.clause()
+            ))
             .map_err(db_err)?;
-        stmt.execute(params![
-            r.path,
-            to_millis(r.captured_at),
-            r.width,
-            r.height,
-            i64::try_from(r.file_size).unwrap_or(i64::MAX),
-            r.source_app,
-            r.window_title,
-            r.mode.as_str(),
-            r.content_hash,
-            r.favourite,
-            r.edited_at.map(to_millis),
-            r.path.rsplit('/').next().unwrap_or_default(),
-            r.category,
-        ])
-        .map_err(db_err)?;
-        Ok(conn.last_insert_rowid())
+        stmt.query_row(
+            params![
+                r.path,
+                to_millis(r.captured_at),
+                r.width,
+                r.height,
+                i64::try_from(r.file_size).unwrap_or(i64::MAX),
+                r.source_app,
+                r.window_title,
+                r.mode.as_str(),
+                r.content_hash,
+                r.favourite,
+                r.edited_at.map(to_millis),
+                r.path.rsplit('/').next().unwrap_or_default(),
+                r.category,
+                modified_at,
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)
     }
 
     /// The screenshot with this id.
@@ -481,14 +613,15 @@ impl Library {
         if changed == 0 {
             return Err(Error::ScreenshotNotFound(id));
         }
-        Ok(())
+        self.write_sidecars(&[id])
     }
 
-    /// Deletes a screenshot's file and its index entry.
+    /// Deletes a screenshot's file for good, and its index entry; see
+    /// [`Library::trash`] to move it to the trash instead.
     ///
     /// The file goes first: if it can't be removed the entry stays, so the
     /// index never loses track of a file that is still there. A file that
-    /// is already gone is not an error. (Moving to the trash instead is #18.)
+    /// is already gone is not an error.
     pub fn delete(&self, id: i64) -> Result<()> {
         let screenshot = self.get(id)?;
         match std::fs::remove_file(self.file_path(&screenshot)) {
@@ -496,25 +629,40 @@ impl Library {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        // Its tags go with it (ON DELETE CASCADE).
-        self.conn
-            .execute("DELETE FROM screenshots WHERE id = ?1", [id])
-            .map_err(db_err)?;
         if let Err(e) = sidecar::remove(&self.file_path(&screenshot)) {
             tracing::warn!(error = %e, id, "could not remove the sidecar");
         }
-        // Identical files share a thumbnail, so it goes with the last one.
+        self.remove_entry(id)
+    }
+
+    /// Removes the index entry of a screenshot whose file is gone, and its
+    /// thumbnail.
+    fn remove_entry(&self, id: i64) -> Result<()> {
+        // Its tags go with it (ON DELETE CASCADE).
+        let hash: Option<String> = self
+            .conn
+            .prepare_cached("DELETE FROM screenshots WHERE id = ?1 RETURNING content_hash")
+            .map_err(db_err)?
+            .query_row([id], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        hash.map_or(Ok(()), |hash| self.remove_unused_thumbnail(&hash))
+    }
+
+    /// Removes the thumbnail for a content hash unless a screenshot still
+    /// has it: identical files share one.
+    fn remove_unused_thumbnail(&self, content_hash: &str) -> Result<()> {
         let shared: bool = self
             .conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM screenshots WHERE content_hash = ?1)",
-                [&screenshot.content_hash],
+                [content_hash],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
-        if !shared && let Err(e) = self.thumbs().remove(&screenshot.content_hash) {
+        if !shared && let Err(e) = self.thumbs().remove(content_hash) {
             // Only space is lost; the thumbnail is never shown again.
-            tracing::warn!(error = %e, id, "could not remove thumbnail");
+            tracing::warn!(error = %e, "could not remove thumbnail");
         }
         Ok(())
     }

@@ -10,6 +10,10 @@ use pixelpouch_library::{Kind, Rgb, Screenshot};
 
 use crate::library_labels::{self, CategoryPick, Labels};
 
+/// Undoes the last delete.
+pub const UNDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+
 /// Something the user asked of one or more screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -22,6 +26,8 @@ pub enum Command {
     Reveal(Vec<Screenshot>),
     /// Asks for confirmation first.
     Delete(Vec<Screenshot>),
+    /// Bring back what was deleted last.
+    UndoDelete,
     /// Star (`true`) or unstar them.
     Favourite(Vec<Screenshot>, bool),
     /// Put the screenshots with these ids in a category, or in none.

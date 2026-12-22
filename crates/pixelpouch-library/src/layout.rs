@@ -46,6 +46,14 @@ pub fn relative_stem(captured_at: SystemTime, label: &str, n: u32) -> String {
     stem
 }
 
+/// The folder for what was captured then, `YYYY/MM`.
+#[must_use]
+pub fn month_folder(captured_at: SystemTime) -> String {
+    let stem = relative_stem(captured_at, "", 1);
+    stem.rsplit_once('/')
+        .map_or(String::new(), |(folder, _)| folder.to_owned())
+}
+
 /// Makes `label` safe as part of a file name on every platform: letters,
 /// digits, `-`, `_` and `.` are kept, runs of anything else become one `-`,
 /// and leading or trailing separators and dots are trimmed.
@@ -69,6 +77,40 @@ pub fn sanitize_label(label: &str) -> String {
     }
     out.trim_matches(|c| matches!(c, '-' | '_' | '.'))
         .to_owned()
+}
+
+/// Reads back what [`relative_stem`] put in a file name: when it was taken,
+/// to the second, and the label. `None` for any other name.
+#[must_use]
+pub fn parse_name(name: &str) -> Option<(SystemTime, String)> {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let (time, rest) = (stem.get(..19)?, stem.get(19..)?);
+    let at = jiff::civil::DateTime::strptime("%Y-%m-%d_%H-%M-%S", time)
+        .ok()?
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .ok()?
+        .timestamp();
+    let label = match rest.strip_prefix('_') {
+        Some(label) => label,
+        None if rest.is_empty() || rest.starts_with('-') => rest,
+        None => return None,
+    };
+    let is_counter = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let label = match label.rsplit_once('-') {
+        Some((label, n)) if is_counter(n) => label,
+        _ => label,
+    };
+    Some((crate::from_millis(at.as_millisecond()), label.to_owned()))
+}
+
+/// Whether the library takes a file with this name for a screenshot.
+#[must_use]
+pub fn is_image_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["png", "jpg", "jpeg", "webp"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 /// Turns a stored '/'-separated relative path into a path under `root`.
@@ -171,6 +213,19 @@ mod tests {
     fn empty_label_is_left_out() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
         assert!(!relative_stem(at, "???", 1).ends_with('_'));
+    }
+
+    #[test]
+    fn names_are_read_back() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        for (label, n) in [("Visual-Studio-Code", 1), ("region", 3), ("", 1), ("", 2)] {
+            let stem = relative_stem(at, label, n);
+            let name = format!("{}.png", stem.rsplit('/').next().expect("name"));
+            assert_eq!(parse_name(&name), Some((at, label.to_owned())), "{name}");
+        }
+        for other in ["photo.png", "2026-13-40_10-00-00_x.png", "é.png", ""] {
+            assert_eq!(parse_name(other), None, "{other}");
+        }
     }
 
     #[test]

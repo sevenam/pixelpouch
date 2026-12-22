@@ -115,7 +115,7 @@ fn categories_are_assigned_counted_and_kept_in_sidecars() {
     assert!(sidecar(&lib, "b.png").is_none());
 
     lib.set_category(&[1], None).expect("clear");
-    assert!(sidecar(&lib, "a.png").is_none(), "empty sidecars go");
+    assert_eq!(sidecar(&lib, "a.png").expect("sidecar").category, None);
     assert!(lib.set_category(&[1], Some(99)).is_err());
 }
 
@@ -198,7 +198,8 @@ fn deleting_a_category_or_tag_takes_it_off_everything() {
     assert!(lib.rules().expect("rules").is_empty());
     assert_eq!(lib.get(1).expect("get").category, None);
     assert!(lib.tags_of(&[1, 3]).expect("tags").is_empty());
-    assert!(sidecar(&lib, "a.png").is_none());
+    let sc = sidecar(&lib, "a.png").expect("sidecar");
+    assert!(sc.category.is_none() && sc.tags.is_empty());
 }
 
 #[test]
@@ -252,8 +253,7 @@ fn rules_categorise_new_captures() {
     assert!(!sidecar::path_for(&file).exists());
 }
 
-/// Throws the index away and indexes the same files again, as a rebuild
-/// (#18) will.
+/// Throws the index away and indexes the same files again.
 fn rebuild(dir: &tempfile::TempDir, lib: Library) -> Library {
     drop(lib);
     for f in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
@@ -322,7 +322,11 @@ fn labels_survive_an_index_rebuild() {
     let categories = lib.labels(Kind::Category).expect("labels");
 
     let mut lib = rebuild(&dir, lib);
-    assert!(lib.labels(Kind::Category).expect("labels").is_empty());
+    assert!(
+        by_path(&lib)
+            .iter()
+            .all(|(_, c, t)| c.is_none() && t.is_empty())
+    );
     let report = lib.restore_labels().expect("restore");
     assert_eq!(
         report,

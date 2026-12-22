@@ -324,6 +324,7 @@ fn page_from_50k_items_is_fast() {
 #[test]
 fn writer_saves_in_the_background_in_order() {
     let dir = tempfile::tempdir().expect("dir");
+    drop(Library::open(dir.path()).expect("make it"));
     let results = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&results);
     let writer = Writer::spawn(dir.path(), move |r| {
@@ -379,4 +380,45 @@ fn writer_reports_a_library_it_cannot_open() {
     drop(writer);
     let results = results.lock().expect("lock");
     assert!(results[0].is_err());
+}
+
+#[test]
+fn a_library_that_went_away_is_not_made_anew() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().join("drive");
+    let gone = |r: Result<Library>| matches!(r, Err(Error::LibraryUnavailable(p)) if p == root);
+    assert!(gone(Library::open_existing(&root)), "no folder");
+    std::fs::create_dir(&root).expect("mkdir");
+    assert!(gone(Library::open_existing(&root)), "an empty mount point");
+    std::fs::write(root.join("a.png"), b"x").expect("write");
+    let lib = Library::open_existing(&root).expect("files to index");
+
+    // Unplugged while it is open: nothing is written in its place. (Windows
+    // doesn't let a folder with an open file in it be renamed.)
+    if cfg!(windows) {
+        return;
+    }
+    std::fs::rename(&root, dir.path().join("elsewhere")).expect("unplug");
+    std::fs::create_dir(&root).expect("mount point");
+    let saved = lib.save(&capture(1_790_000_000, None), ImageFormat::Png);
+    assert!(matches!(saved, Err(Error::LibraryUnavailable(_))));
+    assert_eq!(std::fs::read_dir(&root).expect("ls").count(), 0);
+}
+
+#[test]
+fn a_broken_index_can_be_set_aside() {
+    let dir = tempfile::tempdir().expect("dir");
+    let saved = {
+        let lib = Library::open(dir.path()).expect("open");
+        lib.save(&capture(1_790_000_000, Some("App")), ImageFormat::Png)
+            .expect("save")
+    };
+    let index = dir.path().join(INDEX_DIR).join(INDEX_FILE);
+    std::fs::write(&index, "this is no database, however long it goes on for").expect("break");
+    assert!(matches!(Library::open(dir.path()), Err(Error::Database(_))));
+    Library::set_index_aside(dir.path()).expect("aside");
+    let mut lib = Library::open(dir.path()).expect("new");
+    let report = lib.scan(&Task::QUIET).expect("scan");
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(lib.get(report.added[0]).expect("get").record, saved.record);
 }

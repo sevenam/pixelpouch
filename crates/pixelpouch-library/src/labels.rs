@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::sidecar::{self, LabelRef};
+use crate::sidecar::{self, CaptureInfo, LabelRef, Sidecar};
 use crate::{Error, INDEX_DIR, Library, Result, db_err, layout};
 
 /// A colour, as red, green and blue.
@@ -190,7 +190,7 @@ fn definitions_path(root: &Path) -> PathBuf {
 }
 
 /// Writes `labels.json` from the index as `conn` sees it.
-fn write_definitions(conn: &Connection, root: &Path) -> Result<()> {
+pub(crate) fn write_definitions(conn: &Connection, root: &Path) -> Result<()> {
     let list = |kind: Kind| -> Result<Vec<Definition>> {
         let mut stmt = conn
             .prepare_cached(&format!(
@@ -674,65 +674,44 @@ impl Library {
 
     /// Writes the sidecars of these screenshots from the index. The index
     /// has already changed, so a failure is reported as
-    /// [`Error::Sidecar`] after trying them all.
+    /// [`Error::Sidecar`] after trying them all; the next rescan tries
+    /// those again.
     pub(crate) fn write_sidecars(&self, ids: &[i64]) -> Result<()> {
         let mut failed = 0;
         let mut first = None;
         for chunk in ids.chunks(CHUNK) {
             let marks = vec!["?"; chunk.len()].join(",");
-            let mut stmt = self
-                .conn
-                .prepare_cached(&format!(
-                    "SELECT s.id, s.path, c.uid, c.name FROM screenshots s \
-                     LEFT JOIN categories c ON c.id = s.category_id WHERE s.id IN ({marks})"
-                ))
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk), |r| {
-                    let category = match (r.get(2)?, r.get(3)?) {
-                        (Some(id), Some(name)) => Some(LabelRef { id, name }),
-                        _ => None,
-                    };
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, category))
-                })
-                .map_err(db_err)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(db_err)?;
-            let mut stmt = self
-                .conn
-                .prepare_cached(&format!(
-                    "SELECT st.screenshot_id, t.uid, t.name FROM screenshot_tags st \
-                     JOIN tags t ON t.id = st.tag_id WHERE st.screenshot_id IN ({marks}) \
-                     ORDER BY t.name COLLATE NOCASE"
-                ))
-                .map_err(db_err)?;
-            let mut tags: HashMap<i64, Vec<LabelRef>> = HashMap::new();
-            let tag_rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk), |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        LabelRef {
-                            id: r.get(1)?,
-                            name: r.get(2)?,
-                        },
-                    ))
-                })
-                .map_err(db_err)?;
-            for row in tag_rows {
-                let (s, t) = row.map_err(db_err)?;
-                tags.entry(s).or_default().push(t);
-            }
-            for (id, path, category) in rows {
+            let rows = self.sidecar_rows(chunk, &marks)?;
+            let mut tags = self.tag_refs(chunk, &marks)?;
+            let mut outdated = Vec::new();
+            for (id, path, known) in rows {
                 let file = layout::absolute(&self.root, &path);
                 let tags = tags.remove(&id).unwrap_or_default();
                 if let Err(e) = sidecar::update(&file, |s| {
-                    s.category = category;
+                    s.capture = known.capture;
+                    s.favourite = known.favourite;
+                    s.edited_at = known.edited_at;
+                    s.annotation_text = known.annotation_text;
+                    s.category = known.category;
                     s.tags = tags;
                 }) {
                     tracing::warn!(error = %e, id, "could not write a sidecar");
                     failed += 1;
                     first.get_or_insert_with(|| e.to_string());
+                    outdated.push(id);
                 }
+            }
+            self.conn
+                .prepare_cached(&format!(
+                    "UPDATE screenshots SET in_sidecar = 1 WHERE in_sidecar = 0 AND id IN ({marks})"
+                ))
+                .map_err(db_err)?
+                .execute(rusqlite::params_from_iter(chunk))
+                .map_err(db_err)?;
+            for id in outdated {
+                self.conn
+                    .execute("UPDATE screenshots SET in_sidecar = 0 WHERE id = ?1", [id])
+                    .map_err(db_err)?;
             }
         }
         match first {
@@ -741,80 +720,194 @@ impl Library {
         }
     }
 
+    /// What the sidecars of these screenshots should say, but for their
+    /// tags, with their ids and paths.
+    fn sidecar_rows(&self, ids: &[i64], marks: &str) -> Result<Vec<(i64, String, Sidecar)>> {
+        let time = |ms: i64| sidecar::format_time(crate::from_millis(ms));
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT s.id, s.path, c.uid, c.name, s.captured_at, s.capture_mode, \
+                 s.source_app, s.window_title, s.favourite, s.edited_at, x.annotations \
+                 FROM screenshots s LEFT JOIN categories c ON c.id = s.category_id \
+                 LEFT JOIN screenshot_texts x ON x.screenshot_id = s.id WHERE s.id IN ({marks})"
+            ))
+            .map_err(db_err)?
+            .query_map(rusqlite::params_from_iter(ids), |r| {
+                let category = match (r.get(2)?, r.get(3)?) {
+                    (Some(id), Some(name)) => Some(LabelRef { id, name }),
+                    _ => None,
+                };
+                let known = Sidecar {
+                    capture: Some(CaptureInfo {
+                        at: time(r.get(4)?),
+                        mode: r.get(5)?,
+                        source_app: r.get(6)?,
+                        window_title: r.get(7)?,
+                    }),
+                    favourite: r.get(8)?,
+                    edited_at: r.get::<_, Option<i64>>(9)?.map(time),
+                    annotation_text: r.get(10)?,
+                    category,
+                    ..Sidecar::default()
+                };
+                Ok((r.get(0)?, r.get(1)?, known))
+            })
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_err)
+    }
+
+    /// The tags of these screenshots, as sidecars name them.
+    fn tag_refs(&self, ids: &[i64], marks: &str) -> Result<HashMap<i64, Vec<LabelRef>>> {
+        let mut tags: HashMap<i64, Vec<LabelRef>> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT st.screenshot_id, t.uid, t.name FROM screenshot_tags st \
+                 JOIN tags t ON t.id = st.tag_id WHERE st.screenshot_id IN ({marks}) \
+                 ORDER BY t.name COLLATE NOCASE"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    LabelRef {
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                    },
+                ))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (s, t) = row.map_err(db_err)?;
+            tags.entry(s).or_default().push(t);
+        }
+        Ok(tags)
+    }
+
+    /// Reads the names, colours, rules and replacements in `labels.json`
+    /// into a new index. A file that can't be read is set aside, so that the
+    /// library can still be opened; the names in the sidecars are used then.
+    pub(crate) fn restore_definitions(&mut self) -> Result<()> {
+        let definitions = match read_definitions(&self.root) {
+            Ok(Some(d)) => d,
+            Ok(None) => return Ok(()),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let path = definitions_path(&self.root);
+                let backup = path.with_extension("json.bak");
+                tracing::warn!(error = %e, backup = %backup.display(), "setting labels.json aside");
+                std::fs::rename(&path, &backup)?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let tx = self.conn.transaction().map_err(db_err)?;
+        define(&tx, &definitions, &mut HashMap::new())?;
+        tx.commit().map_err(db_err)
+    }
+
     /// Reads categories, tags and rules back from `labels.json` and every
     /// indexed screenshot's sidecar, after the index was rebuilt from the
-    /// files (#18). A sidecar naming a category or tag that was merged
+    /// files. A sidecar naming a category or tag that was merged
     /// gets the one it was merged into; one that was deleted is ignored.
     /// If `labels.json` is gone too, the names in the sidecars are used.
     pub fn restore_labels(&mut self) -> Result<RestoreReport> {
-        let definitions = read_definitions(&self.root)?.unwrap_or_default();
         let root = self.root.clone();
         let tx = self.conn.transaction().map_err(db_err)?;
-        let mut report = RestoreReport::default();
-        let mut known: HashMap<(Kind, String), i64> = HashMap::new();
-        for (kind, list) in [
-            (Kind::Category, &definitions.categories),
-            (Kind::Tag, &definitions.tags),
-        ] {
-            for d in list {
-                let Ok(name) = clean_name(&d.name) else {
-                    continue;
-                };
-                let id = restore_one(&tx, kind, &d.id, &name, from_hex(&d.color))?;
-                known.insert((kind, d.id.clone()), id);
-            }
-        }
-        for (uid, by) in &definitions.replaced {
-            tx.execute(
-                "INSERT OR REPLACE INTO label_replacements (uid, replaced_by) VALUES (?1, ?2)",
-                params![uid, by],
-            )
-            .map_err(db_err)?;
-        }
-        for rule in &definitions.rules {
-            if let Some(c) = known.get(&(Kind::Category, rule.category.clone())) {
-                tx.execute(
-                    "INSERT OR REPLACE INTO category_rules (source_app, category_id) \
-                     VALUES (?1, ?2)",
-                    params![rule.source_app, c],
-                )
-                .map_err(db_err)?;
-            }
-        }
-
-        restore_screenshots(&tx, &root, &mut known, &mut report)?;
-        let n = |kind: Kind| -> Result<usize> {
-            tx.query_row(&format!("SELECT count(*) FROM {}", kind.table()), [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map(|n| usize::try_from(n).unwrap_or_default())
-            .map_err(db_err)
-        };
-        report.categories = n(Kind::Category)?;
-        report.tags = n(Kind::Tag)?;
-        write_definitions(&tx, &root)?;
+        let report = restore_all(&tx, &root)?;
         tx.commit().map_err(db_err)?;
         Ok(report)
     }
 }
 
-/// Gives each indexed screenshot the category and tags its sidecar names.
+/// [`Library::restore_labels`], within a transaction.
+pub(crate) fn restore_all(tx: &Connection, root: &Path) -> Result<RestoreReport> {
+    let definitions = read_definitions(root)?.unwrap_or_default();
+    let mut report = RestoreReport::default();
+    let mut known = HashMap::new();
+    define(tx, &definitions, &mut known)?;
+    let ids: Vec<i64> = tx
+        .prepare("SELECT id FROM screenshots")
+        .map_err(db_err)?
+        .query_map([], |r| r.get(0))
+        .map_err(db_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_err)?;
+    restore_screenshots(tx, root, &ids, &mut known, &mut report)?;
+    let n = |kind: Kind| -> Result<usize> {
+        tx.query_row(&format!("SELECT count(*) FROM {}", kind.table()), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|n| usize::try_from(n).unwrap_or_default())
+        .map_err(db_err)
+    };
+    report.categories = n(Kind::Category)?;
+    report.tags = n(Kind::Tag)?;
+    write_definitions(tx, root)?;
+    Ok(report)
+}
+
+/// Gives new index entries the category and tags their sidecars name,
+/// making those the index doesn't have.
+pub(crate) fn restore_some(tx: &Connection, root: &Path, ids: &[i64]) -> Result<()> {
+    let mut report = RestoreReport::default();
+    restore_screenshots(tx, root, ids, &mut HashMap::new(), &mut report)?;
+    if report.screenshots > 0 {
+        write_definitions(tx, root)?;
+    }
+    Ok(())
+}
+
+/// Puts everything in `labels.json` into the index.
+fn define(tx: &Connection, definitions: &Definitions, known: &mut KnownLabels) -> Result<()> {
+    for (kind, list) in [
+        (Kind::Category, &definitions.categories),
+        (Kind::Tag, &definitions.tags),
+    ] {
+        for d in list {
+            let Ok(name) = clean_name(&d.name) else {
+                continue;
+            };
+            let id = restore_one(tx, kind, &d.id, &name, from_hex(&d.color))?;
+            known.insert((kind, d.id.clone()), id);
+        }
+    }
+    for (uid, by) in &definitions.replaced {
+        tx.execute(
+            "INSERT OR REPLACE INTO label_replacements (uid, replaced_by) VALUES (?1, ?2)",
+            params![uid, by],
+        )
+        .map_err(db_err)?;
+    }
+    for rule in &definitions.rules {
+        if let Some(c) = known.get(&(Kind::Category, rule.category.clone())) {
+            tx.execute(
+                "INSERT OR REPLACE INTO category_rules (source_app, category_id) VALUES (?1, ?2)",
+                params![rule.source_app, c],
+            )
+            .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ids of categories and tags by uid.
+type KnownLabels = HashMap<(Kind, String), i64>;
+
+/// Gives these screenshots the category and tags their sidecars name.
 fn restore_screenshots(
     tx: &Connection,
     root: &Path,
-    known: &mut HashMap<(Kind, String), i64>,
+    ids: &[i64],
+    known: &mut KnownLabels,
     report: &mut RestoreReport,
 ) -> Result<()> {
-    let screenshots: Vec<(i64, String)> = {
-        let mut stmt = tx
-            .prepare("SELECT id, path FROM screenshots")
-            .map_err(db_err)?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(db_err)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db_err)?
-    };
-    for (id, path) in screenshots {
+    let mut stmt = tx
+        .prepare_cached("SELECT path FROM screenshots WHERE id = ?1")
+        .map_err(db_err)?;
+    for &id in ids {
+        let path: String = stmt.query_row([id], |r| r.get(0)).map_err(db_err)?;
         let sidecar = match sidecar::read(&layout::absolute(root, &path)) {
             Ok(Some(s)) => s,
             Ok(None) => continue,
@@ -856,7 +949,7 @@ fn restore_screenshots(
 /// is made from the sidecar's name.
 fn resolve(
     tx: &Connection,
-    known: &mut HashMap<(Kind, String), i64>,
+    known: &mut KnownLabels,
     kind: Kind,
     r: &LabelRef,
 ) -> Result<Option<i64>> {

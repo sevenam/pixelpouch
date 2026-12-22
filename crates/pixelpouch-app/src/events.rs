@@ -10,6 +10,8 @@ use std::sync::mpsc;
 use eframe::egui;
 
 use crate::app::{CaptureKind, Section};
+use crate::library_location::MoveNews;
+use crate::library_upkeep::News;
 
 /// Something the user asked the app to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,10 @@ pub enum Event {
     /// The text in this screenshot was read; `None` if only how the text
     /// reader is doing changed.
     TextRead(Option<i64>),
+    /// The thread that looks after the library's folder has something to say.
+    Upkeep(News),
+    /// Moving the library to another folder got further.
+    Move(Box<MoveNews>),
 }
 
 /// Hands events to the UI thread and wakes it.

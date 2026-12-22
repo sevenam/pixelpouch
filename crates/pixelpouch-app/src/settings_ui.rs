@@ -1,9 +1,12 @@
 //! The Settings screen.
 
+use std::path::PathBuf;
+
 use eframe::egui;
 use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
+use crate::library_upkeep::{Activity, Work};
 use crate::text_reader;
 
 /// How the parts of the app that talk to the OS are doing.
@@ -14,12 +17,44 @@ pub struct SystemStatus<'a> {
     pub autostart_error: Option<&'a str>,
     /// `None` when reading text is turned off.
     pub text_reader: Option<text_reader::Status>,
+    pub library: LibraryStatus,
 }
 
-/// Draws the settings form, editing `settings` in place.
-pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {
+/// How the library is doing.
+#[derive(Debug)]
+pub struct LibraryStatus {
+    /// Whether it is open.
+    pub open: bool,
+    /// What is being done to it in the background.
+    pub activity: Option<Activity>,
+}
+
+/// Something to be done with the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryRequest {
+    /// Keep it in this folder from now on.
+    Relocate(PathBuf),
+    Rescan,
+    /// Asks for confirmation first.
+    Rebuild,
+    /// Copy the images in this folder into it.
+    Import(PathBuf),
+    /// Stop what is being done to it.
+    Cancel,
+}
+
+/// Draws the settings form, editing `settings` in place. Returns what was
+/// asked for the library, whose folder isn't changed here.
+pub fn show(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    status: &SystemStatus<'_>,
+) -> Option<LibraryRequest> {
+    let mut request = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        section(ui, "Library", |ui| library(ui, settings));
+        section(ui, "Library", |ui| {
+            request = library(ui, settings, &status.library);
+        });
         section(ui, "Text in screenshots", |ui| {
             text(ui, settings, status.text_reader.as_ref());
         });
@@ -29,6 +64,7 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_
         });
         section(ui, "System", |ui| system(ui, settings, status));
     });
+    request
 }
 
 fn system(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {
@@ -66,31 +102,99 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.separator();
 }
 
-fn library(ui: &mut egui::Ui, settings: &mut Settings) {
+fn library(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    status: &LibraryStatus,
+) -> Option<LibraryRequest> {
+    let mut request = None;
+    let pick = |title: &str| {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .set_directory(&settings.library_dir)
+            .pick_folder()
+    };
     ui.label("Screenshots are saved in:");
     ui.horizontal(|ui| {
         ui.monospace(settings.library_dir.display().to_string());
     });
-    ui.horizontal(|ui| {
-        if ui.button("Choose folder…").clicked()
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_title("Choose library folder")
-                .set_directory(&settings.library_dir)
-                .pick_folder()
-        {
-            settings.library_dir = dir;
-        }
-        let default_dir = default_library_dir();
-        if ui
-            .add_enabled(
-                settings.library_dir != default_dir,
-                egui::Button::new("Reset to default"),
-            )
-            .clicked()
-        {
-            settings.library_dir = default_dir;
-        }
+    let idle = status.activity.is_none_or(|a| a.work == Work::Scan);
+    ui.add_enabled_ui(idle, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .button("Change folder…")
+                .on_hover_text("Move the library, or switch to another one.")
+                .clicked()
+            {
+                request = pick("Choose library folder").map(LibraryRequest::Relocate);
+            }
+            let default_dir = default_library_dir();
+            if ui
+                .add_enabled(
+                    settings.library_dir != default_dir,
+                    egui::Button::new("Reset to default"),
+                )
+                .clicked()
+            {
+                request = Some(LibraryRequest::Relocate(default_dir));
+            }
+        });
     });
+    ui.add_space(4.0);
+    ui.add_enabled_ui(idle && status.open, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .button("Import folder…")
+                .on_hover_text(
+                    "Copies the images in a folder, and in the folders in it, into the library.",
+                )
+                .clicked()
+            {
+                request = pick("Choose a folder to import").map(LibraryRequest::Import);
+            }
+            if ui
+                .button("Rescan")
+                .on_hover_text(
+                    "Looks for files that were added, renamed or removed outside PixelPouch. \
+                     This happens by itself too, except on some network drives.",
+                )
+                .clicked()
+            {
+                request = Some(LibraryRequest::Rescan);
+            }
+            if ui
+                .button("Rebuild index…")
+                .on_hover_text("For when the library shows something that isn't right.")
+                .clicked()
+            {
+                request = Some(LibraryRequest::Rebuild);
+            }
+        });
+    });
+    if let Some(activity) = status.activity
+        && library_progress(ui, activity)
+    {
+        request = Some(LibraryRequest::Cancel);
+    }
+    request
+}
+
+/// How far the work on the library is. Returns whether to stop it.
+pub fn library_progress(ui: &mut egui::Ui, activity: Activity) -> bool {
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        #[allow(clippy::cast_precision_loss)]
+        let part = activity.done as f32 / activity.total.max(1) as f32;
+        ui.add(egui::ProgressBar::new(part).desired_width(120.0));
+        ui.weak(format!(
+            "{}: {} of {}",
+            activity.label(),
+            activity.done,
+            activity.total
+        ));
+        cancel = activity.work != Work::Scan && ui.small_button("Cancel").clicked();
+    });
+    cancel
 }
 
 fn text(ui: &mut egui::Ui, settings: &mut Settings, status: Option<&text_reader::Status>) {

@@ -193,6 +193,17 @@ const MIGRATIONS: &[&str] = &[
         words         TEXT NOT NULL
     ) STRICT;
     ",
+    // 6: library maintenance (#18). `modified_at` is the file's modification
+    // time when it was read, in milliseconds since the Unix epoch, so a
+    // rescan reads only the files that changed; NULL until a rescan has seen
+    // it. `in_sidecar` is whether the sidecar holds everything the index
+    // knows about the screenshot; a rescan writes those that don't.
+    "
+    ALTER TABLE screenshots ADD COLUMN modified_at INTEGER;
+    ALTER TABLE screenshots ADD COLUMN in_sidecar INTEGER NOT NULL DEFAULT 0
+        CHECK (in_sidecar IN (0, 1));
+    CREATE INDEX screenshots_not_in_sidecar ON screenshots (id) WHERE in_sidecar = 0;
+    ",
 ];
 
 /// The schema version this build creates and understands.
