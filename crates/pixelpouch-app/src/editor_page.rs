@@ -246,6 +246,8 @@ pub enum Asked {
     Close,
     /// Copy the screenshot as it is now, or save a copy.
     Share(Share),
+    /// Copy this text, which stands for so many annotations.
+    CopyObjects(String, usize),
     /// Drag it into another app; the mouse button is down.
     DragOut,
     /// Something else done to a screenshot in the library.
@@ -267,6 +269,8 @@ enum Action {
     ZoomBy(f32),
     Zoom(Zoom),
     Delete,
+    Copy,
+    Paste(String),
     Duplicate,
     Forward,
     Backward,
@@ -619,23 +623,30 @@ impl EditorPage {
         let mut zoom_by = None;
         let editor = &mut open.editor;
         for action in actions {
-            match *action {
+            match action {
                 Action::Ask(_)
                 | Action::Go(_)
                 | Action::Favourite
                 | Action::ToggleDetails
                 | Action::ToggleRecent
                 | Action::CopyText => {}
-                Action::Tool(tool) => editor.choose(tool),
+                Action::Tool(tool) => editor.choose(*tool),
                 Action::Undo if !editor.can_undo() => {
                     // Perhaps of deleting the screenshot before this one.
                     asked = Some(Asked::Command(Command::UndoDelete));
                 }
                 Action::Undo => editor.undo(),
                 Action::Redo => editor.redo(),
-                Action::ZoomBy(by) => zoom_by = Some(by),
-                Action::Zoom(to) => *zoom = to,
+                Action::ZoomBy(by) => zoom_by = Some(*by),
+                Action::Zoom(to) => *zoom = *to,
                 Action::Delete => editor.delete(),
+                Action::Copy => {
+                    asked = Some(match editor.copy() {
+                        Some(text) => Asked::CopyObjects(text, editor.selection().count()),
+                        None => Asked::Share(Share::Copy),
+                    });
+                }
+                Action::Paste(text) => editor.paste(text),
                 Action::Duplicate => editor.duplicate(),
                 Action::Forward => editor.bring_forward(),
                 Action::Backward => editor.send_backward(),
@@ -643,13 +654,13 @@ impl EditorPage {
                 Action::ToBack => editor.send_to_back(),
                 Action::SelectAll => editor.select_all(),
                 Action::EditText => editor.edit_selected(),
-                Action::Nudge(x, y) => editor.nudge(x, y),
+                Action::Nudge(x, y) => editor.nudge(*x, *y),
                 Action::Cancel => {
                     if !editor.cancel() {
                         asked = Some(Asked::Close);
                     }
                 }
-                Action::Restyle(change) => editor.restyle(change),
+                Action::Restyle(change) => editor.restyle(*change),
             }
         }
         let held = ui.input(|i| {
@@ -873,9 +884,9 @@ fn preview(
 
 /// The ways to get the screenshot out.
 fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    let copy = ui
-        .button("Copy")
-        .on_hover_text("Copy the screenshot with everything on it (Ctrl+C)");
+    let copy = ui.button("Copy").on_hover_text(
+        "Copy the screenshot with everything on it (Ctrl+C, when nothing or all is selected)",
+    );
     if copy.clicked() {
         // Or the keys would go to the button from now on.
         copy.surrender_focus();
@@ -1175,7 +1186,8 @@ fn typing(ui: &egui::Ui, editor: &mut Editor) {
     let is_mac = ui.ctx().os().is_mac();
     for event in ui.input(|i| i.filtered_events(&filter)) {
         match event {
-            egui::Event::Text(text) | egui::Event::Paste(text) => editor.insert(&text),
+            egui::Event::Text(text) => editor.insert(&text),
+            egui::Event::Paste(text) => editor.paste(&text),
             egui::Event::Copy | egui::Event::Cut => {
                 let selected = editor.selected_text();
                 if !selected.is_empty() {
@@ -1289,8 +1301,15 @@ fn keyboard(ui: &egui::Ui, has_selection: bool, actions: &mut Vec<Action>) {
         });
     }
     if library_actions::copy_requested(ui) {
-        actions.push(Action::Ask(Asked::Share(Share::Copy)));
+        actions.push(Action::Copy);
     }
+    ui.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Paste(text) = event {
+                actions.push(Action::Paste(text.clone()));
+            }
+        }
+    });
     // Shift makes other keys of the brackets.
     let bracket = |i: &mut egui::InputState, shortcut: egui::KeyboardShortcut, shifted| {
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -1529,11 +1548,33 @@ fn typed(ui: &egui::Ui, painter: &egui::Painter, editor: &Editor, view: &View, p
     }
 }
 
+/// A dashed line around the image, seen on any background.
+fn dashed_border(painter: &egui::Painter, image: egui::Rect) {
+    // Zoomed in, only what is near the view is worth cutting into dashes.
+    let rect = image.expand(1.0).intersect(painter.clip_rect().expand(8.0));
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    painter.line(
+        corners.to_vec(),
+        egui::Stroke::new(2.0, egui::Color32::WHITE),
+    );
+    let line = egui::Stroke::new(2.0, ACCENT);
+    painter.extend(egui::Shape::dashed_line(&corners, line, 6.0, 5.0));
+}
+
 /// Marks what is selected.
 fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f32) {
     let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
     let to_rect =
         |r: pixelpouch_editor::Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
+    if editor.is_whole_selected() {
+        dashed_border(painter, view.image);
+    }
     let line = egui::Stroke::new(1.0, ACCENT);
     let handles = editor.handles();
     // One object has its handles; several get a frame each.

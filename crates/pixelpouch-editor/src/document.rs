@@ -300,7 +300,7 @@ impl Object {
         }
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut map = self.other.clone();
         let mut set = |key: &str, value: Value| {
             map.insert(key.to_owned(), value);
