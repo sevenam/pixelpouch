@@ -10,6 +10,9 @@
 //! }
 //! ```
 //!
+//! An arrow may also have `"head": "open"`, and `"double": true` for a head at
+//! both ends.
+//!
 //! Objects are listed from the back to the front. What this build doesn't
 //! know, such as a type or a key from a newer one, is kept as it is. A
 //! change that older builds must not touch gets a new [`VERSION`]; they then
@@ -113,6 +116,24 @@ impl Style {
     }
 }
 
+/// What the head of an arrow looks like.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Head {
+    /// A solid triangle.
+    #[default]
+    Filled,
+    /// Two lines.
+    Open,
+}
+
+/// What is at the ends of an arrow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ends {
+    pub head: Head,
+    /// There is a head at the tail as well.
+    pub double: bool,
+}
+
 /// What an object is, and where.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -120,6 +141,7 @@ pub enum Shape {
         from: Point,
         /// Where its tip is.
         to: Point,
+        ends: Ends,
     },
     /// The outline of a rectangle; the line is centred on `rect`.
     Box { rect: Rect },
@@ -151,8 +173,8 @@ impl Object {
     #[must_use]
     pub fn bounds(&self) -> Option<Rect> {
         match &self.shape {
-            Shape::Arrow { from, to } => {
-                let reach = render::arrow_reach(self.style.width);
+            Shape::Arrow { from, to, ends } => {
+                let reach = render::arrow_reach(self.style.width, *ends);
                 Some(Rect::from_corners(*from, *to).expand(reach))
             }
             Shape::Box { rect } => Some(render::outline(rect, self.style.width).0),
@@ -167,8 +189,8 @@ impl Object {
         // Smooth edges reach into the next pixel.
         let area = area.expand(1.0);
         match &self.shape {
-            Shape::Arrow { from, to } => area
-                .expand(render::arrow_reach(self.style.width))
+            Shape::Arrow { from, to, ends } => area
+                .expand(render::arrow_reach(self.style.width, *ends))
                 .meets_segment(*from, *to),
             Shape::Box { rect } => {
                 let (outer, inner) = render::outline(rect, self.style.width);
@@ -182,7 +204,7 @@ impl Object {
     #[must_use]
     pub fn meets(&self, area: &Rect) -> bool {
         match &self.shape {
-            Shape::Arrow { from, to } => area
+            Shape::Arrow { from, to, .. } => area
                 .expand(self.style.width / 2.0)
                 .meets_segment(*from, *to),
             Shape::Box { rect } => {
@@ -198,9 +220,9 @@ impl Object {
     #[must_use]
     pub fn is_at(&self, p: Point, reach: f32) -> bool {
         match &self.shape {
-            Shape::Arrow { from, to } => {
+            Shape::Arrow { from, to, ends } => {
                 p.distance_to_segment(*from, *to) <= self.style.width / 2.0 + reach
-                    || render::in_arrow_head(p, *from, *to, self.style.width)
+                    || render::in_arrow_head(p, *from, *to, self.style.width, *ends)
             }
             Shape::Box { rect } => {
                 let (outer, inner) = render::outline(rect, self.style.width);
@@ -213,7 +235,7 @@ impl Object {
 
     pub(crate) fn translate(&mut self, by: Point) {
         match &mut self.shape {
-            Shape::Arrow { from, to } => {
+            Shape::Arrow { from, to, .. } => {
                 *from = *from + by;
                 *to = *to + by;
             }
@@ -228,10 +250,16 @@ impl Object {
             map.insert(key.to_owned(), value);
         };
         match &self.shape {
-            Shape::Arrow { from, to } => {
+            Shape::Arrow { from, to, ends } => {
                 set("type", json!("arrow"));
                 set("from", numbers(&[from.x, from.y]));
                 set("to", numbers(&[to.x, to.y]));
+                if ends.head == Head::Open {
+                    set("head", json!("open"));
+                }
+                if ends.double {
+                    set("double", json!(true));
+                }
             }
             Shape::Box { rect } => {
                 set("type", json!("box"));
@@ -272,11 +300,20 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
         "arrow" => {
             let [from_x, from_y] = read_numbers(map.get("from")?)?;
             let [to_x, to_y] = read_numbers(map.get("to")?)?;
+            let ends = Ends {
+                head: match map.get("head").map(Value::as_str) {
+                    None | Some(Some("filled")) => Head::Filled,
+                    Some(Some("open")) => Head::Open,
+                    Some(_) => return None,
+                },
+                double: map.get("double").map_or(Some(false), Value::as_bool)?,
+            };
             let shape = Shape::Arrow {
                 from: Point::new(from_x, from_y),
                 to: Point::new(to_x, to_y),
+                ends,
             };
-            (shape, &["from", "to"])
+            (shape, &["from", "to", "head", "double"])
         }
         "box" => {
             let [x, y, w, h] = read_numbers(map.get("rect")?)?;
@@ -404,6 +441,7 @@ mod tests {
             Shape::Arrow {
                 from: Point::new(from.0, from.1),
                 to: Point::new(to.0, to.1),
+                ends: Ends::default(),
             },
             style(),
         )
@@ -428,6 +466,25 @@ mod tests {
             ]})
         );
         assert_eq!(Document::from_json(json), Ok(doc));
+    }
+
+    #[test]
+    fn arrow_ends_are_saved_when_they_are_special() {
+        let json = json!({"version": 1, "objects": [
+            {"type": "arrow", "from": [1, 2], "to": [30, 40], "head": "open", "double": true,
+             "color": "#e5343d", "width": 4},
+            {"type": "arrow", "from": [1, 2], "to": [30, 40], "head": "dot",
+             "color": "#e5343d", "width": 4},
+        ]});
+        let doc = Document::from_json(json.clone()).expect("read");
+        let ends = Ends {
+            head: Head::Open,
+            double: true,
+        };
+        assert!(matches!(doc.objects[0].shape, Shape::Arrow { ends: e, .. } if e == ends));
+        // A head from a newer build isn't replaced by one of these.
+        assert_eq!(doc.objects[1].shape, Shape::Unknown);
+        assert_eq!(doc.to_json(), json);
     }
 
     #[test]

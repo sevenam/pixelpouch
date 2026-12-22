@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::document::{Document, Object, Shape, Style};
+use crate::document::{Color, Document, Ends, Object, Shape, Style};
 use crate::geometry::{Point, Rect};
 
 /// How much of what is moved has to stay on the screenshot, so that it
@@ -85,7 +85,9 @@ pub struct Editor {
     selected: BTreeSet<usize>,
     pub tool: Tool,
     /// For new objects.
-    pub style: Style,
+    style: Style,
+    /// For new arrows.
+    ends: Ends,
     gesture: Option<Gesture>,
     /// Of the screenshot.
     area: Rect,
@@ -97,7 +99,7 @@ pub struct Editor {
 #[must_use]
 pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
     match &object.shape {
-        Shape::Arrow { from, to } => vec![(Handle::From, *from), (Handle::To, *to)],
+        Shape::Arrow { from, to, .. } => vec![(Handle::From, *from), (Handle::To, *to)],
         Shape::Box { rect } => {
             let c = rect.center();
             let x = [(-1, rect.min.x), (0, c.x), (1, rect.max.x)];
@@ -112,11 +114,34 @@ pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
     }
 }
 
-/// Moves a handle of `object` by `by`.
-fn resize(object: &mut Object, handle: Handle, by: Point) {
+/// The whole pixel nearest to `p`, or with `snap` nearest to it of those in
+/// steps of 45 degrees from `anchor`.
+fn line_end(anchor: Point, p: Point, snap: bool) -> Point {
+    let by = p - anchor;
+    if !snap {
+        return p.round();
+    }
+    let (across, down) = (by.x.abs(), by.y.abs());
+    // Where the nearest step changes, at 22.5 degrees from each axis.
+    let limit = std::f32::consts::FRAC_PI_8.tan();
+    let by = if down < across * limit {
+        Point::new(by.x, 0.0)
+    } else if across < down * limit {
+        Point::new(0.0, by.y)
+    } else {
+        // Rounded first, so that it is exactly diagonal.
+        let side = across.midpoint(down).round();
+        Point::new(side.copysign(by.x), side.copysign(by.y))
+    };
+    (anchor + by).round()
+}
+
+/// Moves a handle of `object` by `by`. With `snap`, an arrow keeps to steps
+/// of 45 degrees.
+fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
     match (&mut object.shape, handle) {
-        (Shape::Arrow { from, .. }, Handle::From) => *from = (*from + by).round(),
-        (Shape::Arrow { to, .. }, Handle::To) => *to = (*to + by).round(),
+        (Shape::Arrow { from, to, .. }, Handle::From) => *from = line_end(*to, *from + by, snap),
+        (Shape::Arrow { from, to, .. }, Handle::To) => *to = line_end(*from, *to + by, snap),
         (Shape::Box { rect }, Handle::Side(h, v)) => {
             let Rect { mut min, mut max } = *rect;
             match h {
@@ -147,6 +172,7 @@ impl Editor {
             selected: BTreeSet::new(),
             tool: Tool::default(),
             style: Style::for_size(width, height),
+            ends: Ends::default(),
             gesture: None,
             area: Rect::from_corners(Point::default(), size),
             slop: 0.0,
@@ -171,6 +197,53 @@ impl Editor {
     #[must_use]
     pub fn has_selection(&self) -> bool {
         !self.selected.is_empty()
+    }
+
+    /// The style to show: that of the selection, or its first object, else
+    /// that of new objects.
+    #[must_use]
+    pub fn style(&self) -> Style {
+        self.selection().next().map_or(self.style, |o| o.style)
+    }
+
+    /// The same for the ends of arrows; `None` if this is not about arrows.
+    #[must_use]
+    pub fn ends(&self) -> Option<Ends> {
+        let selected = self.selection().find_map(|o| match o.shape {
+            Shape::Arrow { ends, .. } => Some(ends),
+            _ => None,
+        });
+        selected.or_else(|| (self.tool == Tool::Arrow).then_some(self.ends))
+    }
+
+    /// Gives the selected objects this colour, and new ones from now on.
+    pub fn set_color(&mut self, color: Color) {
+        self.style.color = color;
+        self.change_selected(|o| o.style.color = color);
+    }
+
+    /// Gives the selected objects this line width, and new ones from now on.
+    pub fn set_width(&mut self, width: f32) {
+        self.style.width = width;
+        self.change_selected(|o| o.style.width = width);
+    }
+
+    /// Gives the selected arrows these ends, and new ones from now on.
+    pub fn set_ends(&mut self, new: Ends) {
+        self.ends = new;
+        self.change_selected(|o| {
+            if let Shape::Arrow { ends, .. } = &mut o.shape {
+                *ends = new;
+            }
+        });
+    }
+
+    fn change_selected(&mut self, change: impl Fn(&mut Object)) {
+        // A drag under way would bring the old style back.
+        self.pointer_up();
+        for &i in &self.selected {
+            change(&mut self.document.objects[i]);
+        }
     }
 
     /// The handles to show: those of the selected object, if it is one.
@@ -247,6 +320,7 @@ impl Editor {
             Tool::Arrow => Shape::Arrow {
                 from: p.round(),
                 to: p.round(),
+                ends: self.ends,
             },
             Tool::Box => Shape::Box {
                 rect: Rect::from_corners(p.round(), p.round()),
@@ -300,8 +374,9 @@ impl Editor {
         }
     }
 
-    /// The pointer moved to `p`, and is still down.
-    pub fn pointer_move(&mut self, p: Point) {
+    /// The pointer moved to `p`, and is still down. With `snap` (Shift), an
+    /// arrow being drawn or changed keeps to steps of 45 degrees.
+    pub fn pointer_move(&mut self, p: Point, snap: bool) {
         let objects = &mut self.document.objects;
         match &mut self.gesture {
             None => {}
@@ -330,7 +405,7 @@ impl Editor {
                 *moved |= start.distance(p) > self.slop;
                 if *moved {
                     objects[*index].clone_from(before);
-                    resize(&mut objects[*index], *handle, p - *start);
+                    resize(&mut objects[*index], *handle, p - *start, snap);
                 }
             }
             Some(Gesture::Marquee { start, now, before }) => {
@@ -343,7 +418,7 @@ impl Editor {
             Some(Gesture::Draw { start }) => {
                 if let Some(object) = objects.last_mut() {
                     match &mut object.shape {
-                        Shape::Arrow { to, .. } => *to = p.round(),
+                        Shape::Arrow { to, .. } => *to = line_end(*start, p, snap),
                         Shape::Box { rect } => *rect = Rect::from_corners(*start, p.round()),
                         Shape::Unknown => {}
                     }
@@ -507,7 +582,7 @@ impl Editor {
 /// How long an object is, or its longer side.
 fn length(object: &Object) -> f32 {
     match &object.shape {
-        Shape::Arrow { from, to } => from.distance(*to),
+        Shape::Arrow { from, to, .. } => from.distance(*to),
         Shape::Box { rect } => rect.width().max(rect.height()),
         Shape::Unknown => 0.0,
     }
@@ -548,8 +623,8 @@ mod tests {
 
     fn drag(e: &mut Editor, from: Point, to: Point, add: bool) {
         e.pointer_down(from, add, REACH, SLOP);
-        e.pointer_move((from + to) * 0.5);
-        e.pointer_move(to);
+        e.pointer_move((from + to) * 0.5, false);
+        e.pointer_move(to, false);
         e.pointer_up();
     }
 
@@ -674,9 +749,76 @@ mod tests {
             e.objects()[0].shape,
             Shape::Arrow {
                 from: p(100.0, 50.0),
-                to: p(320.0, 90.0)
+                to: p(320.0, 90.0),
+                ends: Ends::default(),
             }
         );
+    }
+
+    #[test]
+    fn shift_keeps_arrows_to_steps_of_45_degrees() {
+        let ends = |e: &Editor| match e.objects()[0].shape {
+            Shape::Arrow { from, to, .. } => (from, to),
+            _ => panic!("not an arrow"),
+        };
+        let start = p(100.0, 100.0);
+        for (to, snapped) in [
+            (p(200.0, 130.0), p(200.0, 100.0)),
+            (p(200.0, 151.0), p(176.0, 176.0)),
+            (p(40.0, 171.0), p(34.0, 166.0)),
+            (p(90.0, 20.0), p(100.0, 20.0)),
+        ] {
+            let mut e = editor();
+            e.tool = Tool::Arrow;
+            e.pointer_down(start, true, REACH, SLOP);
+            e.pointer_move(to, true);
+            assert_eq!(ends(&e), (start, snapped));
+            // Letting go of Shift follows the pointer again.
+            e.pointer_move(to, false);
+            assert_eq!(ends(&e), (start, to));
+            e.pointer_up();
+            // Either end turns about the other one.
+            e.pointer_down(start, true, REACH, SLOP);
+            e.pointer_move(to + p(3.0, 50.0), true);
+            assert_eq!(ends(&e), (to + p(0.0, 50.0), to));
+        }
+    }
+
+    #[test]
+    fn a_style_goes_to_the_selection_and_to_new_objects() {
+        let blue = Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 255,
+        };
+        let open = Ends {
+            head: crate::Head::Open,
+            double: true,
+        };
+        let mut e = three();
+        let before = e.objects().to_vec();
+        assert_eq!(e.ends(), None);
+        e.selected = BTreeSet::from([0, 1]);
+        assert_eq!(e.ends(), Some(Ends::default()));
+        e.set_color(blue);
+        e.set_width(9.0);
+        e.set_ends(open);
+        let style = Style {
+            color: blue,
+            width: 9.0,
+        };
+        assert_eq!(e.objects()[0].style, style);
+        assert_eq!(e.objects()[1].style, style);
+        assert_eq!(e.objects()[2], before[2]);
+        assert_eq!(e.ends(), Some(open));
+        // The one of an object is shown while that is selected.
+        e.selected = BTreeSet::from([2]);
+        assert_eq!(e.style(), before[2].style);
+        draw(&mut e, Tool::Arrow, p(10.0, 10.0), p(90.0, 10.0));
+        let new = &e.objects()[3];
+        assert_eq!(new.style, style);
+        assert!(matches!(new.shape, Shape::Arrow { ends, .. } if ends == open));
     }
 
     #[test]
@@ -685,7 +827,7 @@ mod tests {
         let before = e.objects().to_vec();
         click(&mut e, p(100.0, 150.0), false);
         e.pointer_down(p(100.0, 150.0), false, REACH, SLOP);
-        e.pointer_move(p(300.0, 300.0));
+        e.pointer_move(p(300.0, 300.0), false);
         assert_ne!(e.objects(), before);
         assert!(e.cancel());
         assert_eq!(e.objects(), before);
@@ -695,7 +837,7 @@ mod tests {
         assert!(!e.cancel());
         e.tool = Tool::Box;
         e.pointer_down(p(1.0, 1.0), false, REACH, SLOP);
-        e.pointer_move(p(90.0, 90.0));
+        e.pointer_move(p(90.0, 90.0), false);
         assert!(e.cancel());
         assert_eq!(e.objects(), before);
     }

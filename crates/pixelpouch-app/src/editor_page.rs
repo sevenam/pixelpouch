@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use pixelpouch_editor::{Document, Editor, Handle, Hover, Point, Tool};
+use pixelpouch_editor::{Color, Document, Editor, Ends, Handle, Head, Hover, Point, Tool};
 use pixelpouch_library::image::RgbaImage;
 use pixelpouch_library::{Error, Library, Screenshot, annotations, thumbs};
 
@@ -30,6 +30,20 @@ const SLOP: f32 = 3.0;
 const HANDLE: f32 = 4.0;
 /// How many pixels the arrow keys move things with Shift.
 const BIG_NUDGE: f32 = 10.0;
+
+/// The line widths to choose from, in pixels of the screenshot.
+const WIDTHS: std::ops::RangeInclusive<f32> = 1.0..=40.0;
+/// Colours that stand out on most screenshots, one of them being that of
+/// [`pixelpouch_editor::Style::for_size`].
+const PALETTE: [(&str, [u8; 3]); 7] = [
+    ("Red", [0xe5, 0x34, 0x3d]),
+    ("Orange", [0xf5, 0x8a, 0x07]),
+    ("Yellow", [0xfa, 0xd0, 0x2c]),
+    ("Green", [0x2b, 0xa8, 0x4a]),
+    ("Blue", [0x2f, 0x80, 0xed]),
+    ("Black", [0x1a, 0x1a, 0x1a]),
+    ("White", [0xff, 0xff, 0xff]),
+];
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2f, 0x80, 0xed);
 
@@ -64,6 +78,29 @@ pub struct EditorPage {
     zoom: Zoom,
 }
 
+impl Open {
+    fn is_unsaved(&self) -> bool {
+        *self.editor.document() != self.saved
+    }
+
+    /// Says whether everything is saved.
+    fn status(&self, ui: &mut egui::Ui) {
+        if let Some((error, _)) = &self.failed {
+            ui.colored_label(ui.visuals().error_fg_color, "Not saved")
+                .on_hover_text(format!("{error}. Trying again every few seconds."));
+        } else if self.is_unsaved() {
+            ui.weak("Saving…");
+        } else if !self.saved.is_empty() {
+            ui.weak("Saved")
+                .on_hover_text("Kept next to the screenshot, which stays as it was taken");
+        }
+        if self.saved.has_unknown() {
+            ui.colored_label(ui.visuals().warn_fg_color, "Some annotations aren't shown")
+                .on_hover_text("They are from a newer PixelPouch, and are kept as they are.");
+        }
+    }
+}
+
 /// Something chosen in the toolbar or by a key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
@@ -80,6 +117,9 @@ enum Action {
     SelectAll,
     Nudge(f32, f32),
     Cancel,
+    Color(Color),
+    Width(f32),
+    Ends(Ends),
 }
 
 const DUPLICATE: egui::KeyboardShortcut =
@@ -145,7 +185,7 @@ impl EditorPage {
 
     /// Whether there are changes that aren't saved yet.
     pub fn is_unsaved(&self) -> bool {
-        matches!(&self.state, State::Open(open) if *open.editor.document() != open.saved)
+        matches!(&self.state, State::Open(open) if open.is_unsaved())
     }
 
     /// Saves changes if it is time to, or with `now` right away. Returns
@@ -271,6 +311,9 @@ impl EditorPage {
                 Action::Cancel => {
                     editor.cancel();
                 }
+                Action::Color(color) => editor.set_color(color),
+                Action::Width(width) => editor.set_width(width),
+                Action::Ends(ends) => editor.set_ends(ends),
             }
         }
         canvas(ui, open, zoom, zoom_by);
@@ -311,7 +354,7 @@ impl EditorPage {
                 (
                     Tool::Arrow,
                     "Arrow",
-                    "Draw an arrow, from its tail to its tip",
+                    "Draw an arrow, from its tail to its tip; with Shift, in steps of 45°",
                 ),
                 (Tool::Box, "Box", "Draw a box, from corner to corner"),
             ] {
@@ -368,22 +411,104 @@ impl EditorPage {
                 button(ui, true, chosen, label, hint, action);
             }
             ui.separator();
-            if let Some((error, _)) = &open.failed {
-                ui.colored_label(ui.visuals().error_fg_color, "Not saved")
-                    .on_hover_text(format!("{error}. Trying again every few seconds."));
-            } else if self.is_unsaved() {
-                ui.weak("Saving…");
-            } else if !open.saved.is_empty() {
-                ui.weak("Saved")
-                    .on_hover_text("Kept next to the screenshot, which stays as it was taken");
-            }
-            if open.saved.has_unknown() {
-                ui.colored_label(ui.visuals().warn_fg_color, "Some annotations aren't shown")
-                    .on_hover_text("They are from a newer PixelPouch, and are kept as they are.");
-            }
+            open.status(ui);
         });
+        if let State::Open(open) = &self.state {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| style_bar(ui, &open.editor, actions));
+        }
         ui.add_space(4.0);
     }
+}
+
+/// The colour, line width and arrow heads of the selection, or of what is
+/// drawn next.
+fn style_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
+    let style = editor.style();
+    let current = style.color;
+    for (name, [r, g, b]) in PALETTE {
+        // Keeps how see-through it is.
+        let color = Color { r, g, b, ..current };
+        if swatch(ui, name, color, color == current).clicked() {
+            actions.push(Action::Color(color));
+        }
+    }
+    let mut custom = [current.r, current.g, current.b, current.a];
+    let response = ui
+        .color_edit_button_srgba_unmultiplied(&mut custom)
+        .on_hover_text("Any colour, and how see-through it is");
+    if response.changed() {
+        let [r, g, b, a] = custom;
+        actions.push(Action::Color(Color { r, g, b, a }));
+    }
+    ui.separator();
+    ui.label("Width");
+    let mut width = style.width;
+    let slider = ui.add(
+        egui::Slider::new(&mut width, WIDTHS)
+            .integer()
+            .suffix(" px"),
+    );
+    if slider.changed() {
+        actions.push(Action::Width(width));
+    }
+    if slider.drag_stopped() {
+        // Or the arrow keys would go to it from now on.
+        slider.surrender_focus();
+    }
+    let Some(ends) = editor.ends() else {
+        return;
+    };
+    ui.separator();
+    ui.label("Head");
+    for (head, label, hint) in [
+        (Head::Filled, "Filled", "A solid arrowhead"),
+        (Head::Open, "Open", "An arrowhead of two lines"),
+    ] {
+        let response = ui
+            .selectable_label(ends.head == head, label)
+            .on_hover_text(hint);
+        if response.clicked() {
+            response.surrender_focus();
+            actions.push(Action::Ends(Ends { head, ..ends }));
+        }
+    }
+    let response = ui
+        .selectable_label(ends.double, "Both ends")
+        .on_hover_text("An arrowhead at the tail as well");
+    if response.clicked() {
+        response.surrender_focus();
+        actions.push(Action::Ends(Ends {
+            double: !ends.double,
+            ..ends
+        }));
+    }
+}
+
+/// A button to pick a colour; `chosen` marks the current one.
+fn swatch(ui: &mut egui::Ui, name: &str, color: Color, chosen: bool) -> egui::Response {
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+    let line = if chosen {
+        egui::Stroke::new(2.0, ui.visuals().strong_text_color())
+    } else if response.hovered() || response.has_focus() {
+        egui::Stroke::new(1.0, ui.visuals().strong_text_color())
+    } else {
+        egui::Stroke::new(1.0, ui.visuals().weak_text_color())
+    };
+    ui.painter().rect(
+        rect.shrink(1.0),
+        3.0,
+        egui::Color32::from_rgb(color.r, color.g, color.b),
+        line,
+        egui::StrokeKind::Inside,
+    );
+    if response.clicked() {
+        response.surrender_focus();
+    }
+    response.on_hover_text(name)
 }
 
 fn keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
@@ -506,11 +631,12 @@ fn pointer(
         Point::new(p.x, p.y)
     };
     let (reach, slop) = (REACH * per_point, SLOP * per_point);
-    let (pressed, down, at, add) = ui.input(|i| {
+    let (pressed, down, at, shift, add) = ui.input(|i| {
         (
             i.pointer.primary_pressed(),
             i.pointer.primary_down(),
             i.pointer.interact_pos(),
+            i.modifiers.shift,
             i.modifiers.shift || i.modifiers.command,
         )
     });
@@ -519,12 +645,18 @@ fn pointer(
         && response.contains_pointer()
         && let Some(p) = ui.input(|i| i.pointer.press_origin()).or(at)
     {
+        // What is typed goes to the canvas now, not to the toolbar.
+        ui.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
         editor.pointer_down(to_image(p), add, reach, slop);
     }
     if editor.is_busy() {
         // Also in the frame it comes up in, which may have moved it.
         if let Some(p) = at {
-            editor.pointer_move(to_image(p));
+            editor.pointer_move(to_image(p), shift);
         }
         if !down {
             editor.pointer_up();
