@@ -6,9 +6,12 @@
 
 use std::collections::BTreeSet;
 
-use crate::document::{BLOCKS, Color, Document, Ends, Look, Object, Shape, Style};
+use pixelpouch_core::settings::AnnotationLooks;
+
+use crate::document::{BLOCKS, Color, Document, Ends, Head, Look, Object, Shape, Style};
 use crate::geometry::{Point, Rect};
-use crate::text::{Lettering, Text};
+use crate::history::{History, Kind, State};
+use crate::text::{Lettering, SIZES, Text};
 use crate::typing::{Step, Typing};
 
 /// How much of what is moved has to stay on the screenshot, so that it
@@ -184,6 +187,50 @@ struct Defaults {
     text: Lettering,
 }
 
+impl Defaults {
+    /// As chosen, or else to suit a screenshot of this size, as `style` does.
+    fn new(looks: &AnnotationLooks, style: Style, size: Point) -> Self {
+        let color = |hex: &Option<String>| hex.as_deref().and_then(Color::from_hex);
+        let longest = size.x.max(size.y);
+        let block = looks.block.map_or(longest / 100.0, f32::from);
+        Self {
+            style: Style {
+                color: color(&looks.color).unwrap_or(style.color),
+                width: looks.width.map_or(style.width, |w| f32::from(w.max(1))),
+            },
+            ends: Ends {
+                head: if looks.open_head {
+                    Head::Open
+                } else {
+                    Head::Filled
+                },
+                double: looks.double_head,
+            },
+            look: Look {
+                fill: color(&looks.fill),
+                corner: f32::from(looks.corner),
+                ..Look::default()
+            },
+            highlight: color(&looks.highlight).unwrap_or(Color {
+                r: 0xff,
+                g: 0xe1,
+                b: 0x00,
+                a: 0x66,
+            }),
+            block: block.round().clamp(*BLOCKS.start(), *BLOCKS.end()),
+            text: Lettering {
+                size: looks.text_size.map_or_else(
+                    || (longest / 60.0).round().clamp(16.0, 100.0),
+                    |size| f32::from(size).clamp(*SIZES.start(), *SIZES.end()),
+                ),
+                bold: looks.bold,
+                outline: color(&looks.text_outline),
+                background: color(&looks.text_background),
+            },
+        }
+    }
+}
+
 /// The annotations of a screenshot being edited.
 #[derive(Debug, Clone)]
 pub struct Editor {
@@ -193,6 +240,11 @@ pub struct Editor {
     pub tool: Tool,
     /// How new objects look.
     new: Defaults,
+    /// What was chosen of that, now or earlier.
+    looks: AnnotationLooks,
+    /// The style that suits the size of the screenshot.
+    base: Style,
+    history: History,
     gesture: Option<Gesture>,
     /// The text being typed, which is all that is selected then.
     typing: Option<Typing>,
@@ -309,30 +361,21 @@ impl Editor {
     pub fn new(document: Document, width: u32, height: u32) -> Self {
         #[allow(clippy::cast_precision_loss)] // images are far smaller
         let size = Point::new(width as f32, height as f32);
+        let looks = AnnotationLooks::default();
+        let base = Style::for_size(width, height);
+        let state = State {
+            document: document.clone(),
+            selected: BTreeSet::new(),
+            typing: None,
+        };
         Self {
             document,
             selected: BTreeSet::new(),
             tool: Tool::default(),
-            new: Defaults {
-                style: Style::for_size(width, height),
-                ends: Ends::default(),
-                look: Look::default(),
-                highlight: Color {
-                    r: 0xff,
-                    g: 0xe1,
-                    b: 0x00,
-                    a: 0x66,
-                },
-                block: (size.x.max(size.y) / 100.0)
-                    .round()
-                    .clamp(*BLOCKS.start(), *BLOCKS.end()),
-                text: Lettering {
-                    size: (size.x.max(size.y) / 60.0).round().clamp(16.0, 100.0),
-                    bold: false,
-                    outline: None,
-                    background: None,
-                },
-            },
+            new: Defaults::new(&looks, base, size),
+            looks,
+            base,
+            history: History::new(state),
             gesture: None,
             typing: None,
             area: Rect::from_corners(Point::default(), size),
@@ -368,6 +411,7 @@ impl Editor {
         if tool != Tool::Select {
             self.selected.clear();
         }
+        self.record(Kind::Single);
     }
 
     /// The object whose looks to show: the first selected one, else what the
@@ -384,6 +428,85 @@ impl Editor {
         self.new.style
     }
 
+    /// What was chosen for new objects, to be kept for the next screenshot.
+    #[must_use]
+    pub fn looks(&self) -> &AnnotationLooks {
+        &self.looks
+    }
+
+    /// Lets new objects look like this from now on.
+    pub fn set_looks(&mut self, looks: AnnotationLooks) {
+        self.new = Defaults::new(&looks, self.base, self.area.max);
+        self.looks = looks;
+    }
+
+    /// Takes note of what was changed, for undoing it. Called by everything
+    /// that changes objects, the selection or the cursor, once it is done.
+    fn record(&mut self, kind: Kind) {
+        if self.typing.as_ref().is_some_and(Typing::is_composing) {
+            // Not done yet.
+            return;
+        }
+        let now = State {
+            document: self.document.clone(),
+            selected: self.selected.clone(),
+            typing: self.typing.clone(),
+        };
+        self.history.record(now, kind);
+    }
+
+    /// No slider, colour or arrow key is held down any more: what comes
+    /// next is another step to undo.
+    pub fn settle(&mut self) {
+        self.history.end_drag();
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Takes back the last change, or the drag under way.
+    pub fn undo(&mut self) {
+        if self.is_busy() {
+            self.cancel();
+        } else {
+            self.travel(true);
+        }
+    }
+
+    /// Makes the change again that was undone last.
+    pub fn redo(&mut self) {
+        if !self.is_busy() {
+            self.travel(false);
+        }
+    }
+
+    fn travel(&mut self, back: bool) {
+        // What is being composed isn't a step yet.
+        self.compose("");
+        let was_typing = self.is_typing();
+        let Some(state) = self.history.travel(back) else {
+            return;
+        };
+        self.document = state.document;
+        self.selected = state.selected;
+        self.typing = state.typing;
+        if !was_typing {
+            // Typing doesn't start again by itself.
+            self.finish();
+        }
+        if self.tool != Tool::Select {
+            self.selected.clear();
+        }
+        self.record(Kind::Single);
+    }
+
     /// Changes how the selected objects look, and new ones like them from
     /// now on.
     pub fn restyle(&mut self, change: Change) {
@@ -392,24 +515,36 @@ impl Editor {
         let highlight = self
             .subject()
             .is_some_and(|o| matches!(o.shape, Shape::Box { look, .. } if !look.outline));
-        let new = &mut self.new;
+        let hex = |color: Option<Color>| color.map(Color::to_hex);
+        // They are whole numbers, and not large.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let whole = |pixels: f32| pixels.round() as u16;
+        let looks = &mut self.looks;
         match change {
-            Change::Color(color) | Change::Fill(Some(color)) if highlight => new.highlight = color,
-            Change::Color(color) => new.style.color = color,
-            Change::Width(width) => new.style.width = width,
-            Change::Ends(ends) => new.ends = ends,
-            Change::Fill(fill) if !highlight => new.look.fill = fill,
-            Change::Corner(corner) if !highlight => new.look.corner = corner,
-            Change::Block(block) => new.block = block,
-            Change::Size(_) | Change::Bold(_) | Change::TextOutline(_) | Change::Background(_) => {
-                change.apply_to_text(&mut new.text);
+            Change::Color(color) | Change::Fill(Some(color)) if highlight => {
+                looks.highlight = hex(Some(color));
             }
+            Change::Color(color) => looks.color = hex(Some(color)),
+            Change::Width(width) => looks.width = Some(whole(width)),
+            Change::Ends(Ends { head, double }) => {
+                looks.open_head = head == Head::Open;
+                looks.double_head = double;
+            }
+            Change::Fill(fill) if !highlight => looks.fill = hex(fill),
+            Change::Corner(corner) if !highlight => looks.corner = whole(corner),
+            Change::Block(block) => looks.block = Some(whole(block)),
+            Change::Size(size) => looks.text_size = Some(whole(size)),
+            Change::Bold(bold) => looks.bold = bold,
+            Change::TextOutline(outline) => looks.text_outline = hex(outline),
+            Change::Background(background) => looks.text_background = hex(background),
             // Only for what is selected: a tool either draws lines or not.
             Change::Fill(_) | Change::Corner(_) | Change::Outline(_) => {}
         }
+        self.new = Defaults::new(&self.looks, self.base, self.area.max);
         for &i in &self.selected {
             change.apply(&mut self.document.objects[i]);
         }
+        self.record(Kind::Restyle(std::mem::discriminant(&change)));
     }
 
     /// What the tool draws, starting at `p`.
@@ -594,6 +729,7 @@ impl Editor {
             self.typing = Some(Typing::new(index, text.hit(p)));
             self.selected = BTreeSet::from([index]);
         }
+        self.record(Kind::Single);
     }
 
     /// The pointer was clicked twice at `p`: types in the text there, or
@@ -605,6 +741,7 @@ impl Editor {
         } else if self.tool == Tool::Select {
             self.edit_text_at(p, reach);
         }
+        self.record(Kind::Single);
     }
 
     /// Starts typing at the end of the selected object, if it is a text.
@@ -642,9 +779,24 @@ impl Editor {
 
     /// Types this in place of what is selected.
     pub fn insert(&mut self, new: &str) {
-        if let Some((typing, text)) = self.typed_mut() {
-            typing.insert(text, new);
+        let Some((typing, text)) = self.typed_mut() else {
+            return;
+        };
+        let mut chars = new.chars();
+        let composed = typing.is_composing();
+        // Characters are undone by the word, and what is pasted at once. So
+        // is what was composed, as many scripts that need it have no spaces,
+        // but not a mere accent (of two bytes).
+        let kind = match (chars.next(), chars.next()) {
+            (Some(c), None) if !composed || c.len_utf8() <= 2 => Kind::Type,
+            _ => Kind::Single,
+        };
+        let new_word = typing.is_after_space(text) && !new.starts_with(char::is_whitespace);
+        typing.insert(text, new);
+        if new_word {
+            self.history.end_step();
         }
+        self.record(kind);
     }
 
     /// Shows what an input method is composing, instead of what it was.
@@ -652,6 +804,7 @@ impl Editor {
         if let Some((typing, text)) = self.typed_mut() {
             typing.compose(text, new);
         }
+        self.record(Kind::Single);
     }
 
     /// Removes the selected text, or else that up to where `step` leads.
@@ -659,6 +812,7 @@ impl Editor {
         if let Some((typing, text)) = self.typed_mut() {
             typing.erase(text, step);
         }
+        self.record(Kind::Erase);
     }
 
     /// Moves the cursor; with `extend`, what it passes is selected.
@@ -666,12 +820,14 @@ impl Editor {
         if let Some((typing, text)) = self.typed_mut() {
             typing.go(text, step, extend);
         }
+        self.record(Kind::Single);
     }
 
     pub fn select_all_text(&mut self) {
         if let Some((typing, text)) = self.typed_mut() {
             typing.select_all(text);
         }
+        self.record(Kind::Single);
     }
 
     /// What is selected of the text being typed.
@@ -716,6 +872,7 @@ impl Editor {
             self.document.objects.remove(typing.index);
             self.selected.clear();
         }
+        self.record(Kind::Single);
     }
 
     fn select_down(&mut self, p: Point, add: bool, reach: f32) {
@@ -844,6 +1001,7 @@ impl Editor {
             }
             _ => {}
         }
+        self.record(Kind::Single);
     }
 
     /// Steps back from what is being done (Esc): the drag under way, else
@@ -868,6 +1026,7 @@ impl Editor {
             None if self.has_selection() => self.selected.clear(),
             None => return false,
         }
+        self.record(Kind::Single);
         true
     }
 
@@ -879,6 +1038,7 @@ impl Editor {
             .filter(|(_, o)| o.shape != Shape::Unknown)
             .map(|(i, _)| i)
             .collect();
+        self.record(Kind::Single);
     }
 
     /// Removes the selected objects.
@@ -890,6 +1050,7 @@ impl Editor {
             index += 1;
             !selected.contains(&(index - 1))
         });
+        self.record(Kind::Single);
     }
 
     /// Puts copies of the selected objects on top, and selects those.
@@ -905,6 +1066,7 @@ impl Editor {
         let first = objects.len();
         objects.extend(copies.into_iter().map(|(_, copy)| copy));
         self.selected = (first..objects.len()).collect();
+        self.record(Kind::Single);
     }
 
     /// Moves the selected objects by this many pixels.
@@ -919,6 +1081,7 @@ impl Editor {
         for (i, _) in before {
             self.document.objects[i].translate(by);
         }
+        self.record(Kind::Nudge);
     }
 
     /// Moves the selected objects one place up in the order.
@@ -927,6 +1090,7 @@ impl Editor {
         for i in (1..self.document.objects.len()).rev() {
             self.swap_up(i - 1, i - 1);
         }
+        self.record(Kind::Single);
     }
 
     /// Moves the selected objects one place down in the order.
@@ -935,6 +1099,7 @@ impl Editor {
         for i in 1..self.document.objects.len() {
             self.swap_up(i, i - 1);
         }
+        self.record(Kind::Single);
     }
 
     /// Swaps the objects at `lower` and the place above it, if `selected`
@@ -974,6 +1139,7 @@ impl Editor {
         };
         self.document.objects = below.into_iter().chain(above).map(|(_, o)| o).collect();
         self.selected = (first..first + count).collect();
+        self.record(Kind::Single);
     }
 }
 
@@ -1525,5 +1691,316 @@ mod tests {
         // New text looks the same.
         typed(&mut e, p(300.0, 300.0), "c");
         assert_eq!(text(&e, 1).look(), look);
+    }
+
+    /// Undoes `steps` steps, expecting exactly that many, and does them
+    /// again.
+    fn there_and_back(e: &mut Editor, steps: usize) {
+        let after = e.objects().to_vec();
+        let mut seen = vec![after.clone()];
+        while e.can_undo() {
+            e.undo();
+            assert_ne!(Some(e.objects()), seen.last().map(Vec::as_slice));
+            seen.push(e.objects().to_vec());
+        }
+        assert_eq!(seen.len() - 1, steps);
+        e.undo();
+        while let Some(objects) = seen.pop() {
+            assert_eq!(e.objects(), objects);
+            e.redo();
+        }
+        assert!(!e.can_redo());
+        assert_eq!(e.objects(), after);
+    }
+
+    #[test]
+    fn every_action_is_one_step_to_undo() {
+        let mut e = three();
+        let mut steps = 3;
+        let mut check = |e: &mut Editor| {
+            steps += 1;
+            there_and_back(e, steps);
+        };
+        // Not by a handle.
+        drag(&mut e, p(100.0, 130.0), p(120.0, 150.0), false);
+        assert_eq!(rect(&e.objects()[1]).min, p(120.0, 120.0));
+        check(&mut e);
+        drag(&mut e, p(220.0, 220.0), p(250.0, 260.0), false);
+        check(&mut e);
+        e.duplicate();
+        check(&mut e);
+        e.nudge(5.0, 0.0);
+        check(&mut e);
+        e.send_backward();
+        check(&mut e);
+        e.bring_forward();
+        check(&mut e);
+        e.send_to_back();
+        check(&mut e);
+        e.bring_to_front();
+        check(&mut e);
+        e.select_all();
+        e.restyle(Change::Width(17.0));
+        check(&mut e);
+        e.selected = BTreeSet::from([1, 2]);
+        e.delete();
+        check(&mut e);
+        typed(&mut e, p(500.0, 500.0), "word");
+        e.finish();
+        steps += 1;
+        there_and_back(&mut e, steps);
+    }
+
+    #[test]
+    fn what_changes_nothing_is_no_step() {
+        let mut e = three();
+        e.undo();
+        assert!(e.can_redo());
+        // Nor does it take away what can be redone.
+        click(&mut e, p(100.0, 150.0), false);
+        e.restyle(Change::Width(e.style().width));
+        e.bring_to_front();
+        e.select_all();
+        e.choose(Tool::Text);
+        click(&mut e, p(500.0, 500.0), false);
+        e.cancel();
+        e.choose(Tool::Box);
+        click(&mut e, p(500.0, 500.0), false);
+        e.pointer_down(p(500.0, 500.0), false, REACH, SLOP);
+        e.pointer_move(p(600.0, 600.0), false);
+        e.cancel();
+        assert!(e.can_redo());
+        e.redo();
+        there_and_back(&mut e, 3);
+        // A change does.
+        e.undo();
+        e.select_all();
+        e.nudge(1.0, 0.0);
+        assert!(!e.can_redo());
+    }
+
+    #[test]
+    fn a_drag_is_one_step() {
+        let mut e = three();
+        e.select_all();
+        for width in [5.0, 6.0, 7.0] {
+            e.restyle(Change::Width(width));
+        }
+        e.settle();
+        there_and_back(&mut e, 4);
+        e.select_all();
+        for width in [8.0, 9.0] {
+            e.restyle(Change::Width(width));
+        }
+        e.settle();
+        e.nudge(1.0, 0.0);
+        e.nudge(1.0, 0.0);
+        there_and_back(&mut e, 6);
+        // Dragged back to where it was.
+        e.select_all();
+        e.restyle(Change::Width(10.0));
+        e.restyle(Change::Width(9.0));
+        assert!(!e.can_redo());
+        there_and_back(&mut e, 6);
+    }
+
+    #[test]
+    fn undo_during_a_drag_takes_that_back() {
+        let mut e = three();
+        let before = e.objects().to_vec();
+        click(&mut e, p(100.0, 150.0), false);
+        e.pointer_down(p(100.0, 150.0), false, REACH, SLOP);
+        e.pointer_move(p(300.0, 300.0), false);
+        e.redo();
+        assert_ne!(e.objects(), before);
+        e.undo();
+        assert_eq!(e.objects(), before);
+        assert!(!e.is_busy());
+        there_and_back(&mut e, 3);
+    }
+
+    #[test]
+    fn undo_brings_the_selection_back() {
+        let mut e = three();
+        e.selected = BTreeSet::from([0, 2]);
+        e.delete();
+        e.undo();
+        assert_eq!(selected(&e), [0, 2]);
+        // Not while a tool shows what it draws.
+        e.redo();
+        e.choose(Tool::Arrow);
+        e.undo();
+        assert!(!e.has_selection() && e.tool == Tool::Arrow);
+    }
+
+    #[test]
+    fn typing_is_undone_by_the_word() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "");
+        for c in "one two".chars() {
+            e.insert(&c.to_string());
+        }
+        e.insert(" pasted text");
+        e.erase(Step::Previous);
+        e.erase(Step::Previous);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(text(&e, 0).as_str().to_owned());
+            e.undo();
+        }
+        assert_eq!(
+            seen,
+            [
+                "one two pasted te",
+                "one two pasted text",
+                "one two",
+                "one "
+            ]
+        );
+        // Still typing, in what is empty again.
+        assert!(e.is_typing() && !e.can_undo());
+        assert_eq!(text(&e, 0).as_str(), "");
+        e.redo();
+        e.insert("more");
+        assert_eq!(text(&e, 0).as_str(), "one more");
+        e.finish();
+        // Afterwards, it doesn't start again.
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "one ");
+        assert!(!e.is_typing());
+        e.undo();
+        assert!(e.objects().is_empty() && !e.can_undo() && !e.has_selection());
+        e.redo();
+        e.redo();
+        assert_eq!(text(&e, 0).as_str(), "one more");
+        assert!(!e.is_typing());
+    }
+
+    #[test]
+    fn moving_the_cursor_starts_a_new_step() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "");
+        e.insert("a");
+        e.insert("b");
+        e.go(Step::Start, false);
+        e.insert("c");
+        assert_eq!(text(&e, 0).as_str(), "cab");
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "ab");
+        // Where it was before.
+        e.insert("d");
+        assert_eq!(text(&e, 0).as_str(), "dab");
+    }
+
+    #[test]
+    fn text_emptied_and_removed_comes_back_in_one_step() {
+        let mut e = three();
+        typed(&mut e, p(500.0, 500.0), "word");
+        e.finish();
+        e.send_to_back();
+        e.edit_selected();
+        e.select_all_text();
+        e.erase(Step::Previous);
+        e.finish();
+        assert_eq!(e.objects().len(), 3);
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "word");
+        e.redo();
+        there_and_back(&mut e, 6);
+    }
+
+    #[test]
+    fn what_was_composed_is_one_step() {
+        let mut e = editor();
+        typed(&mut e, p(100.0, 100.0), "a");
+        for part in ["n", "ni", "你"] {
+            e.compose(part);
+        }
+        e.insert("你");
+        assert_eq!(text(&e, 0).as_str(), "a你");
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "a");
+        // Undone halfway, it goes away with the step before it.
+        e.compose("ni");
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "");
+        e.redo();
+        assert_eq!(text(&e, 0).as_str(), "a");
+        // An accent belongs to its word.
+        e.insert("b");
+        e.compose("´");
+        e.insert("é");
+        e.insert("c");
+        assert_eq!(text(&e, 0).as_str(), "abéc");
+        e.undo();
+        assert_eq!(text(&e, 0).as_str(), "a");
+    }
+
+    #[test]
+    fn chosen_looks_go_to_the_next_screenshot() {
+        let blue = Color {
+            r: 0,
+            g: 0,
+            b: 255,
+            a: 128,
+        };
+        let mut e = editor();
+        let untouched = e.looks().clone();
+        assert_eq!(untouched, AnnotationLooks::default());
+        for (tool, changes) in [
+            (
+                Tool::Arrow,
+                vec![
+                    Change::Color(blue),
+                    Change::Width(9.0),
+                    Change::Ends(Ends {
+                        head: Head::Open,
+                        double: true,
+                    }),
+                ],
+            ),
+            (
+                Tool::Box,
+                vec![Change::Fill(Some(blue)), Change::Corner(12.0)],
+            ),
+            (Tool::Highlight, vec![Change::Color(blue)]),
+            (Tool::Pixelate, vec![Change::Block(20.0)]),
+            (
+                Tool::Text,
+                vec![
+                    Change::Size(33.0),
+                    Change::Bold(true),
+                    Change::TextOutline(Some(blue)),
+                    Change::Background(Some(blue)),
+                ],
+            ),
+        ] {
+            e.choose(tool);
+            for change in changes {
+                e.restyle(change);
+            }
+        }
+        // Choosing looks for later is nothing to undo.
+        assert!(!e.can_undo());
+        let mut next = Editor::new(Document::default(), 4000, 3000);
+        next.set_looks(e.looks().clone());
+        for tool in [
+            Tool::Arrow,
+            Tool::Box,
+            Tool::Highlight,
+            Tool::Pixelate,
+            Tool::Text,
+        ] {
+            e.choose(tool);
+            next.choose(tool);
+            assert_eq!(
+                e.subject().map(|o| o.shape),
+                next.subject().map(|o| o.shape)
+            );
+            assert_eq!(e.style(), next.style());
+        }
+        // What wasn't chosen still suits the size of the screenshot.
+        next.set_looks(untouched);
+        assert_eq!(next.style(), Style::for_size(4000, 3000));
     }
 }

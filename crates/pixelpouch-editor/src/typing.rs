@@ -31,7 +31,7 @@ pub enum Step {
 }
 
 /// The state of typing into a text object.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Typing {
     /// The object's place in the document's list.
     pub index: usize,
@@ -63,6 +63,14 @@ impl Typing {
 
     pub fn is_composing(&self) -> bool {
         self.composing.is_some()
+    }
+
+    /// Whether the next character starts a word, after a space or a line.
+    pub fn is_after_space(&self, text: &Text) -> bool {
+        let range = self.composing.clone();
+        let start = range.unwrap_or_else(|| self.selection(text)).start;
+        let before = text.as_str()[..start].chars().next_back();
+        before.is_some_and(char::is_whitespace)
     }
 
     pub fn selected<'a>(&self, text: &'a Text) -> &'a str {

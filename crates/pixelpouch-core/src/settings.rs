@@ -258,6 +258,48 @@ impl Default for LibraryView {
     }
 }
 
+/// How new annotations look, as last chosen in the editor.
+///
+/// Sizes are in pixels of the screenshot, colours `#rrggbb` or `#rrggbbaa`.
+/// `None` is what was never chosen; the editor picks something then, by the
+/// size of the screenshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnotationLooks {
+    /// Of lines and letters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Width of lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    /// Arrowheads are two lines instead of a solid triangle.
+    pub open_head: bool,
+    /// Arrows have a head at both ends.
+    pub double_head: bool,
+    /// The colour boxes are filled with, if they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    /// How round the corners of boxes are.
+    pub corner: u16,
+    /// The colour of highlights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<String>,
+    /// The squares of pixelated areas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<u16>,
+    /// Font size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_size: Option<u16>,
+    /// Text is bold.
+    pub bold: bool,
+    /// The colour of the line around letters, if there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_outline: Option<String>,
+    /// The colour of the box behind text, if there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_background: Option<String>,
+}
+
 /// All user settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -282,6 +324,8 @@ pub struct Settings {
     pub capture: CaptureOptions,
     /// Library browsing.
     pub library: LibraryView,
+    /// How new annotations look.
+    pub annotations: AnnotationLooks,
 }
 
 impl Default for Settings {
@@ -296,6 +340,7 @@ impl Default for Settings {
             recognize_text: true,
             capture: CaptureOptions::default(),
             library: LibraryView::default(),
+            annotations: AnnotationLooks::default(),
         }
     }
 }
@@ -467,6 +512,12 @@ mod tests {
                 sort: SortBy::FileSize,
                 descending: false,
                 group: GroupBy::Month,
+            },
+            annotations: AnnotationLooks {
+                color: Some("#2f80ed".to_owned()),
+                width: Some(9),
+                bold: true,
+                ..AnnotationLooks::default()
             },
             ..Settings::default()
         };
