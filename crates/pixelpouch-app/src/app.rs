@@ -9,6 +9,7 @@ use pixelpouch_capture::{
     portal,
 };
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
+use pixelpouch_editor::Tool;
 use pixelpouch_library::{
     CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, PageQuery,
     RebuildReport, SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, layout,
@@ -834,6 +835,8 @@ pub struct PixelPouchApp {
     /// The screenshot being edited, which stays open while other sections
     /// are shown.
     editor: Option<EditorPage>,
+    /// The editor's tool, kept from one screenshot to the next.
+    tool: Tool,
     /// When that was opened.
     opened: Instant,
     last_capture: Option<LastCapture>,
@@ -956,6 +959,7 @@ impl PixelPouchApp {
             },
             library,
             editor: None,
+            tool: Tool::default(),
             opened: Instant::now(),
             last_capture: None,
             capture_error: None,
@@ -2518,6 +2522,7 @@ impl PixelPouchApp {
             &mut self.settings.library,
             keys,
             &mut self.settings.annotations,
+            &mut self.tool,
         );
         self.library.thumbs.end_frame();
         let mut command = None;
