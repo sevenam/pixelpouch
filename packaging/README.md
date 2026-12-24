@@ -70,4 +70,4 @@ The name of the app, its identifiers and the publisher are in [`app.env`](app.en
 
 After `cargo build --release -p pixelpouch-app`, `linux/build.sh` or `windows/build.sh` (in Git Bash) puts the packages in `target/dist`; `macos/build.sh` builds the app too. The `test` scripts install and remove the app, so they are best left to CI.
 
-The icons in `assets/icon` are made from the SVGs by `assets/icon/make.sh`.
+The icons in `assets/icon` and `assets/logo.png` are made from the SVGs by `assets/icon/make.sh`.

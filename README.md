@@ -1,5 +1,7 @@
 # pixelpouch
 
+<img src="assets/logo.svg" alt="pixelpouch logo" width="600">
+
 A desktop screenshot capture, library and editor app written in Rust ([egui](https://github.com/emilk/egui) on wgpu).
 
 ## Installing

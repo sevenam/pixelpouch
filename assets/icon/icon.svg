@@ -1,16 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#5b9ff0"/>
-      <stop offset="1" stop-color="#2c62b8"/>
-    </linearGradient>
-  </defs>
-  <rect x="48" y="48" width="928" height="928" rx="212" fill="url(#bg)"/>
-  <!-- The area being picked: corner brackets with dashes between them. -->
-  <g fill="none" stroke="#fff" stroke-width="64" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M256 384V256H384M640 256H768V384M384 768H256V640"/>
-    <path d="M496 256H528M256 496V528M768 496V528M496 768H528"/>
+  <rect x="48" y="48" width="928" height="928" rx="212" fill="#2457a6"/>
+  <!-- A pouch of pixels, with one more on its way in. -->
+  <g fill="#f4e8d0" transform="translate(212 212) scale(3)">
+    <rect x="11" y="62" width="40" height="40"/>
+    <rect x="57" y="62" width="40" height="40"/>
+    <rect x="149" y="62" width="40" height="40"/>
+    <rect x="11" y="108" width="40" height="40"/>
+    <rect x="57" y="108" width="40" height="40"/>
+    <rect x="103" y="108" width="40" height="40"/>
+    <rect x="149" y="108" width="40" height="40"/>
+    <path d="M11 154 H51 V194 A40 40 0 0 1 11 154 Z"/>
+    <rect x="57" y="154" width="40" height="40"/>
+    <rect x="103" y="154" width="40" height="40"/>
+    <path d="M149 154 H189 A40 40 0 0 1 149 194 Z"/>
+    <rect x="103" y="6" width="40" height="40"/>
   </g>
-  <!-- The pointer, letting go of the fourth corner. -->
-  <path d="M592 592L872 696L752 752L696 872Z" fill="#fff" stroke="#fff" stroke-width="40" stroke-linejoin="round"/>
 </svg>

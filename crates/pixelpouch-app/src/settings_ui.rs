@@ -74,9 +74,41 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_
     asked
 }
 
+/// The size of the logo in points, half that of the image so it is sharp on
+/// high-density screens.
+const LOGO_SIZE: egui::Vec2 = egui::vec2(300.0, 120.0);
+
+/// The logo, which is read the first time it is shown.
+fn logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("logo");
+    if let Some(logo) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return logo;
+    }
+    let logo = logo_image()
+        .map(|image| ctx.load_texture("logo", image, egui::TextureOptions::LINEAR))
+        .inspect_err(|e| tracing::warn!(error = %e, "the logo can't be shown"))
+        .ok();
+    ctx.data_mut(|data| data.insert_temp(id, logo.clone()));
+    logo
+}
+
+fn logo_image() -> Result<egui::ColorImage, String> {
+    let png = include_bytes!("../../../assets/logo.png");
+    let logo = eframe::icon_data::from_png_bytes(png).map_err(|e| e.to_string())?;
+    let size = [logo.width as usize, logo.height as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &logo.rgba))
+}
+
 /// The version and whether there is a newer one. Returns whether to look for
 /// one now.
 fn about(ui: &mut egui::Ui, settings: &mut Settings, status: &updates::Status) -> bool {
+    if let Some(logo) = logo(ui.ctx()) {
+        ui.add(
+            egui::Image::new(&logo)
+                .fit_to_exact_size(LOGO_SIZE)
+                .alt_text(pixelpouch_core::APP_NAME),
+        );
+    }
     ui.horizontal(|ui| {
         ui.label(format!(
             "{} {}",
@@ -406,5 +438,14 @@ fn status_cell(ui: &mut egui::Ui, status: &Status) {
                 ui.label("");
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_logo_can_be_read() {
+        let logo = super::logo_image().expect("logo");
+        assert_eq!(logo.size, [600, 240]);
     }
 }
