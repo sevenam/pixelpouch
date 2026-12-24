@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the PNG, ICO and ICNS icons from the SVGs. Run it after changing those.
+# Makes the PNG, ICO and ICNS icons, and the PNG of the logo, from the SVGs. Run it after changing those.
 # Needs rsvg-convert (librsvg2-bin) and Python with Pillow.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -10,6 +10,7 @@ done
 for size in 48 64 128 256 512; do
   rsvg-convert -w "$size" -h "$size" icon.svg -o "icon-$size.png"
 done
+rsvg-convert -w 600 ../logo.svg -o ../logo.png
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
