@@ -1,8 +1,7 @@
 //! Single-instance enforcement.
 //!
-//! The first PixelPouch listens on a local socket (a Unix socket in a
-//! per-user folder, or a per-user named pipe on Windows). A later launch
-//! connects, passes on what it was started for (show the window, or a
+//! The first PixelPouch listens on a local socket
+//! ([`pixelpouch_core::instance`]). A later launch connects, passes on what it was started for (show the window, or a
 //! capture), and exits, so the running instance does it instead.
 
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name};
+use pixelpouch_core::instance::socket_name;
 
 use crate::events::{Event, EventSender, Request};
 
@@ -96,19 +96,8 @@ pub fn quit_running() -> bool {
 const PING: &str = "ping";
 
 fn forward(name: &Name<'_>, request: Option<Request>) -> io::Result<()> {
-    let mut stream = LocalSocketStream::connect(name.borrow())?;
-    stream.write_all(request.map_or(PING, Request::to_wire).as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    // Wait for the acknowledgement, so a request is never lost to an
-    // instance that is just shutting down.
-    let mut ack = String::new();
-    BufReader::new(stream).read_line(&mut ack)?;
-    if ack.trim() == "ok" {
-        Ok(())
-    } else {
-        Err(io::Error::other("the running instance did not acknowledge"))
-    }
+    let line = request.map_or_else(|| PING.to_owned(), Request::to_wire);
+    pixelpouch_core::instance::send(name, &line)
 }
 
 impl Primary {
@@ -148,38 +137,4 @@ fn handle(stream: LocalSocketStream, sender: &EventSender) -> io::Result<()> {
     let mut stream = reader.into_inner();
     stream.write_all(b"ok\n")?;
     stream.flush()
-}
-
-/// Per-user socket name.
-fn socket_name() -> io::Result<Name<'static>> {
-    #[cfg(windows)]
-    {
-        use interprocess::local_socket::GenericNamespaced;
-        // Named pipes are machine-wide; the user name keeps sessions apart.
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        format!("{}-{user}", pixelpouch_core::APP_NAME).to_ns_name::<GenericNamespaced>()
-    }
-    #[cfg(not(windows))]
-    {
-        use interprocess::local_socket::GenericFilePath;
-        let dirs = directories::ProjectDirs::from("", "", pixelpouch_core::APP_NAME)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
-        // The runtime dir (Linux) is private to the user and cleared at
-        // logout; elsewhere the cache dir is the closest per-user place.
-        let dir = dirs.runtime_dir().unwrap_or_else(|| dirs.cache_dir());
-        std::fs::create_dir_all(dir)?;
-        dir.join("instance.sock")
-            .to_fs_name::<GenericFilePath>()
-            .map(Name::into_owned)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_name_is_available() {
-        socket_name().expect("socket name");
-    }
 }

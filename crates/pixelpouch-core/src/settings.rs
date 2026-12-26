@@ -432,6 +432,16 @@ impl SettingsStore {
         &self.path
     }
 
+    /// Loads settings; the defaults if there is no file yet. Unlike
+    /// [`Self::load_or_default`], fails on a corrupt file and leaves it alone.
+    pub fn load(&self) -> Result<Settings> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => Settings::from_toml(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Loads settings, falling back to defaults when the file is missing or corrupt.
     ///
     /// A corrupt file is renamed to `settings.toml.bak` so the user's data isn't lost and the

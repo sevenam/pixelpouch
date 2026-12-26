@@ -1440,6 +1440,11 @@ impl PixelPouchApp {
                 self.section = section;
                 self.show_main_window(ctx);
             }
+            Request::Saved(id) => {
+                // A rescan finds nothing new, as it is in the index already.
+                self.library.read_text_of(&[id]);
+                self.library.refresh();
+            }
             Request::Quit => {
                 tracing::info!("quitting");
                 self.quitting = true;

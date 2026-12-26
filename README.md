@@ -27,6 +27,7 @@ PixelPouch asks GitHub once a day whether there is a newer version and then show
 | `pixelpouch-library` | Screenshot library / storage |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
+| `pixelpouch-cli` | Screenshots from the terminal (`pixelpouch-cli`) |
 
 ## Building
 
@@ -50,6 +51,26 @@ pixelpouch --hidden             # start in the tray (used for start at login)
 pixelpouch --capture region     # or window, fullscreen; the running instance takes it
 pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen)
 ```
+
+### Screenshots from the terminal
+
+`pixelpouch-cli` takes a screenshot without opening anything, saves it to the library and prints its path. PixelPouch doesn't have to be running; if it is, it shows the new screenshot right away. The installers don't include it yet: build it with `cargo build --release -p pixelpouch-cli`.
+
+```sh
+pixelpouch-cli full                                  # every monitor
+pixelpouch-cli full --monitor 2                      # one, by number or name
+pixelpouch-cli monitors                              # list them, with their positions
+pixelpouch-cli region --rect 100,50,800,600          # x, y, width and height
+pixelpouch-cli full --output shot.jpg                # to a file instead of the library
+pixelpouch-cli full --output - | wl-copy             # the image itself, to another program
+pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with details as JSON
+```
+
+`pixelpouch-cli --help` has all options, and `pixelpouch-cli completions bash` (or `zsh`, `fish`, `powershell`, `elvish`) prints a script for completing them.
+
+- It exits with 0 when done, 1 when something went wrong, and 2 for wrong arguments. Errors go to stderr.
+- On macOS it is the terminal that needs the permission to record the screen, not PixelPouch.
+- On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected.
 
 ### Searching the library
 

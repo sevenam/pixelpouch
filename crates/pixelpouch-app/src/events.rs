@@ -22,13 +22,16 @@ pub enum Request {
     Show,
     /// Show the main window at this section.
     Open(Section),
+    /// Show the screenshot with this id, which another program added to the
+    /// library.
+    Saved(i64),
     Quit,
 }
 
 impl Request {
     /// Text form used between instances, one request per line.
     #[must_use]
-    pub fn to_wire(self) -> &'static str {
+    pub fn to_wire(self) -> String {
         match self {
             Self::Capture(CaptureKind::Region) => "capture region",
             Self::Capture(CaptureKind::Window) => "capture window",
@@ -37,8 +40,10 @@ impl Request {
             Self::Open(Section::Library) => "open library",
             Self::Open(Section::Editor) => "open editor",
             Self::Open(Section::Settings) => "open settings",
+            Self::Saved(id) => return pixelpouch_core::instance::saved_line(id),
             Self::Quit => "quit",
         }
+        .to_owned()
     }
 
     /// Parses [`Request::to_wire`]'s output.
@@ -51,6 +56,7 @@ impl Request {
             ("open", Some("library")) => Self::Open(Section::Library),
             ("open", Some("editor")) => Self::Open(Section::Editor),
             ("open", Some("settings")) => Self::Open(Section::Settings),
+            ("saved", Some(id)) => Self::Saved(id.parse().ok()?),
             ("quit", None) => Self::Quit,
             _ => return None,
         };
@@ -160,10 +166,11 @@ mod tests {
             Request::Open(Section::Library),
             Request::Open(Section::Editor),
             Request::Open(Section::Settings),
+            Request::Saved(42),
             Request::Quit,
         ];
         for request in all {
-            assert_eq!(Request::from_wire(request.to_wire()), Some(request));
+            assert_eq!(Request::from_wire(&request.to_wire()), Some(request));
         }
     }
 
