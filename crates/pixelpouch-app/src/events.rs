@@ -79,6 +79,8 @@ pub enum Event {
     Shared(Done),
     /// Looking for a newer version got further.
     Updates(crate::updates::Status),
+    /// The user has allowed PixelPouch to record the screen (macOS).
+    ScreenAllowed,
     /// Moving the library to another folder got further.
     Move(Box<MoveNews>),
 }

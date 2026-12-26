@@ -3921,6 +3921,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "image",
+ "objc2-core-graphics",
  "pixelpouch-core",
  "pollster",
  "thiserror 2.0.21",

@@ -129,6 +129,14 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 - **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
 - **Backups:** each image has a `.json` file next to it with its tags, category, note, annotations and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
 
+### macOS permission
+
+macOS only lets apps take screenshots that you have allowed to record the screen. PixelPouch explains this when it first starts, and opens the right list for you: **System Settings › Privacy & Security › Screen & System Audio Recording** (**Screen Recording** on older versions). Turn on PixelPouch there and let it restart, as macOS only gives the permission to newly started apps. Without it PixelPouch takes no screenshots, rather than ones without any windows.
+
+- **After an update** you have to allow it again, because the app isn't signed yet and macOS takes each version for another app. If PixelPouch is still in the list and turned on, remove it with the minus button first.
+- **Now and then** newer versions of macOS ask whether PixelPouch may keep recording the screen.
+- **Nothing else** is needed: finding windows and the global hotkeys work without the Accessibility permission.
+
 ### Wayland
 
 Wayland doesn't let apps read the screen or see other windows, so in a Wayland session (detected from `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`) PixelPouch goes through the [desktop portal](https://flatpak.github.io/xdg-desktop-portal/). This needs `xdg-desktop-portal` with a backend for your desktop (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, …), which GNOME and KDE Plasma install by default.
