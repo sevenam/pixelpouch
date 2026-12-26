@@ -21,6 +21,8 @@ mod library_labels;
 mod library_location;
 mod library_search;
 mod library_upkeep;
+#[cfg(target_os = "macos")]
+mod macos;
 mod portal_shortcuts;
 mod region_overlay;
 mod screen_access;
@@ -174,6 +176,9 @@ fn main() -> anyhow::Result<()> {
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
+
+    #[cfg(target_os = "macos")]
+    macos::keep_windows_apart();
 
     eframe::run_native(
         pixelpouch_core::APP_NAME,

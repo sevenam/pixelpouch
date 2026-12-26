@@ -1,0 +1,75 @@
+//! Window behaviour on macOS that egui has no settings for.
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSScreen, NSScreenSaverWindowLevel, NSWindow,
+    NSWindowCollectionBehavior,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use pixelpouch_capture::Rect;
+
+/// Stops macOS from putting the capture overlay into the main window as a tab,
+/// which it can do when the main window is in full screen, or always if the
+/// user prefers tabs.
+pub fn keep_windows_apart() {
+    if let Some(main_thread) = MainThreadMarker::new() {
+        NSWindow::setAllowsAutomaticWindowTabbing(false, main_thread);
+    }
+}
+
+/// Lets windows of this app show over another app in full screen, until it is
+/// dropped. macOS refuses that to apps with a Dock icon, so the icon is gone
+/// for as long.
+#[derive(Debug)]
+pub struct OverFullScreenApps(());
+
+impl OverFullScreenApps {
+    pub fn new() -> Self {
+        set_activation_policy(NSApplicationActivationPolicy::Accessory);
+        Self(())
+    }
+}
+
+impl Drop for OverFullScreenApps {
+    fn drop(&mut self) {
+        set_activation_policy(NSApplicationActivationPolicy::Regular);
+    }
+}
+
+fn set_activation_policy(policy: NSApplicationActivationPolicy) {
+    if let Some(main_thread) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(main_thread).setActivationPolicy(policy);
+    }
+}
+
+/// Puts the window with this title over everything on a monitor with these
+/// bounds, also the menu bar, the Dock and, with [`OverFullScreenApps`], apps
+/// in full screen. Returns whether there is such a window yet.
+///
+/// macOS keeps new windows clear of the menu bar and the Dock, so the window
+/// can't simply be created there.
+pub fn cover_monitor(title: &str, bounds: Rect) -> bool {
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return false;
+    };
+    let windows = NSApplication::sharedApplication(main_thread).windows();
+    let window = windows.iter().find(|w| w.title().to_string() == title);
+    // The first screen has the origin, which is at its bottom left here.
+    let (Some(window), Some(first)) = (window, NSScreen::screens(main_thread).firstObject()) else {
+        return false;
+    };
+    let bottom = first.frame().size.height - f64::from(bounds.y) - f64::from(bounds.height);
+    let frame = NSRect::new(
+        NSPoint::new(f64::from(bounds.x), bottom),
+        NSSize::new(f64::from(bounds.width), f64::from(bounds.height)),
+    );
+    window.setLevel(NSScreenSaverWindowLevel);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary,
+    );
+    window.setFrame_display(frame, true);
+    window.orderFrontRegardless();
+    true
+}

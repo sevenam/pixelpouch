@@ -66,6 +66,14 @@ const MAX_TITLE_CHARS: usize = 60;
 /// (#46). Making the window topmost once it has its swap chain is fine.
 const RAISE_AFTER_CREATION: bool = cfg!(windows);
 
+/// Whether the windows are placed over their monitor instead of being made
+/// fullscreen.
+///
+/// macOS slides a fullscreen window into a space of its own, which takes
+/// longer than the flash. Closed before that is done, it stays on screen
+/// for good, and in the next capture (#97).
+const PLACE_BY_HAND: bool = cfg!(target_os = "macos");
+
 /// Whether windows that only flash stay hidden until they have something to
 /// show.
 ///
@@ -159,6 +167,8 @@ impl Flash {
 #[derive(Debug)]
 pub struct RegionOverlay {
     state: Arc<Mutex<State>>,
+    #[cfg(target_os = "macos")]
+    _over_full_screen: crate::macos::OverFullScreenApps,
 }
 
 /// Shared by all overlay windows.
@@ -176,6 +186,9 @@ struct State {
     misplaced_warned: Vec<bool>,
     /// Monitors whose window was put on top (see [`RAISE_AFTER_CREATION`]).
     raised: Vec<bool>,
+    /// Monitors whose window was put over all of it (see [`PLACE_BY_HAND`]).
+    #[cfg(target_os = "macos")]
+    covers: Vec<bool>,
     /// Monitors whose window is hidden until its first frame (see
     /// [`FLASH_HIDDEN_AT_FIRST`]).
     hidden: Vec<bool>,
@@ -228,6 +241,8 @@ impl RegionOverlay {
             focused: None,
             misplaced_warned: vec![false; n],
             raised: vec![!RAISE_AFTER_CREATION; n],
+            #[cfg(target_os = "macos")]
+            covers: vec![false; n],
             hidden: vec![false; n],
             start_hidden: false,
             done: false,
@@ -240,6 +255,8 @@ impl RegionOverlay {
         };
         Self {
             state: Arc::new(Mutex::new(state)),
+            #[cfg(target_os = "macos")]
+            _over_full_screen: crate::macos::OverFullScreenApps::new(),
         }
     }
 
@@ -298,24 +315,32 @@ impl RegionOverlay {
         };
         for (index, info) in infos.into_iter().enumerate() {
             let id = ViewportId::from_hash_of(("pixelpouch-region-overlay", info.id.0));
+            let title = format!("PixelPouch capture {}", index + 1);
             let mut builder = ViewportBuilder::default()
-                .with_title("PixelPouch capture")
+                .with_title(title.as_str())
                 .with_decorations(false)
                 // Not `with_resizable(false)`: on X11 that pins the size
                 // hints to the default size and the window manager then
                 // refuses to make the window fullscreen.
                 .with_taskbar(false)
-                .with_has_shadow(false)
+                .with_has_shadow(false);
+            if PLACE_BY_HAND {
+                let area = area_in_points(&info, ctx.zoom_factor());
+                builder = builder.with_position(area.min).with_inner_size(area.size());
+            } else {
                 // Borderless fullscreen on this monitor. winit and xcap both
                 // list monitors in the OS's enumeration order, so the
                 // indices line up; `check_placement` warns if they don't.
-                .with_monitor(index);
+                builder = builder.with_monitor(index);
+            }
             if !RAISE_AFTER_CREATION {
                 builder = builder.with_always_on_top();
             }
             if start_hidden {
                 builder = builder.with_visible(false);
             }
+            #[cfg(target_os = "macos")]
+            self.cover_monitor(ctx, index, &title, info.bounds);
             let state = Arc::clone(&self.state);
             ctx.show_viewport_deferred(id, builder, move |ui, class| {
                 let mut state = lock(&state);
@@ -337,6 +362,23 @@ impl RegionOverlay {
                 ctx.send_viewport_cmd_to(id, ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint_of(id);
             }
+        }
+    }
+
+    /// Puts a window over its whole monitor once it exists. Not left to the
+    /// window itself, as macOS may not have it painted before that.
+    #[cfg(target_os = "macos")]
+    fn cover_monitor(&self, ctx: &egui::Context, index: usize, title: &str, bounds: Rect) {
+        let covers = lock(&self.state).covers[index];
+        // Not while locked: resizing the window can have it painted.
+        if covers {
+            return;
+        }
+        if crate::macos::cover_monitor(title, bounds) {
+            lock(&self.state).covers[index] = true;
+        } else {
+            // Nothing else has a hidden main window come back here.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -370,6 +412,17 @@ impl RegionOverlay {
         state.done = !matches!(outcome, Outcome::Pending);
         outcome
     }
+}
+
+/// Where a monitor is in egui's points, on macOS, where desktop units are
+/// points before egui's own zoom.
+#[allow(clippy::cast_precision_loss)]
+fn area_in_points(info: &MonitorInfo, zoom: f32) -> egui::Rect {
+    let bounds = info.bounds;
+    egui::Rect::from_min_size(
+        pos2(bounds.x as f32, bounds.y as f32) / zoom,
+        vec2(bounds.width as f32, bounds.height as f32) / zoom,
+    )
 }
 
 impl State {
@@ -1018,6 +1071,20 @@ mod tests {
             egui::Rect::from_min_max(pos2(10.0, 20.0), pos2(20.0, 22.0))
         );
         assert_eq!(map.units(6.0), 9);
+    }
+
+    #[test]
+    fn windows_placed_by_hand_cover_their_monitor() {
+        let m = info(Rect::new(-1440, -900, 1440, 900), Size::new(2880, 1800));
+        assert_eq!(
+            area_in_points(&m, 1.0),
+            egui::Rect::from_min_max(pos2(-1440.0, -900.0), pos2(0.0, 0.0))
+        );
+        // Zoomed in, egui's points are larger.
+        assert_eq!(
+            area_in_points(&m, 2.0),
+            egui::Rect::from_min_max(pos2(-720.0, -450.0), pos2(0.0, 0.0))
+        );
     }
 
     #[test]

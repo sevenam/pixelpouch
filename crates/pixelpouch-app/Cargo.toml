@@ -55,6 +55,11 @@ clipboard-win.workspace = true
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSScreen", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSGeometry", "NSString"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
