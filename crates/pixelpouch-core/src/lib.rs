@@ -36,6 +36,10 @@ pub enum Error {
     #[error("screen capture failed: {0}")]
     Capture(String),
 
+    /// The user hasn't allowed the app to record the screen (macOS).
+    #[error("PixelPouch isn't allowed to record the screen")]
+    ScreenAccess,
+
     /// No monitor with the given id is currently connected.
     #[error("monitor {0} not found")]
     MonitorNotFound(u32),

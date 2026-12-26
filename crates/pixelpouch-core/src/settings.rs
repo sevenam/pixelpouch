@@ -304,6 +304,7 @@ pub struct AnnotationLooks {
 }
 
 /// All user settings.
+#[allow(clippy::struct_excessive_bools)] // unrelated switches
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -319,6 +320,10 @@ pub struct Settings {
     /// library, to open there again at the next start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_viewed: Option<String>,
+    /// macOS was asked to let PixelPouch record the screen. It shows its own
+    /// dialog about that the first time only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub screen_access_asked: bool,
     /// Format for newly saved captures.
     pub image_format: ImageFormat,
     /// Global hotkeys.
@@ -344,6 +349,7 @@ impl Default for Settings {
             library_dir: default_library_dir(),
             last_library: None,
             last_viewed: None,
+            screen_access_asked: false,
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,

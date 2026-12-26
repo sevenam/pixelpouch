@@ -12,10 +12,13 @@
 //! On Wayland, where apps can't read the screen, [`session`] tells the app
 //! so and [`portal`] captures through the desktop portal instead.
 //!
+//! On macOS the user has to allow capturing; see [`permission`].
+//!
 //! Coordinates are explained in [`geometry`].
 
 pub mod backend;
 pub mod geometry;
+pub mod permission;
 pub mod portal;
 pub mod region;
 pub mod session;
