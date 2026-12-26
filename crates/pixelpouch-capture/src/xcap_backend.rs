@@ -145,6 +145,55 @@ impl CaptureBackend for XcapBackend {
         Ok(windows)
     }
 
+    fn active_window(&self) -> Result<Option<WindowId>> {
+        // Topmost first: on macOS every window of the active app counts.
+        let all = xcap::Window::all().map_err(capture_err)?;
+        let active = all.iter().find(|w| w.is_focused().unwrap_or(false));
+        active
+            .map(|w| w.id().map(WindowId).map_err(capture_err))
+            .transpose()
+    }
+
+    /// On macOS it is, with the rounded corners cut out. The Dock can also
+    /// cover a window there without being in [`Self::windows`].
+    fn window_content_is_exact(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_window_alone(&self, window: &WindowInfo) -> Result<RgbaImage> {
+        crate::x11::capture_window(window)
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::cast_possible_wrap)]
+    fn capture_window_alone(&self, window: &WindowInfo) -> Result<RgbaImage> {
+        // xcap scales the picture and cuts off the wrong part of it.
+        let picture = win_screenshot::capture::capture_window(window.id.0 as isize)
+            .map_err(|e| Error::Capture(e.to_string()))?;
+        let mut image = RgbaImage::from_raw(picture.width, picture.height, picture.pixels)
+            .ok_or_else(|| Error::Capture("the window's picture is incomplete".to_owned()))?;
+        // GDI leaves the transparency undefined.
+        for pixel in image.pixels_mut() {
+            pixel.0[3] = 255;
+        }
+        Ok(crate::window::without_resize_border(&image, window.bounds))
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn capture_window_alone(&self, window: &WindowInfo) -> Result<RgbaImage> {
+        if !crate::permission::granted() {
+            return Err(Error::ScreenAccess);
+        }
+        xcap::Window::all()
+            .map_err(capture_err)?
+            .iter()
+            .find(|w| w.id().is_ok_and(|id| id == window.id.0))
+            .ok_or_else(|| Error::Capture("the window is gone".to_owned()))?
+            .capture_image()
+            .map_err(capture_err)
+    }
+
     fn capture_monitor_region(
         &self,
         monitor: &MonitorInfo,

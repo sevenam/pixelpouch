@@ -2,7 +2,7 @@
 
 use image::{RgbaImage, imageops};
 
-use crate::geometry::{MonitorId, MonitorInfo, Rect, Size, WindowInfo};
+use crate::geometry::{MonitorId, MonitorInfo, Rect, Size, WindowId, WindowInfo};
 use pixelpouch_core::{Error, Result};
 
 /// Options shared by all capture calls.
@@ -43,6 +43,24 @@ pub trait CaptureBackend {
 
     /// All top-level windows, topmost first.
     fn windows(&self) -> Result<Vec<WindowInfo>>;
+
+    /// The window that has the keyboard, if any.
+    fn active_window(&self) -> Result<Option<WindowId>> {
+        Err(Error::Unsupported("finding the active window"))
+    }
+
+    /// Captures what `window` itself shows, also where others cover it: an
+    /// image of its [`WindowInfo::bounds`]. [`crate::window::capture_window`]
+    /// decides when to use this.
+    fn capture_window_alone(&self, _window: &WindowInfo) -> Result<RgbaImage> {
+        Err(Error::Unsupported("capturing a covered window"))
+    }
+
+    /// Whether [`Self::capture_window_alone`] looks just like the window on
+    /// the screen, so it is the better choice for any window.
+    fn window_content_is_exact(&self) -> bool {
+        false
+    }
 
     /// Captures `region` of `monitor` at the monitor's native resolution.
     ///

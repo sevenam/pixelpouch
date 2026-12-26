@@ -4040,6 +4040,7 @@ dependencies = [
  "pollster",
  "thiserror 2.0.21",
  "tracing",
+ "win-screenshot",
  "windows-version",
  "x11rb",
  "xcap",
@@ -6124,6 +6125,15 @@ name = "widestring"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
+name = "win-screenshot"
+version = "4.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e46fb2d7cb00430b7c433b05cc37a0f2f03a5305a975b1886a6ce5e1d8977d4b"
+dependencies = [
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "winapi-util"

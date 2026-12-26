@@ -4,7 +4,7 @@
 use anyhow::{Context as _, bail};
 use pixelpouch_capture::{
     Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, MonitorInfo, Rect,
-    default_backend, geometry, permission, portal,
+    WindowId, WindowInfo, default_backend, geometry, permission, portal, window,
 };
 use pixelpouch_core::Error;
 
@@ -14,6 +14,8 @@ pub enum Target {
     Desktop,
     Monitor(MonitorInfo),
     Area(Rect),
+    /// The window with this number or title, or the active one.
+    Window(Option<String>),
 }
 
 const OPTIONS: CaptureOptions = CaptureOptions {
@@ -52,6 +54,59 @@ pub fn find_monitor(monitors: Vec<MonitorInfo>, wanted: &str) -> anyhow::Result<
     }
 }
 
+pub fn windows() -> anyhow::Result<Vec<WindowInfo>> {
+    if DisplayServer::current().is_wayland() {
+        bail!("Wayland doesn't let programs see the windows of others");
+    }
+    default_backend()
+        .windows()
+        .context("could not list the windows")
+}
+
+pub fn active_window() -> anyhow::Result<Option<WindowId>> {
+    default_backend()
+        .active_window()
+        .context("could not find the active window")
+}
+
+/// The window with this number, or else this title, or else this in its title.
+pub fn find_window(windows: Vec<WindowInfo>, wanted: &str) -> anyhow::Result<WindowInfo> {
+    let lower = wanted.to_lowercase();
+    let number = wanted.parse().ok().map(WindowId);
+    let matches: [&dyn Fn(&WindowInfo) -> bool; 3] = [
+        &|w| Some(w.id) == number,
+        &|w| w.title.to_lowercase() == lower,
+        &|w| !lower.is_empty() && w.title.to_lowercase().contains(&lower),
+    ];
+    let Some(matching) = matches.iter().find(|m| windows.iter().any(m)) else {
+        bail!("there is no window {wanted:?}; `pixelpouch-cli windows` lists them");
+    };
+    let mut found: Vec<_> = windows.into_iter().filter(matching).collect();
+    if let [_, _, ..] = found.as_slice() {
+        let list: Vec<_> = found
+            .iter()
+            .map(|w| format!("\n  {}  {}  {}", w.id.0, w.app_name, w.title))
+            .collect();
+        bail!(
+            "several windows match {wanted:?}; use a number:{}",
+            list.concat()
+        );
+    }
+    let window = found.remove(0);
+    if window.is_minimized {
+        bail!("the window {:?} is minimized", window.title);
+    }
+    Ok(window)
+}
+
+fn capture_window(wanted: Option<&str>) -> anyhow::Result<Capture> {
+    let id = match wanted {
+        Some(wanted) => find_window(windows()?, wanted)?.id,
+        None => active_window()?.context("no window is active")?,
+    };
+    Ok(window::capture_window(&default_backend(), id, &OPTIONS)?)
+}
+
 /// Fails if the screen may not be captured. Has macOS ask the user, which it
 /// does the first time only.
 pub fn check_permission() -> anyhow::Result<()> {
@@ -67,12 +122,15 @@ pub fn check_permission() -> anyhow::Result<()> {
     )
 }
 
-pub fn capture(target: &Target) -> pixelpouch_core::Result<Capture> {
+pub fn capture(target: &Target) -> anyhow::Result<Capture> {
+    if let Target::Window(wanted) = target {
+        return capture_window(wanted.as_deref());
+    }
     if DisplayServer::current().is_wayland() {
-        return capture_portal(target);
+        return Ok(capture_portal(target)?);
     }
     let backend = default_backend();
-    match target {
+    let capture = match target {
         Target::Desktop => {
             let frozen = FrozenDesktop::capture(&backend, &OPTIONS)?;
             let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
@@ -80,7 +138,9 @@ pub fn capture(target: &Target) -> pixelpouch_core::Result<Capture> {
         }
         Target::Monitor(monitor) => backend.capture_monitor(monitor.id, &OPTIONS),
         Target::Area(rect) => backend.capture_rect(*rect, &OPTIONS),
-    }
+        Target::Window(_) => unreachable!("handled above"),
+    };
+    Ok(capture?)
 }
 
 /// The portal gives one picture of everything, and where the monitors are in
@@ -116,6 +176,40 @@ mod tests {
             pixel_size: Size::new(10, 10),
             scale_factor: 1.0,
             is_primary: false,
+        }
+    }
+
+    #[test]
+    fn windows_are_found_by_number_and_title() {
+        let window = |id, title: &str, is_minimized| WindowInfo {
+            id: WindowId(id),
+            title: title.to_owned(),
+            app_name: "app".to_owned(),
+            pid: 1,
+            bounds: Rect::new(0, 0, 10, 10),
+            z_order: 0,
+            is_minimized,
+            is_maximized: false,
+            corner_radius: 0,
+        };
+        let windows = [
+            window(7, "Notes", false),
+            window(8, "Notes - old", false),
+            window(9, "7", false),
+            window(10, "Mail", true),
+        ];
+        let find = |wanted| find_window(windows.to_vec(), wanted).map(|w| w.id.0);
+        assert_eq!(find("7").expect("the number wins"), 7);
+        assert_eq!(find("notes").expect("the whole title wins"), 7);
+        assert_eq!(find("OLD").expect("a part"), 8);
+        for (wanted, says) in [
+            ("note", "several"),
+            ("mail", "minimized"),
+            ("x", "no window"),
+            ("", "no window"),
+        ] {
+            let error = find(wanted).expect_err(wanted).to_string();
+            assert!(error.contains(says), "{wanted:?}: {error}");
         }
     }
 

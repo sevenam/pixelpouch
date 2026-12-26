@@ -1,16 +1,19 @@
 //! Window capture: finding the window under the cursor in a snapshot of the
 //! window list, and cutting it out of a [`FrozenDesktop`].
 //!
-//! The window is cut out of the frozen desktop rather than captured on its
+//! For the overlay, the window is cut out of the frozen desktop rather than captured on its
 //! own, so the result is exactly what the user saw and clicked on, at the
-//! same moment as the rest of the overlay.
+//! same moment as the rest of the overlay. [`capture_window`] captures a window
+//! that nobody pointed at, and which others may cover.
 
-use image::RgbaImage;
+use image::{RgbaImage, imageops};
 
-use crate::backend::{Capture, CapturedWindow};
-use crate::geometry::{MonitorInfo, Point, Rect, WindowInfo, monitor_at, virtual_desktop};
+use crate::backend::{Capture, CaptureBackend, CaptureOptions, CapturedWindow};
+use crate::geometry::{
+    MonitorInfo, Point, Rect, WindowId, WindowInfo, monitor_at, virtual_desktop,
+};
 use crate::region::FrozenDesktop;
-use pixelpouch_core::Result;
+use pixelpouch_core::{Error, Result};
 
 /// What a click in window mode would capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,31 +77,44 @@ impl WindowPicker {
             if !w.bounds.contains(p) {
                 continue;
             }
-            let home = self.home_monitor(w.bounds);
-            // A maximized window can stick out a few pixels onto the next
-            // monitor (Windows draws its resize border there), so it is
-            // clipped to its own monitor; others to the whole desktop.
-            let clip = match home {
-                Some(m) if w.is_maximized => m.bounds,
-                _ => self.desktop,
-            };
-            let Some(rect) = w.bounds.intersection(&clip) else {
-                continue;
-            };
-            if !rect.contains(p) {
-                continue;
+            match self.target(w) {
+                Some(target) if target.rect.contains(p) => return Some(target),
+                _ => {}
             }
-            let square = w.is_maximized || home.is_some_and(|m| is_snapped(w.bounds, m.bounds));
-            return Some(WindowTarget {
-                rect,
-                window: Some(w.clone()),
-                corner_radius: if square { 0 } else { w.corner_radius },
-            });
         }
         Some(WindowTarget {
             rect: monitor.bounds,
             window: None,
             corner_radius: 0,
+        })
+    }
+
+    /// This window, and whether another one covers a part of it. `None` when
+    /// it isn't among [`Self::windows`].
+    #[must_use]
+    pub fn target_of(&self, id: WindowId) -> Option<(WindowTarget, bool)> {
+        let index = self.windows.iter().position(|w| w.id == id)?;
+        let target = self.target(&self.windows[index])?;
+        let covered = self.windows[..index]
+            .iter()
+            .any(|above| above.bounds.intersection(&target.rect).is_some());
+        Some((target, covered))
+    }
+
+    fn target(&self, w: &WindowInfo) -> Option<WindowTarget> {
+        let home = self.home_monitor(w.bounds);
+        // A maximized window can stick out a few pixels onto the next
+        // monitor (Windows draws its resize border there), so it is
+        // clipped to its own monitor; others to the whole desktop.
+        let clip = match home {
+            Some(m) if w.is_maximized => m.bounds,
+            _ => self.desktop,
+        };
+        let square = w.is_maximized || home.is_some_and(|m| is_snapped(w.bounds, m.bounds));
+        Some(WindowTarget {
+            rect: w.bounds.intersection(&clip)?,
+            window: Some(w.clone()),
+            corner_radius: if square { 0 } else { w.corner_radius },
         })
     }
 
@@ -134,22 +150,91 @@ impl FrozenDesktop {
     /// corners transparent, and records the window's title and app.
     pub fn crop_window(&self, target: &WindowTarget) -> Result<Capture> {
         let mut capture = self.crop(target.rect)?;
-        if let Some(w) = &target.window {
-            if target.corner_radius > 0 {
-                round_corners(
-                    &mut capture.image,
-                    target.rect,
-                    w.bounds,
-                    target.corner_radius,
-                );
-            }
-            capture.window = Some(CapturedWindow {
-                title: w.title.clone(),
-                app_name: w.app_name.clone(),
-            });
-        }
+        finish(&mut capture, target);
         Ok(capture)
     }
+}
+
+/// Captures one window as it is now, without what covers it.
+///
+/// Unless the backend can do better, a window that nothing covers is cut out of
+/// the screen, so it looks as it does there; asking a window for its content
+/// can miss things the system draws, or fail for some apps.
+pub fn capture_window(
+    backend: &impl CaptureBackend,
+    id: WindowId,
+    options: &CaptureOptions,
+) -> Result<Capture> {
+    let picker = WindowPicker::new(backend.windows()?, backend.monitors()?, None);
+    let Some((target, covered)) = picker.target_of(id) else {
+        return Err(Error::Capture("the window is not on the screen".to_owned()));
+    };
+    let mut capture = match &target.window {
+        Some(w) if covered || backend.window_content_is_exact() => Capture {
+            image: cut(backend.capture_window_alone(w)?, w.bounds, target.rect),
+            bounds: target.rect,
+            window: None,
+        },
+        _ => backend.capture_rect(target.rect, options)?,
+    };
+    finish(&mut capture, &target);
+    Ok(capture)
+}
+
+/// The part of `image`, which shows `whole`, that shows `part`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn cut(image: RgbaImage, whole: Rect, part: Rect) -> RgbaImage {
+    if whole == part || whole.is_empty() {
+        return image;
+    }
+    let part = part.relative_to(whole.origin());
+    let (dx, dy) = (
+        f64::from(image.width()) / f64::from(whole.width),
+        f64::from(image.height()) / f64::from(whole.height),
+    );
+    let px = |v: f64| v.round() as u32;
+    imageops::crop_imm(
+        &image,
+        px(f64::from(part.x) * dx),
+        px(f64::from(part.y) * dy),
+        px(f64::from(part.width) * dx),
+        px(f64::from(part.height) * dy),
+    )
+    .to_image()
+}
+
+/// Cuts the invisible border that Windows puts around a window for resizing
+/// it off `image`, leaving the part that shows `visible`. The border is
+/// equally wide on the left, on the right and at the bottom; a maximised
+/// window has it at the top too.
+#[cfg(any(windows, test))]
+pub(crate) fn without_resize_border(image: &RgbaImage, visible: Rect) -> RgbaImage {
+    let left = image.width().saturating_sub(visible.width) / 2;
+    let top = image
+        .height()
+        .saturating_sub(visible.height)
+        .saturating_sub(left);
+    imageops::crop_imm(image, left, top, visible.width, visible.height).to_image()
+}
+
+/// Makes the rounded corners of a captured window transparent, and records
+/// its title and app.
+fn finish(capture: &mut Capture, target: &WindowTarget) {
+    let Some(w) = &target.window else {
+        return;
+    };
+    if target.corner_radius > 0 {
+        round_corners(
+            &mut capture.image,
+            target.rect,
+            w.bounds,
+            target.corner_radius,
+        );
+    }
+    capture.window = Some(CapturedWindow {
+        title: w.title.clone(),
+        app_name: w.app_name.clone(),
+    });
 }
 
 /// Makes the pixels outside the rounded corners of `window` transparent,
@@ -391,6 +476,84 @@ mod tests {
         // The bare desktop has no window metadata.
         let t = p.target_at(Point::new(300, 200)).expect("target");
         assert_eq!(frozen(1).crop_window(&t).expect("crop").window, None);
+    }
+
+    /// The screen is grey, and a window's own content is its id.
+    struct FakeScreen(Vec<WindowInfo>);
+
+    impl CaptureBackend for FakeScreen {
+        fn monitors(&self) -> Result<Vec<MonitorInfo>> {
+            Ok(monitors())
+        }
+
+        fn windows(&self) -> Result<Vec<WindowInfo>> {
+            Ok(self.0.clone())
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        fn capture_window_alone(&self, w: &WindowInfo) -> Result<RgbaImage> {
+            Ok(RgbaImage::from_fn(
+                w.bounds.width,
+                w.bounds.height,
+                |x, y| Rgba([w.id.0 as u8, x as u8, y as u8, 255]),
+            ))
+        }
+
+        fn capture_monitor_region(
+            &self,
+            _monitor: &MonitorInfo,
+            region: Rect,
+            _options: &CaptureOptions,
+        ) -> Result<RgbaImage> {
+            Ok(RgbaImage::from_pixel(
+                region.width,
+                region.height,
+                Rgba([200; 4]),
+            ))
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn the_resize_border_of_windows_is_cut_off() {
+        let picture = |w, h| RgbaImage::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        let visible = Rect::new(30, 40, 100, 80);
+        // Left, right and bottom.
+        let image = without_resize_border(&picture(114, 87), visible);
+        assert_eq!(image.dimensions(), (100, 80));
+        assert_eq!(image.get_pixel(0, 0).0, [7, 0, 0, 255]);
+        // All around a maximised window.
+        let image = without_resize_border(&picture(116, 96), visible);
+        assert_eq!(image.dimensions(), (100, 80));
+        assert_eq!(image.get_pixel(0, 0).0, [8, 8, 0, 255]);
+        // A window without a border.
+        assert_eq!(
+            without_resize_border(&picture(100, 80), visible),
+            picture(100, 80)
+        );
+    }
+
+    #[test]
+    fn only_covered_windows_are_asked_for_their_content() {
+        let screen = FakeScreen(vec![
+            window(1, Rect::new(0, 0, 100, 100), 3),
+            // Partly under the first one, and off the top of the screen.
+            window(2, Rect::new(50, -10, 100, 100), 2),
+            window(3, Rect::new(300, 100, 50, 50), 1),
+        ]);
+        let capture =
+            |id| capture_window(&screen, WindowId(id), &CaptureOptions::default()).expect("window");
+        for (id, size) in [(1, 100), (3, 50)] {
+            let c = capture(id);
+            assert_eq!(c.image.dimensions(), (size, size));
+            assert_eq!(c.image.get_pixel(0, 0)[0], 200, "window {id} is on top");
+        }
+        let c = capture(2);
+        assert_eq!(c.bounds, Rect::new(50, 0, 100, 90));
+        assert_eq!(c.image.dimensions(), (100, 90));
+        assert_eq!(*c.image.get_pixel(0, 0), Rgba([2, 0, 10, 255]));
+        assert_eq!(c.window.expect("window").title, "window 2");
+        assert!(capture_window(&screen, WindowId(9), &CaptureOptions::default()).is_err());
     }
 
     #[test]
