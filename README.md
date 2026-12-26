@@ -54,15 +54,17 @@ pixelpouch --capture-region     # the same, as one flag (also --capture-window, 
 
 ### Screenshots from the terminal
 
-`pixelpouch-cli` takes a screenshot without opening anything, saves it to the library and prints its path. PixelPouch doesn't have to be running; if it is, it shows the new screenshot right away. The installers don't include it yet: build it with `cargo build --release -p pixelpouch-cli`.
+`pixelpouch-cli` takes a screenshot, saves it to the library and prints its path. PixelPouch doesn't have to be running; if it is, it shows the new screenshot right away. The installers don't include it yet: build it with `cargo build --release -p pixelpouch-cli`.
 
 ```sh
 pixelpouch-cli full                                  # every monitor
 pixelpouch-cli full --monitor 2                      # one, by number or name
 pixelpouch-cli monitors                              # list them, with their positions
+pixelpouch-cli region                                # select an area by hand
 pixelpouch-cli region --rect 100,50,800,600          # x, y, width and height
 pixelpouch-cli window                                # the active window
 pixelpouch-cli window --window "Release notes"       # one with this in its title, also if others cover it
+pixelpouch-cli window --select                       # click one
 pixelpouch-cli windows                               # list them, with their numbers
 pixelpouch-cli full --output shot.jpg                # to a file instead of the library
 pixelpouch-cli full --output - | wl-copy             # the image itself, to another program
@@ -71,9 +73,10 @@ pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with det
 
 `pixelpouch-cli --help` has all options, and `pixelpouch-cli completions bash` (or `zsh`, `fish`, `powershell`, `elvish`) prints a script for completing them.
 
-- It exits with 0 when done, 1 when something went wrong, and 2 for wrong arguments. Errors go to stderr.
-- On macOS it is the terminal that needs the permission to record the screen, not PixelPouch.
-- On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected. Capturing a window from the terminal doesn't work there.
+- It exits with 0 when done, 1 when something went wrong, 2 for wrong arguments, and 3 when you cancelled the selection. Errors go to stderr.
+- Selecting by hand happens in PixelPouch, which is started in the tray if it isn't running, and stays there. `Ctrl+C` in the terminal stops it. The screenshot goes only where the command says: it isn't copied and doesn't open in the editor, whatever the settings say.
+- On macOS it is the terminal that needs the permission to record the screen, except for selecting by hand, where it is PixelPouch.
+- On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected. There, a window can only be captured with `--select`.
 
 ### Searching the library
 

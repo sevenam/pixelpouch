@@ -8,6 +8,7 @@ use pixelpouch_capture::{
     Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, geometry,
     portal,
 };
+use pixelpouch_core::selection::{self, Select, Selected};
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_editor::Tool;
 use pixelpouch_library::{
@@ -20,7 +21,7 @@ use crate::clipboard::Clipboard;
 use crate::editor_details;
 use crate::editor_page::{Around, Asked, EditorPage};
 use crate::editor_recent::Recent;
-use crate::events::{self, Event, EventSender, Request};
+use crate::events::{self, Caller, Event, EventSender, Request};
 use crate::hotkeys::HotkeyService;
 use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
@@ -81,6 +82,8 @@ pub struct Startup {
     pub instance: Option<instance::Primary>,
     /// The main window starts hidden (login launch, or a capture).
     pub hidden: bool,
+    /// Started for a selection that another program will ask for.
+    pub for_selection: bool,
     /// A capture to take right away.
     pub capture: Option<CaptureKind>,
 }
@@ -90,8 +93,13 @@ pub struct Startup {
 enum RegionCapture {
     #[default]
     Idle,
-    /// Waiting for the main window to disappear.
-    Hiding { since: Instant, kind: CaptureKind },
+    /// Waiting for the main window, or the last capture's overlay, to
+    /// disappear. That starts with the first frame that sees this, as it
+    /// is when the windows are closed.
+    Hiding {
+        since: Option<Instant>,
+        kind: CaptureKind,
+    },
     /// Waiting for the desktop portal (Wayland), which may be showing its
     /// own screenshot UI.
     Portal(mpsc::Receiver<pixelpouch_core::Result<PortalOutcome>>),
@@ -840,6 +848,9 @@ pub struct PixelPouchApp {
     /// the capture shows.
     capture_kind: CaptureKind,
     captured_at: SystemTime,
+    /// The program that waits for the current capture. It gets the capture
+    /// instead of the library.
+    caller: Option<Caller>,
     window: MainWindow,
     library: LibraryState,
     /// The screenshot being edited, which stays open while other sections
@@ -895,6 +906,19 @@ struct MainWindow {
     /// eframe shows the window after painting its first frame whatever the
     /// viewport builder said, so a hidden start hides it again afterwards.
     hide_after_first_frame: bool,
+    leaving: Leaving,
+}
+
+/// Whether the main window at the start, or a capture's overlay, may still be
+/// on the screen after it was done with.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Leaving {
+    #[default]
+    Gone,
+    /// The overlay only closes in the next frame.
+    NextFrame,
+    /// It was told to go then, which takes a moment.
+    Since(Instant),
 }
 
 impl PixelPouchApp {
@@ -932,7 +956,7 @@ impl PixelPouchApp {
         }
 
         let mut window_visible = !startup.hidden;
-        if startup.hidden && tray.is_none() && startup.capture.is_none() {
+        if startup.hidden && tray.is_none() && startup.capture.is_none() && !startup.for_selection {
             // Without a tray icon there'd be no way to reach a hidden window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             window_visible = true;
@@ -942,10 +966,7 @@ impl PixelPouchApp {
             if wayland {
                 // The window can't start hidden on Wayland; it is minimized
                 // after its first frame, so wait for that to finish.
-                region = RegionCapture::Hiding {
-                    since: Instant::now(),
-                    kind,
-                };
+                region = RegionCapture::Hiding { since: None, kind };
             } else {
                 sender.send(Event::Request(Request::Capture(kind)));
             }
@@ -966,6 +987,7 @@ impl PixelPouchApp {
             region,
             capture_kind: startup.capture.unwrap_or(CaptureKind::Region),
             captured_at: SystemTime::now(),
+            caller: None,
             window: MainWindow {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
@@ -1001,6 +1023,14 @@ impl PixelPouchApp {
         while let Ok(event) = self.events.try_recv() {
             let request = match event {
                 Event::Request(request) => Some(request),
+                Event::Select(what, caller) => {
+                    self.select_for(ctx, what, caller);
+                    None
+                }
+                Event::CallerGone(id) => {
+                    self.caller_gone(ctx, id);
+                    None
+                }
                 Event::Hotkey(id) => self.hotkeys.capture_for(id).map(Request::Capture),
                 Event::Menu(id) => self.tray.as_ref().and_then(|t| t.request_for(&id)),
                 Event::ShortcutsChanged => {
@@ -1454,6 +1484,35 @@ impl PixelPouchApp {
         ctx.request_repaint();
     }
 
+    /// Has the user select something for another program.
+    fn select_for(&mut self, ctx: &egui::Context, what: Select, caller: Caller) {
+        let kind = match what {
+            Select::Region => CaptureKind::Region,
+            Select::Window => CaptureKind::Window,
+        };
+        if self.start_capture(ctx, kind, self.window.visible) {
+            self.caller = Some(caller);
+        } else if self.screen_access.allowed {
+            caller.answer(selection::Answer::Failed(
+                "PixelPouch is taking another screenshot".to_owned(),
+            ));
+        } else {
+            caller.answer(selection::Answer::Failed(
+                "PixelPouch isn't allowed to record the screen yet; its window explains how to allow it"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    /// Stops the current capture if it was for the program with this id.
+    fn caller_gone(&mut self, ctx: &egui::Context, id: u64) {
+        if self.caller.take_if(|c| c.id() == id).is_some() {
+            tracing::info!("nobody waits for the selection any more");
+            self.capture_error = None;
+            self.finish_region_capture(ctx, None, None);
+        }
+    }
+
     fn show_main_window(&mut self, ctx: &egui::Context) {
         if !matches!(self.region, RegionCapture::Idle) {
             // The window comes back by itself when the capture ends.
@@ -1512,18 +1571,18 @@ impl PixelPouchApp {
     /// Starts a region or window capture. With `hide_main_window` the main
     /// window is hidden first and shown again afterwards; without it (e.g.
     /// from a global hotkey while the app is in the tray) the screen is
-    /// frozen straight away.
+    /// frozen straight away. Returns whether it started.
     pub fn start_capture(
         &mut self,
         ctx: &egui::Context,
         kind: CaptureKind,
         hide_main_window: bool,
-    ) {
+    ) -> bool {
         // The last capture's flash would be in the picture, so it is cut
         // short and given time to disappear.
         let flashing = matches!(self.region, RegionCapture::Flashing(_));
         if !flashing && !matches!(self.region, RegionCapture::Idle) {
-            return;
+            return false;
         }
         self.capture_error = None;
         // Without the permission macOS would leave every window out of the
@@ -1532,7 +1591,7 @@ impl PixelPouchApp {
             tracing::info!("not capturing, as recording the screen isn't allowed");
             self.show_main_window(ctx);
             ctx.request_repaint();
-            return;
+            return false;
         }
         // A window still waiting for the flash to end comes back after this
         // capture instead.
@@ -1541,15 +1600,28 @@ impl PixelPouchApp {
         if hide_main_window {
             self.hide_main_window(ctx);
         }
-        if hide_main_window || flashing {
-            self.region = RegionCapture::Hiding {
-                since: Instant::now(),
-                kind,
-            };
+        // Started in the tray just now, or right after another capture.
+        let settling = match self.window.leaving {
+            Leaving::Gone => false,
+            Leaving::NextFrame => true,
+            Leaving::Since(at) => at.elapsed() < self.hide_delay(),
+        };
+        if hide_main_window || flashing || settling {
+            self.region = RegionCapture::Hiding { since: None, kind };
         } else {
             self.freeze_desktop(kind);
         }
         ctx.request_repaint();
+        true
+    }
+
+    /// How long the main window takes to disappear.
+    fn hide_delay(&self) -> Duration {
+        if self.wayland {
+            WAYLAND_HIDE_DELAY
+        } else {
+            HIDE_DELAY
+        }
     }
 
     fn freeze_desktop(&mut self, kind: CaptureKind) {
@@ -1615,15 +1687,15 @@ impl PixelPouchApp {
     /// Advances the region capture; runs every frame, also while the main
     /// window is hidden.
     fn drive_region_capture(&mut self, ctx: &egui::Context) {
+        if self.window.leaving == Leaving::NextFrame {
+            self.window.leaving = Leaving::Since(Instant::now());
+        }
+        let delay = self.hide_delay();
         match &mut self.region {
             RegionCapture::Idle => return,
             RegionCapture::Hiding { since, kind } => {
-                let delay = if self.wayland {
-                    WAYLAND_HIDE_DELAY
-                } else {
-                    HIDE_DELAY
-                };
-                let remaining = delay.saturating_sub(since.elapsed());
+                let remaining =
+                    delay.saturating_sub(since.get_or_insert_with(Instant::now).elapsed());
                 if remaining.is_zero() {
                     let kind = *kind;
                     self.freeze_desktop(kind);
@@ -1683,6 +1755,7 @@ impl PixelPouchApp {
             RegionCapture::Flashing(overlay) => {
                 if !overlay.show_flash(ctx) {
                     self.region = RegionCapture::Idle;
+                    self.window.leaving = Leaving::NextFrame;
                     if std::mem::take(&mut self.window.restore_after_capture) {
                         self.show_main_window(ctx);
                     }
@@ -1710,8 +1783,17 @@ impl PixelPouchApp {
         flash: Option<Box<RegionOverlay>>,
     ) {
         let mut show_window = std::mem::take(&mut self.window.restore_after_capture);
+        if flash.is_none() {
+            self.window.leaving = Leaving::NextFrame;
+        }
         self.region = flash.map_or(RegionCapture::Idle, RegionCapture::Flashing);
-        if let Some(capture) = capture {
+        if let Some(caller) = self.caller.take() {
+            caller.answer(match (capture, self.capture_error.take()) {
+                (Some(capture), _) => selection::Answer::Captured(self.selected(capture)),
+                (None, Some(e)) => selection::Answer::Failed(e),
+                (None, None) => selection::Answer::Cancelled,
+            });
+        } else if let Some(capture) = capture {
             tracing::info!(
                 bounds = ?capture.bounds,
                 size = ?capture.image.dimensions(),
@@ -1750,6 +1832,19 @@ impl PixelPouchApp {
             self.show_main_window(ctx);
         }
         ctx.request_repaint();
+    }
+
+    /// A capture as other programs get it.
+    fn selected(&self, capture: Capture) -> Selected {
+        let b = capture.bounds;
+        Selected {
+            width: capture.image.width(),
+            height: capture.image.height(),
+            bounds: (b.x, b.y, b.width, b.height),
+            window: capture.window.map(|w| (w.app_name, w.title)),
+            captured_at: self.captured_at,
+            pixels: capture.image.into_raw(),
+        }
     }
 
     /// Hands a capture to the library writer.
@@ -2684,8 +2779,9 @@ impl eframe::App for PixelPouchApp {
         }
         // Also runs instead of `ui` when the hidden main window is skipped.
         // The capture is driven from `ui` because the overlay windows need a
-        // UI pass, so ask for one.
-        if !matches!(self.region, RegionCapture::Idle) {
+        // UI pass, so ask for one. They also need one to close.
+        if !matches!(self.region, RegionCapture::Idle) || self.window.leaving == Leaving::NextFrame
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
@@ -2699,6 +2795,7 @@ impl eframe::App for PixelPouchApp {
                 egui::ViewportCommand::Visible(false)
             };
             ui.ctx().send_viewport_cmd(command);
+            self.window.leaving = Leaving::Since(Instant::now());
         }
         self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());

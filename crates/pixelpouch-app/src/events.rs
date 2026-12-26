@@ -5,9 +5,11 @@
 //! each one is queued and the UI woken with [`egui::Context::request_repaint`];
 //! eframe then calls `App::logic`, which drains the queue.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use eframe::egui;
+use pixelpouch_core::selection::{Answer, Select};
 
 use crate::app::{CaptureKind, Section};
 use crate::library_location::MoveNews;
@@ -64,10 +66,40 @@ impl Request {
     }
 }
 
+/// Another program that waits for the user to select something.
+#[derive(Debug)]
+pub struct Caller {
+    id: u64,
+    tx: mpsc::Sender<Answer>,
+}
+
+impl Caller {
+    /// The caller, and where its answer comes in.
+    pub fn new() -> (Self, mpsc::Receiver<Answer>) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (tx, rx) = mpsc::channel();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (Self { id, tx }, rx)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn answer(self, answer: Answer) {
+        // It may be gone by now.
+        let _ = self.tx.send(answer);
+    }
+}
+
 /// An event waiting for the UI thread.
 #[derive(Debug)]
 pub enum Event {
     Request(Request),
+    /// Have the user select something for another program.
+    Select(Select, Caller),
+    /// The program with this [`Caller::id`] no longer waits.
+    CallerGone(u64),
     /// A global hotkey with this id was pressed.
     Hotkey(u32),
     /// A tray menu item was chosen.

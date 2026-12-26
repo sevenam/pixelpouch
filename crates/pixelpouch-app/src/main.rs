@@ -35,6 +35,7 @@ mod updates;
 mod zoom;
 
 use anyhow::Context as _;
+use pixelpouch_core::selection::START_FLAG;
 use tracing_subscriber::EnvFilter;
 
 use crate::app::{CaptureKind, Startup};
@@ -58,6 +59,7 @@ With no options the window opens, or the running PixelPouch comes to the front."
 enum Args {
     Run {
         hidden: bool,
+        for_selection: bool,
         capture: Option<CaptureKind>,
     },
     /// Quit the running instance. The Windows uninstaller also has the login
@@ -76,6 +78,7 @@ const FORGET_LOGIN_FLAG: &str = "--quit-and-forget-login";
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut hidden = false;
+    let mut for_selection = false;
     let mut capture = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -89,6 +92,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             screen_access::CHECK_FLAG => return Ok(Args::CheckScreenAccess),
             FORGET_LOGIN_FLAG => return Ok(Args::Quit { forget_login: true }),
             autostart::HIDDEN_FLAG => hidden = true,
+            // Not in the usage text: only the CLI needs it.
+            START_FLAG => {
+                hidden = true;
+                for_selection = true;
+            }
             "--capture" => {
                 let kind = args.next().ok_or("--capture needs a kind")?;
                 capture = Some(
@@ -105,13 +113,21 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
         }
     }
-    Ok(Args::Run { hidden, capture })
+    Ok(Args::Run {
+        hidden,
+        for_selection,
+        capture,
+    })
 }
 
 fn main() -> anyhow::Result<()> {
     init_logging();
-    let (hidden, capture) = match parse_args(std::env::args().skip(1)) {
-        Ok(Args::Run { hidden, capture }) => (hidden, capture),
+    let (hidden, for_selection, capture) = match parse_args(std::env::args().skip(1)) {
+        Ok(Args::Run {
+            hidden,
+            for_selection,
+            capture,
+        }) => (hidden, for_selection, capture),
         Ok(Args::Help) => {
             println!("{USAGE}");
             return Ok(());
@@ -190,6 +206,7 @@ fn main() -> anyhow::Result<()> {
                 Startup {
                     instance: primary,
                     hidden: hidden || capture.is_some(),
+                    for_selection,
                     capture,
                 },
             )))
@@ -253,6 +270,7 @@ mod tests {
             parse(&[]),
             Ok(Args::Run {
                 hidden: false,
+                for_selection: false,
                 capture: None
             })
         );
@@ -264,7 +282,20 @@ mod tests {
             parse(&["--hidden", "--capture", "fullscreen"]),
             Ok(Args::Run {
                 hidden: true,
+                for_selection: false,
                 capture: Some(CaptureKind::FullScreen)
+            })
+        );
+    }
+
+    #[test]
+    fn starting_for_a_selection_opens_no_window() {
+        assert_eq!(
+            parse(&[START_FLAG]),
+            Ok(Args::Run {
+                hidden: true,
+                for_selection: true,
+                capture: None
             })
         );
     }
@@ -280,6 +311,7 @@ mod tests {
                 parse(&[flag]),
                 Ok(Args::Run {
                     hidden: false,
+                    for_selection: false,
                     capture: Some(kind)
                 })
             );

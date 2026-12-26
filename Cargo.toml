@@ -55,6 +55,8 @@ x11rb = { version = "0.13", default-features = false }
 # Pictures of covered windows.
 win-screenshot = "4.0.14"
 windows-version = "0.1"
+# Starting the app from the terminal without passing on open pipes.
+open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 # Windows.Media.Ocr.
 windows = "0.62"
 # Apple's frameworks: Vision, Core Graphics for the screen recording permission,

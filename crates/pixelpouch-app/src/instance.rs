@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name};
-use pixelpouch_core::instance::socket_name;
+use pixelpouch_core::instance::{PING, socket_name};
+use pixelpouch_core::selection::{self, Select};
 
-use crate::events::{Event, EventSender, Request};
+use crate::events::{Caller, Event, EventSender, Request};
 
 /// The listening end, owned by the first instance.
 #[derive(Debug)]
@@ -92,9 +93,6 @@ pub fn quit_running() -> bool {
     false
 }
 
-/// Sent instead of a request to check that the other instance is alive.
-const PING: &str = "ping";
-
 fn forward(name: &Name<'_>, request: Option<Request>) -> io::Result<()> {
     let line = request.map_or_else(|| PING.to_owned(), Request::to_wire);
     pixelpouch_core::instance::send(name, &line)
@@ -128,6 +126,10 @@ fn handle(stream: LocalSocketStream, sender: &EventSender) -> io::Result<()> {
     let mut line = String::new();
     // A well-behaved client sends one short line.
     (&mut reader).take(256).read_line(&mut line)?;
+    if let Some(what) = Select::from_wire(&line) {
+        tracing::info!(?what, "selection for another program");
+        return wait_for_selection(reader.into_inner(), what, sender.clone());
+    }
     if line.trim() != PING {
         let request = Request::from_wire(&line)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, line.trim().to_owned()))?;
@@ -137,4 +139,25 @@ fn handle(stream: LocalSocketStream, sender: &EventSender) -> io::Result<()> {
     let mut stream = reader.into_inner();
     stream.write_all(b"ok\n")?;
     stream.flush()
+}
+
+/// Has the user select something and passes it on. That takes a while, so it
+/// gets a thread of its own.
+fn wait_for_selection(
+    mut stream: LocalSocketStream,
+    what: Select,
+    sender: EventSender,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("selection".to_owned())
+        .spawn(move || {
+            let (caller, answers) = Caller::new();
+            let id = caller.id();
+            sender.send(Event::Select(what, caller));
+            if let Err(e) = selection::write_answer(&mut stream, &answers) {
+                tracing::info!(error = %e, "the program that waited for a selection is gone");
+                sender.send(Event::CallerGone(id));
+            }
+        })
+        .map(drop)
 }
