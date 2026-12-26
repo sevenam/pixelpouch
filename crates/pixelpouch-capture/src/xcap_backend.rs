@@ -154,6 +154,10 @@ impl CaptureBackend for XcapBackend {
         if options.include_cursor {
             return Err(Error::Unsupported("cursor capture"));
         }
+        // macOS would leave out every window instead of failing.
+        if !crate::permission::granted() {
+            return Err(Error::ScreenAccess);
+        }
         let (Ok(x), Ok(y)) = (u32::try_from(region.x), u32::try_from(region.y)) else {
             return Err(Error::RegionOutsideDesktop);
         };

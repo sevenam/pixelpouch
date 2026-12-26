@@ -19,6 +19,9 @@ x11rb.workspace = true
 ashpd = { workspace = true, features = ["screenshot"] }
 pollster.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = { workspace = true, features = ["CGWindow"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-version.workspace = true
 

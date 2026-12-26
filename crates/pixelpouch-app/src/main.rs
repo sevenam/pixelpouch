@@ -23,6 +23,7 @@ mod library_search;
 mod library_upkeep;
 mod portal_shortcuts;
 mod region_overlay;
+mod screen_access;
 mod settings_ui;
 mod share;
 mod text_reader;
@@ -62,6 +63,8 @@ enum Args {
     Quit {
         forget_login: bool,
     },
+    /// Tell whether the screen may be captured.
+    CheckScreenAccess,
     Version,
     Help,
 }
@@ -81,6 +84,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     forget_login: false,
                 });
             }
+            screen_access::CHECK_FLAG => return Ok(Args::CheckScreenAccess),
             FORGET_LOGIN_FLAG => return Ok(Args::Quit { forget_login: true }),
             autostart::HIDDEN_FLAG => hidden = true,
             "--capture" => {
@@ -109,6 +113,9 @@ fn main() -> anyhow::Result<()> {
         Ok(Args::Help) => {
             println!("{USAGE}");
             return Ok(());
+        }
+        Ok(Args::CheckScreenAccess) => {
+            std::process::exit(i32::from(!pixelpouch_capture::permission::granted()));
         }
         Ok(Args::Version) => {
             println!("{} {}", pixelpouch_core::APP_NAME, pixelpouch_core::VERSION);
@@ -286,6 +293,10 @@ mod tests {
     #[test]
     fn quit_and_version_are_understood() {
         assert_eq!(parse(&["--version"]), Ok(Args::Version));
+        assert_eq!(
+            parse(&[screen_access::CHECK_FLAG]),
+            Ok(Args::CheckScreenAccess)
+        );
         for (flag, forget_login) in [("--quit", false), (FORGET_LOGIN_FLAG, true)] {
             assert_eq!(parse(&[flag]), Ok(Args::Quit { forget_login }));
         }

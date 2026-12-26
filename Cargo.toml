@@ -53,9 +53,10 @@ x11rb = { version = "0.13", default-features = false }
 windows-version = "0.1"
 # Windows.Media.Ocr.
 windows = "0.62"
-# Apple's Vision framework.
+# Apple's frameworks: Vision, and Core Graphics for the screen recording permission.
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["std"] }
 thread-priority = "3"
 # Watches the library folder for changes made outside the app.

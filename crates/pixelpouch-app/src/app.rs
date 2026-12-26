@@ -32,6 +32,7 @@ use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
 use crate::library_upkeep::{Activity, News, Upkeep};
 use crate::region_overlay::{Outcome, RegionOverlay};
+use crate::screen_access::{self, ScreenAccess};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
 use crate::share::{self, Done, Item, Share};
 use crate::text_reader::{self, TextReader};
@@ -850,6 +851,8 @@ pub struct PixelPouchApp {
     opened: Instant,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
+    /// Whether macOS lets PixelPouch capture the screen.
+    screen_access: ScreenAccess,
     /// Captures that could not be saved, to be saved when the library is
     /// back.
     unsaved: Vec<NewCapture>,
@@ -948,6 +951,7 @@ impl PixelPouchApp {
             }
         }
 
+        let screen_access = ScreenAccess::new(&sender);
         share::clean_up();
         let updates = UpdateChecker::new(settings.check_for_updates, &sender);
         let saved = settings.clone();
@@ -973,6 +977,7 @@ impl PixelPouchApp {
             opened: Instant::now(),
             last_capture: None,
             capture_error: None,
+            screen_access,
             unsaved: Vec::new(),
             location_prompt: None,
             mover: None,
@@ -1019,6 +1024,11 @@ impl PixelPouchApp {
                 }
                 Event::Updates(status) => {
                     self.updates.set_status(status);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::ScreenAllowed => {
+                    self.screen_access.was_allowed();
                     ctx.request_repaint();
                     None
                 }
@@ -1271,6 +1281,36 @@ impl PixelPouchApp {
         }
     }
 
+    /// Whether a dialog is open that takes the keyboard.
+    fn has_dialog(&self) -> bool {
+        self.library.has_dialog()
+            || self.location_prompt.is_some()
+            || self.mover.is_some()
+            || self.screen_access.guide.is_some()
+    }
+
+    /// The dialog about the permission to record the screen, over any section.
+    fn screen_access_dialog(&mut self, ctx: &egui::Context) {
+        let asked = &mut self.settings.screen_access_asked;
+        let guide = self.screen_access.guide.as_mut();
+        match guide.and_then(|g| g.show(ctx, asked)) {
+            None => {}
+            Some(screen_access::Answer::NotNow) => self.screen_access.guide = None,
+            Some(screen_access::Answer::Restart) => match screen_access::start_again_after_exit() {
+                Ok(()) => self.handle_request(ctx, Request::Quit),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not restart");
+                    self.screen_access.guide = None;
+                    self.section = Section::Library;
+                    self.library.notice = Some(Notice::new(
+                        format!("Could not restart, please quit and open PixelPouch again: {e}"),
+                        true,
+                    ));
+                }
+            },
+        }
+    }
+
     /// Asks before rebuilding the index.
     fn rebuild_dialog(&mut self, ctx: &egui::Context) {
         if !self.library.confirm_rebuild {
@@ -1415,6 +1455,8 @@ impl PixelPouchApp {
             self.window.restore_after_capture = true;
             return;
         }
+        // Also when it is asked for before the first frame.
+        self.window.hide_after_first_frame = false;
         if self.wayland {
             // Wayland apps can't unminimize or raise themselves; asking for
             // attention lets the desktop offer to bring the window up.
@@ -1479,6 +1521,14 @@ impl PixelPouchApp {
             return;
         }
         self.capture_error = None;
+        // Without the permission macOS would leave every window out of the
+        // picture.
+        if !self.screen_access.check(&self.sender) {
+            tracing::info!("not capturing, as recording the screen isn't allowed");
+            self.show_main_window(ctx);
+            ctx.request_repaint();
+            return;
+        }
         // A window still waiting for the flash to end comes back after this
         // capture instead.
         self.window.restore_after_capture =
@@ -1875,8 +1925,7 @@ impl PixelPouchApp {
         if let Some(err) = &self.library.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
-        let keys =
-            !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
+        let keys = !self.has_dialog();
         let LibraryState {
             reader: Some(reader),
             filter,
@@ -1992,6 +2041,17 @@ impl PixelPouchApp {
                 settings_ui::text_progress(ui, progress);
             }
         });
+        if !self.screen_access.allowed {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "PixelPouch can't take screenshots until you allow it to record the screen.",
+                );
+                if ui.button("Allow…").clicked() {
+                    self.screen_access.check(&self.sender);
+                }
+            });
+        }
         if let Some(activity) = self.library.activity()
             && settings_ui::library_progress(ui, activity)
         {
@@ -2496,8 +2556,7 @@ impl PixelPouchApp {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let keys =
-            !self.library.has_dialog() && self.location_prompt.is_none() && self.mover.is_none();
+        let keys = !self.has_dialog();
         self.library.update_view(&self.settings.library);
         if self.editor.is_none()
             && let Some(reader) = &self.library.reader
@@ -2653,6 +2712,7 @@ impl eframe::App for PixelPouchApp {
         });
 
         self.location_dialogs(ui.ctx());
+        self.screen_access_dialog(ui.ctx());
         self.remember_viewed(ui.ctx(), false);
         self.apply_changes(ui.ctx());
     }
