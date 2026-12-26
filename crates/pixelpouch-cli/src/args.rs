@@ -1,0 +1,173 @@
+//! The command line.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use pixelpouch_capture::Rect;
+use pixelpouch_core::settings::ImageFormat;
+
+/// Takes screenshots from the terminal.
+///
+/// A screenshot is saved to the PixelPouch library, and its path printed.
+/// PixelPouch doesn't have to be running.
+#[derive(Debug, Parser)]
+#[command(name = "pixelpouch-cli", version, after_help = EXIT_CODES)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+const EXIT_CODES: &str = "\
+Exit codes: 0 when done, 1 when something went wrong, 2 for wrong arguments.";
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Capture every monitor, or one of them
+    Full {
+        /// Only this monitor: its number or name in `pixelpouch-cli monitors`
+        #[arg(short, long, value_name = "NUMBER|NAME")]
+        monitor: Option<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Capture a rectangle of the desktop
+    Region {
+        /// Its left and top edge, width and height, in the units of
+        /// `pixelpouch-cli monitors`
+        #[arg(
+            short,
+            long,
+            value_name = "X,Y,WIDTH,HEIGHT",
+            allow_hyphen_values = true
+        )]
+        rect: Area,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// List the monitors
+    Monitors {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a script that has a shell complete the arguments
+    Completions { shell: clap_complete::Shell },
+}
+
+/// What applies to every capture.
+#[derive(Debug, Args)]
+pub struct Options {
+    /// Write to this file instead of the library, or to stdout with `-`. An
+    /// existing file is replaced
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Image format [default: the one in PixelPouch's settings; with
+    /// --output, the one of the file's name, or else png]
+    #[arg(short, long)]
+    pub format: Option<Format>,
+    /// Wait this many seconds first
+    #[arg(short, long, value_name = "SECONDS", default_value = "0", value_parser = seconds, hide_default_value = true)]
+    pub delay: Duration,
+    /// Print JSON about the capture instead of only its path
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl Options {
+    /// Whether the image itself goes to stdout.
+    pub fn to_stdout(&self) -> bool {
+        self.output.as_ref().is_some_and(|p| p.as_os_str() == "-")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    Png,
+    #[value(alias = "jpeg")]
+    Jpg,
+    Webp,
+}
+
+impl From<Format> for ImageFormat {
+    fn from(format: Format) -> Self {
+        match format {
+            Format::Png => Self::Png,
+            Format::Jpg => Self::Jpeg,
+            Format::Webp => Self::Webp,
+        }
+    }
+}
+
+/// A rectangle written as `x,y,width,height`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area(pub Rect);
+
+impl FromStr for Area {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+        let [x, y, width, height] = parts.as_slice() else {
+            return Err("give four numbers: x,y,width,height".to_owned());
+        };
+        let position = |s: &str| s.parse().map_err(|_| format!("{s:?} is not a position"));
+        let size = |s: &str| match s.parse() {
+            Ok(0) | Err(_) => Err(format!("{s:?} is not a size")),
+            Ok(size) => Ok(size),
+        };
+        Ok(Self(Rect::new(
+            position(x)?,
+            position(y)?,
+            size(width)?,
+            size(height)?,
+        )))
+    }
+}
+
+fn seconds(text: &str) -> Result<Duration, String> {
+    text.parse()
+        .ok()
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .ok_or_else(|| "not a number of seconds".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn areas_are_parsed() {
+        let area = |s: &str| s.parse::<Area>().map(|a| a.0);
+        assert_eq!(area("1,2,30,40"), Ok(Rect::new(1, 2, 30, 40)));
+        assert_eq!(area("-10, -20, 5, 6"), Ok(Rect::new(-10, -20, 5, 6)));
+        for bad in ["", "1,2,3", "1,2,3,4,5", "1,2,0,4", "1,2,-3,4", "a,2,3,4"] {
+            assert!(area(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_may_start_with_a_minus() {
+        let cli = Cli::try_parse_from(["", "region", "--rect", "-5,0,1,1"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Region { rect: Area(r), .. } if r.x == -5
+        ));
+    }
+
+    #[test]
+    fn delays_are_seconds() {
+        assert_eq!(seconds("1.5"), Ok(Duration::from_millis(1500)));
+        for bad in ["-1", "soon", "inf", "NaN"] {
+            assert!(seconds(bad).is_err(), "{bad:?}");
+        }
+    }
+}

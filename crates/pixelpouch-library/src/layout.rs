@@ -174,8 +174,9 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // Saves are serialised by the writer, so nothing can take the name
-        // between this check and the rename.
+        // Nothing else can take the name between this check and the rename:
+        // any other save, also by another process, needs the same temporary
+        // file.
         if path.exists() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }

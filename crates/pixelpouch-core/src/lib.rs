@@ -1,5 +1,6 @@
 //! Shared types and configuration used across PixelPouch crates.
 
+pub mod instance;
 pub mod ocr;
 pub mod settings;
 

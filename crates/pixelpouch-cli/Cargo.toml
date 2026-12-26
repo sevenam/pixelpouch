@@ -1,0 +1,31 @@
+[package]
+name = "pixelpouch-cli"
+description = "Takes screenshots from the terminal."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+pixelpouch-core.workspace = true
+winresource.workspace = true
+
+[dependencies]
+pixelpouch-core.workspace = true
+pixelpouch-capture.workspace = true
+pixelpouch-library.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
