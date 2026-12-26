@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use anyhow::Context as _;
 use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser as _};
-use pixelpouch_capture::{Capture, MonitorInfo, Rect, RgbaImage};
+use pixelpouch_capture::{Capture, CapturedWindow, MonitorInfo, Rect};
 use pixelpouch_core::instance;
 use pixelpouch_core::settings::{ImageFormat, Settings, SettingsStore};
 use pixelpouch_library::{CaptureMode, Library, NewCapture, layout};
@@ -67,6 +67,20 @@ fn run(command: Command) -> anyhow::Result<()> {
         Command::Region { rect, options } => {
             take(&Target::Area(rect.0), CaptureMode::Region, &options)
         }
+        Command::Window { window, options } => {
+            screen::check_permission()?;
+            // A wrong one shows before the wait, but the active one is that
+            // after it.
+            if let Some(wanted) = &window {
+                screen::find_window(screen::windows()?, wanted)?;
+            }
+            take(&Target::Window(window), CaptureMode::Window, &options)
+        }
+        Command::Windows { json } => {
+            // Without it, macOS leaves out the titles.
+            screen::check_permission()?;
+            list_windows(json)
+        }
         Command::Monitors { json } => list_monitors(&screen::monitors()?, json),
         Command::Completions { shell } => {
             let mut script = Vec::new();
@@ -90,6 +104,8 @@ struct Report<'a> {
     bounds: Bounds,
     /// The monitor asked for.
     monitor: Option<&'a str>,
+    app: Option<&'a str>,
+    title: Option<&'a str>,
     captured_at: String,
 }
 
@@ -127,18 +143,33 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
 
     std::thread::sleep(options.delay);
     let captured_at = SystemTime::now();
-    let Capture { image, bounds, .. } = screen::capture(target)?;
+    let Capture {
+        image,
+        bounds,
+        window,
+    } = screen::capture(target)?;
     let (width, height) = image.dimensions();
+    let (source_app, window_title) = window.map_or((None, None), |w: CapturedWindow| {
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        (non_empty(w.app_name), non_empty(w.title))
+    });
+    let capture = NewCapture {
+        image,
+        captured_at,
+        mode,
+        source_app,
+        window_title,
+    };
 
     let (path, id) = match destination {
-        Destination::Stdout(format) => return print(&layout::encode(&image, format)?),
+        Destination::Stdout(format) => return print(&layout::encode(&capture.image, format)?),
         Destination::File(path, format) => {
-            std::fs::write(path, layout::encode(&image, format)?)
+            std::fs::write(path, layout::encode(&capture.image, format)?)
                 .with_context(|| format!("could not write {}", path.display()))?;
             (std::path::absolute(path)?, None)
         }
         Destination::Library(library, format) => {
-            let (path, id) = save(&library, image, captured_at, mode, format)?;
+            let (path, id) = save(&library, &capture, format)?;
             (path, Some(id))
         }
     };
@@ -156,6 +187,8 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
             Target::Monitor(m) => Some(&m.name),
             _ => None,
         },
+        app: capture.source_app.as_deref(),
+        title: capture.window_title.as_deref(),
         captured_at: jiff::Timestamp::try_from(captured_at)?.to_string(),
     })
 }
@@ -212,20 +245,11 @@ fn open_library(settings: &Settings) -> anyhow::Result<Library> {
 
 fn save(
     library: &Library,
-    image: RgbaImage,
-    captured_at: SystemTime,
-    mode: CaptureMode,
+    capture: &NewCapture,
     format: ImageFormat,
 ) -> anyhow::Result<(std::path::PathBuf, i64)> {
-    let capture = NewCapture {
-        image,
-        captured_at,
-        mode,
-        source_app: None,
-        window_title: None,
-    };
     let saved = library
-        .save(&capture, format)
+        .save(capture, format)
         .context("could not save to the library")?;
     let told = instance::socket_name()
         .and_then(|name| instance::send(&name, &instance::saved_line(saved.id)));
@@ -279,6 +303,46 @@ fn list_monitors(monitors: &[MonitorInfo], json: bool) -> anyhow::Result<()> {
             "{}  {}  {x},{y},{width},{height}{primary}",
             m.number, m.name
         )?;
+    }
+    print(text.as_bytes())
+}
+
+#[derive(Debug, Serialize)]
+struct Window<'a> {
+    number: u32,
+    app: &'a str,
+    title: &'a str,
+    active: bool,
+    minimized: bool,
+    bounds: Bounds,
+}
+
+fn list_windows(json: bool) -> anyhow::Result<()> {
+    let windows = screen::windows()?;
+    let active = screen::active_window()?;
+    let list: Vec<Window> = windows
+        .iter()
+        .map(|w| Window {
+            number: w.id.0,
+            app: &w.app_name,
+            title: &w.title,
+            active: Some(w.id) == active,
+            minimized: w.is_minimized,
+            bounds: w.bounds.into(),
+        })
+        .collect();
+    if json {
+        return print_json(&list);
+    }
+    let mut text = String::new();
+    for w in &list {
+        use std::fmt::Write as _;
+        let state = match (w.active, w.minimized) {
+            (true, _) => "  (active)",
+            (_, true) => "  (minimized)",
+            _ => "",
+        };
+        writeln!(text, "{}  {}  {}{state}", w.number, w.app, w.title)?;
     }
     print(text.as_bytes())
 }

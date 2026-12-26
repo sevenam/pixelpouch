@@ -61,6 +61,9 @@ pixelpouch-cli full                                  # every monitor
 pixelpouch-cli full --monitor 2                      # one, by number or name
 pixelpouch-cli monitors                              # list them, with their positions
 pixelpouch-cli region --rect 100,50,800,600          # x, y, width and height
+pixelpouch-cli window                                # the active window
+pixelpouch-cli window --window "Release notes"       # one with this in its title, also if others cover it
+pixelpouch-cli windows                               # list them, with their numbers
 pixelpouch-cli full --output shot.jpg                # to a file instead of the library
 pixelpouch-cli full --output - | wl-copy             # the image itself, to another program
 pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with details as JSON
@@ -70,7 +73,7 @@ pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with det
 
 - It exits with 0 when done, 1 when something went wrong, and 2 for wrong arguments. Errors go to stderr.
 - On macOS it is the terminal that needs the permission to record the screen, not PixelPouch.
-- On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected.
+- On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected. Capturing a window from the terminal doesn't work there.
 
 ### Searching the library
 

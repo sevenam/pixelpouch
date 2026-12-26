@@ -46,6 +46,21 @@ pub enum Command {
         #[command(flatten)]
         options: Options,
     },
+    /// Capture a window, also if others cover it
+    Window {
+        /// Its number in `pixelpouch-cli windows`, or (a part of) its title
+        /// [default: the active window]
+        #[arg(short, long, value_name = "NUMBER|TITLE")]
+        window: Option<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// List the windows, topmost first
+    Windows {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List the monitors
     Monitors {
         /// Print JSON

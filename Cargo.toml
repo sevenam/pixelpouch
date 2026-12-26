@@ -52,6 +52,8 @@ ashpd = { version = "0.14", default-features = false, features = ["async-io"] }
 pollster = "1"
 futures-util = { version = "0.3", default-features = false }
 x11rb = { version = "0.13", default-features = false }
+# Pictures of covered windows.
+win-screenshot = "4.0.14"
 windows-version = "0.1"
 # Windows.Media.Ocr.
 windows = "0.62"

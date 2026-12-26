@@ -1,4 +1,4 @@
-//! X11 window frames.
+//! X11 window frames, and capturing covered windows.
 //!
 //! xcap reports the client area of an X11 window, which leaves out the
 //! title bar and borders the window manager draws around it. The window
@@ -11,8 +11,12 @@
 //! as xterm and other older X clients do.
 
 use std::error::Error;
+use std::time::Duration;
 
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _};
+use image::RgbaImage;
+use x11rb::connection::Connection as _;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder};
 
 use crate::geometry::{Rect, WindowInfo};
 
@@ -120,6 +124,100 @@ fn frame_bounds(client: Rect, decorations: Extents, shadow: Extents) -> Rect {
     Rect::from_edges(left, top, right, bottom)
 }
 
+/// How long apps get to draw the covered parts of their window again.
+const REPAINT_TIME: Duration = Duration::from_millis(300);
+
+/// Captures `window` with its frame, without what covers it.
+///
+/// X only keeps the covered part of a window when a compositor has it drawn
+/// off screen. Without one, this does so for a moment, and the app draws the
+/// missing part.
+pub(crate) fn capture_window(window: &WindowInfo) -> pixelpouch_core::Result<RgbaImage> {
+    try_capture_window(window)
+        .map_err(|e| pixelpouch_core::Error::Capture(format!("could not read the window: {e}")))
+}
+
+fn try_capture_window(window: &WindowInfo) -> Result<RgbaImage, Box<dyn Error>> {
+    let (conn, screen) = x11rb::connect(None)?;
+    // The window manager puts the window into one with the frame.
+    let mut frame = window.id.0;
+    loop {
+        let tree = conn.query_tree(frame)?.reply()?;
+        if tree.parent == tree.root || tree.parent == x11rb::NONE {
+            break;
+        }
+        frame = tree.parent;
+    }
+
+    conn.composite_query_version(0, 4)?.reply()?;
+    let compositor = format!("_NET_WM_CM_S{screen}");
+    let compositor = conn.intern_atom(false, compositor.as_bytes())?.reply()?;
+    let owner = conn.get_selection_owner(compositor.atom)?.reply()?.owner;
+    // Ends with the connection.
+    conn.composite_redirect_window(frame, Redirect::AUTOMATIC)?
+        .check()?;
+    if owner == x11rb::NONE {
+        std::thread::sleep(REPAINT_TIME);
+    }
+
+    let geometry = conn.get_geometry(frame)?.reply()?;
+    // The picture includes the border, which starts at the window's position.
+    let whole = Rect::new(
+        geometry.x.into(),
+        geometry.y.into(),
+        u32::from(geometry.width) + 2 * u32::from(geometry.border_width),
+        u32::from(geometry.height) + 2 * u32::from(geometry.border_width),
+    );
+    tracing::debug!(?whole, wanted = ?window.bounds, "window drawn off screen");
+    let part = window
+        .bounds
+        .intersection(&whole)
+        .ok_or("it moved")?
+        .relative_to(whole.origin());
+    let pixmap = conn.generate_id()?;
+    conn.composite_name_window_pixmap(frame, pixmap)?.check()?;
+    let (width, height) = (u16::try_from(part.width)?, u16::try_from(part.height)?);
+    let image = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            pixmap,
+            i16::try_from(part.x)?,
+            i16::try_from(part.y)?,
+            width,
+            height,
+            u32::MAX,
+        )?
+        .reply()?;
+    if !matches!(image.depth, 24 | 32) {
+        return Err(format!("its colour depth is {}", image.depth).into());
+    }
+    let big_endian = conn.setup().image_byte_order == ImageOrder::MSB_FIRST;
+    let pixels = to_rgba(&image.data, big_endian, image.depth == 32);
+    RgbaImage::from_raw(width.into(), height.into(), pixels)
+        .ok_or_else(|| "its picture is incomplete".into())
+}
+
+/// Pixels of 32 bits, 0xAARRGGBB, with the colours multiplied by the alpha
+/// if it `has_alpha`.
+fn to_rgba(data: &[u8], big_endian: bool, has_alpha: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for px in data.as_chunks::<4>().0 {
+        let value = if big_endian {
+            u32::from_be_bytes(*px)
+        } else {
+            u32::from_le_bytes(*px)
+        };
+        let [a, r, g, b] = value.to_be_bytes();
+        let a = if has_alpha { a } else { 255 };
+        let full = |c: u8| match a {
+            0 => 0,
+            a => u8::try_from(u32::from(c) * 255 / u32::from(a)).unwrap_or(255),
+        };
+        out.extend([full(r), full(g), full(b), a]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +244,14 @@ mod tests {
     fn titles_decode_as_utf8_or_latin1() {
         assert_eq!(decode_text("Grüße".as_bytes()), "Grüße");
         assert_eq!(decode_text(b"Gr\xfc\xdfe"), "Grüße");
+    }
+
+    #[test]
+    fn pixels_become_rgba() {
+        let px = 0x8040_2010_u32;
+        assert_eq!(to_rgba(&px.to_le_bytes(), false, false), [64, 32, 16, 255]);
+        assert_eq!(to_rgba(&px.to_be_bytes(), true, true), [127, 63, 31, 128]);
+        assert_eq!(to_rgba(&[0; 4], false, true), [0; 4]);
     }
 
     #[test]

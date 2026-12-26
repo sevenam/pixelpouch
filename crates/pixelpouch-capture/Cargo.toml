@@ -15,7 +15,7 @@ image = { workspace = true, features = ["png"] }
 xcap.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["composite"] }
 ashpd = { workspace = true, features = ["screenshot"] }
 pollster.workspace = true
 
@@ -23,6 +23,7 @@ pollster.workspace = true
 objc2-core-graphics = { workspace = true, features = ["CGWindow"] }
 
 [target.'cfg(windows)'.dependencies]
+win-screenshot.workspace = true
 windows-version.workspace = true
 
 [lints]
