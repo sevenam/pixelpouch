@@ -1,7 +1,7 @@
 //! The cursor through GDI, which draws it onto black and white.
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ptr::NonNull;
 
 use image::RgbImage;
 use windows::Win32::Graphics::Gdi::{
@@ -138,7 +138,7 @@ struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
     before: HGDIOBJ,
-    pixels: *mut c_void,
+    pixels: NonNull<u8>,
 }
 
 impl Canvas {
@@ -164,23 +164,24 @@ impl Canvas {
             if dc.is_invalid() {
                 return Err(windows::core::Error::from_thread().into());
             }
-            match CreateDIBSection(
+            let bitmap = CreateDIBSection(
                 Some(dc),
                 &raw const info,
                 DIB_RGB_COLORS,
                 &raw mut pixels,
                 None,
                 0,
-            ) {
-                Ok(bitmap) => Ok(Self {
+            );
+            match (bitmap, NonNull::new(pixels.cast())) {
+                (Ok(bitmap), Some(pixels)) => Ok(Self {
                     dc,
                     bitmap,
                     before: SelectObject(dc, bitmap.into()),
                     pixels,
                 }),
-                Err(e) => {
+                (bitmap, _) => {
                     let _ = DeleteDC(dc);
-                    Err(e.into())
+                    Err(bitmap.map_or_else(Error::from, |_| Error::new("no memory for it")))
                 }
             }
         }
@@ -209,7 +210,7 @@ fn draw(icon: HICON, shape: &Shape, background: u8) -> Result<RgbImage, Error> {
     // SAFETY: the bitmap has four bytes for each pixel and lives as long as
     // `canvas`. GDI doesn't touch it outside of the call to draw, once flushed.
     let pixels = unsafe {
-        std::ptr::write_bytes(canvas.pixels.cast::<u8>(), background, len);
+        canvas.pixels.write_bytes(background, len);
         DrawIconEx(
             canvas.dc,
             0,
@@ -222,7 +223,7 @@ fn draw(icon: HICON, shape: &Shape, background: u8) -> Result<RgbImage, Error> {
             DI_NORMAL,
         )?;
         let _ = GdiFlush();
-        std::slice::from_raw_parts(canvas.pixels.cast::<u8>(), len)
+        std::slice::from_raw_parts(canvas.pixels.as_ptr(), len)
     };
     let rgb = pixels.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]);
     RgbImage::from_raw(width, height, rgb.collect())

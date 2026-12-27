@@ -36,7 +36,6 @@ pub struct Cursor {
 pub struct Error(Box<dyn std::error::Error + Send + Sync>);
 
 impl Error {
-    #[cfg_attr(windows, allow(dead_code))]
     fn new(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self(e.into())
     }
