@@ -28,19 +28,23 @@ fn editor() -> Editor {
     editor
 }
 
-/// Drags what is selected, redrawing after each step as the app does.
-fn drag(name: &str, editor: &mut Editor, base: &RgbaImage, from: Point) {
+/// Drags what is selected, or draws, along `path`, redrawing after each step
+/// as the app does.
+fn drag(
+    name: &str,
+    editor: &mut Editor,
+    base: &RgbaImage,
+    from: Point,
+    path: impl Iterator<Item = Point>,
+) {
     let tiles = Tiles::new(SIZE.0, SIZE.1);
     let mut took: Vec<Duration> = Vec::new();
     let mut drawn = editor.objects().to_vec();
     let mut most = 0;
     editor.pointer_down(from, false, 4.0, 0.0);
-    for frame in 1..=FRAMES {
+    for to in path {
         let start = Instant::now();
-        editor.pointer_move(
-            from + Point::new(f32::from(frame % 40), f32::from(frame % 30)),
-            false,
-        );
+        editor.pointer_move(to, false);
         let mut stale = vec![false; tiles.count()];
         for object in changed(&drawn, editor.objects()) {
             for tile in tiles.of(object) {
@@ -73,6 +77,22 @@ fn drag(name: &str, editor: &mut Editor, base: &RgbaImage, from: Point) {
     );
 }
 
+/// Small moves around `from`.
+fn shake(from: Point) -> impl Iterator<Item = Point> {
+    (1..=FRAMES).map(move |i| from + Point::new(f32::from(i % 40), f32::from(i % 30)))
+}
+
+/// All over the screenshot, in a line of 2000 points.
+fn doodle() -> impl Iterator<Item = Point> {
+    (1..=2000_u16).map(|i| {
+        let t = f32::from(i) / 40.0;
+        Point::new(
+            1900.0 + 1800.0 * (t * 1.03).sin(),
+            1050.0 + 1000.0 * (t * 0.71).cos(),
+        )
+    })
+}
+
 fn main() {
     let base = RgbaImage::from_pixel(SIZE.0, SIZE.1, Rgba([240, 240, 240, 255]));
     let mut editor = editor();
@@ -80,12 +100,15 @@ fn main() {
     // On the left side of the second object, a box.
     let grab = Point::new(205.0, 80.0);
     editor.cancel();
-    drag("dragging one object", &mut editor, &base, grab);
+    drag("dragging one object", &mut editor, &base, grab, shake(grab));
     editor.select_all();
     let grab = editor.objects()[1]
         .bounds()
         .map_or(grab, |b| Point::new(b.min.x + 2.0, b.center().y));
-    drag("dragging all 200", &mut editor, &base, grab);
+    drag("dragging all 200", &mut editor, &base, grab, shake(grab));
+    editor.choose(Tool::Freehand);
+    let start = Point::new(1900.0, 2050.0);
+    drag("drawing a long line", &mut editor, &base, start, doodle());
     let mut image = base.clone();
     let start = Instant::now();
     flatten(&mut image, editor.objects());

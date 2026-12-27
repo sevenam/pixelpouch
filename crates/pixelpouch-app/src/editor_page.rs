@@ -52,7 +52,7 @@ const HANDLE: f32 = 4.0;
 const BIG_NUDGE: f32 = 10.0;
 
 /// Each tool with its icon, its name, its key and what it does.
-const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 7] = [
+const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 8] = [
     (
         Tool::Select,
         Icon::MousePointer2,
@@ -80,6 +80,13 @@ const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 7] = [
         "Ellipse",
         egui::Key::E,
         "Draw an ellipse; with Shift, a circle",
+    ),
+    (
+        Tool::Freehand,
+        Icon::LineSquiggle,
+        "Draw",
+        egui::Key::D,
+        "Draw by hand; a click makes a dot",
     ),
     (
         Tool::Highlight,
@@ -1084,7 +1091,7 @@ fn style_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
         Some(Shape::Text(text)) => {
             change = text_bar(ui, &text.look(), style.color).or(change);
         }
-        Some(Shape::Unknown) | None => {}
+        Some(Shape::Freehand(_) | Shape::Unknown) | None => {}
     }
     actions.extend(change.map(Action::Restyle));
 }
@@ -1578,8 +1585,13 @@ fn pointer(
         editor.pointer_down(to_image(p), add, reach, slop);
     }
     if editor.is_busy() {
-        // Also in the frame it comes up in, which may have moved it.
-        if let Some(p) = at {
+        if editor.tool == Tool::Freehand {
+            // Not only where it is now, or quick curves would have corners.
+            for p in ui.input(|i| passed(&i.events)) {
+                editor.pointer_move(to_image(p), shift);
+            }
+        } else if let Some(p) = at {
+            // Also in the frame it comes up in, which may have moved it.
             editor.pointer_move(to_image(p), shift);
         }
         if !down {
@@ -1614,6 +1626,34 @@ fn pointer(
         ui.ctx().set_cursor_icon(icon);
     }
     on_nothing
+}
+
+/// Where the pointer went in these events while its main button was down. If
+/// that went down or came up in them, what was before or after doesn't count.
+fn passed(events: &[egui::Event]) -> Vec<egui::Pos2> {
+    let mut places = Vec::new();
+    let mut is_up = false;
+    for event in events {
+        match event {
+            egui::Event::PointerMoved(p) if !is_up => places.push(*p),
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed,
+                pos,
+                ..
+            } => {
+                if *pressed {
+                    places.clear();
+                }
+                if !is_up || *pressed {
+                    places.push(*pos);
+                }
+                is_up = !pressed;
+            }
+            _ => {}
+        }
+    }
+    places
 }
 
 /// Shows the cursor and what is selected in the text being typed, and tells
@@ -1737,6 +1777,24 @@ mod tests {
         assert_eq!(last.target(Go::Previous), Some(1));
         assert_eq!(last.target(Go::Next), None);
         assert_eq!(last.target(Go::Last), None);
+    }
+
+    #[test]
+    fn drawing_goes_where_the_pointer_was_while_down() {
+        let at = |x: f32| egui::pos2(x, 0.0);
+        let moved = |x| egui::Event::PointerMoved(at(x));
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(passed(&[moved(1.0), moved(2.0)]), [at(1.0), at(2.0)]);
+        let all = [moved(1.0), button(2.0, true), moved(3.0)];
+        assert_eq!(passed(&all), [at(2.0), at(3.0)]);
+        let all = [moved(1.0), button(2.0, false), moved(3.0)];
+        assert_eq!(passed(&all), [at(1.0), at(2.0)]);
+        assert_eq!(passed(&[]), []);
     }
 
     #[test]
