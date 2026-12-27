@@ -4039,6 +4039,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pixelpouch-capture",
  "pixelpouch-clipboard",
+ "pixelpouch-cloak",
  "pixelpouch-core",
  "pixelpouch-editor",
  "pixelpouch-library",
@@ -4109,6 +4110,13 @@ dependencies = [
  "tracing",
  "wl-clipboard-rs",
  "x11rb",
+]
+
+[[package]]
+name = "pixelpouch-cloak"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -74,14 +74,13 @@ const RAISE_AFTER_CREATION: bool = cfg!(windows);
 /// for good, and in the next capture (#97).
 const PLACE_BY_HAND: bool = cfg!(target_os = "macos");
 
-/// Whether windows that only flash stay hidden until they have something to
-/// show.
+/// How many frames each window paints before it is seen.
 ///
-/// A new fullscreen window is blank on Windows until its first frame, and
-/// setting up its swap chain takes long enough to notice. Shown afterwards, it
-/// is blank for one frame at most. X11 window managers may ignore fullscreen
-/// for a window that is shown later.
-const FLASH_HIDDEN_AT_FIRST: bool = cfg!(windows);
+/// A new window is blank on Windows until its first frame, and setting up its
+/// swap chain takes long enough to notice (#95), so the windows start out
+/// cloaked. A frame is only sure to be on the window once the one after it is
+/// painted.
+const CLOAKED_FRAMES: u8 = if cfg!(windows) { 2 } else { 0 };
 
 /// What the overlay wants after a frame.
 #[derive(Debug)]
@@ -169,6 +168,9 @@ pub struct RegionOverlay {
     state: Arc<Mutex<State>>,
     #[cfg(target_os = "macos")]
     _over_full_screen: crate::macos::OverFullScreenApps,
+    /// `None` if Windows refused; the windows are then blank at first.
+    #[cfg(windows)]
+    _cloak: Option<pixelpouch_cloak::Cloak>,
 }
 
 /// Shared by all overlay windows.
@@ -189,11 +191,9 @@ struct State {
     /// Monitors whose window was put over all of it (see [`PLACE_BY_HAND`]).
     #[cfg(target_os = "macos")]
     covers: Vec<bool>,
-    /// Monitors whose window is hidden until its first frame (see
-    /// [`FLASH_HIDDEN_AT_FIRST`]).
-    hidden: Vec<bool>,
-    /// Those windows were created hidden.
-    start_hidden: bool,
+    /// How many frames each monitor's window still paints out of sight (see
+    /// [`CLOAKED_FRAMES`]).
+    cloaked_frames: Vec<u8>,
     /// The selection is over; the windows are about to close.
     done: bool,
     /// Set once the capture is taken, if it is to be flashed.
@@ -243,8 +243,7 @@ impl RegionOverlay {
             raised: vec![!RAISE_AFTER_CREATION; n],
             #[cfg(target_os = "macos")]
             covers: vec![false; n],
-            hidden: vec![false; n],
-            start_hidden: false,
+            cloaked_frames: vec![CLOAKED_FRAMES; n],
             done: false,
             flash: None,
             action: None,
@@ -257,6 +256,10 @@ impl RegionOverlay {
             state: Arc::new(Mutex::new(state)),
             #[cfg(target_os = "macos")]
             _over_full_screen: crate::macos::OverFullScreenApps::new(),
+            #[cfg(windows)]
+            _cloak: pixelpouch_cloak::Cloak::new((0..n).map(window_title))
+                .inspect_err(|e| tracing::warn!(error = %e, "could not cloak the overlay"))
+                .ok(),
         }
     }
 
@@ -265,11 +268,6 @@ impl RegionOverlay {
     pub fn flash_only(frozen: FrozenDesktop, area: Rect) -> Self {
         let overlay = Self::new(frozen, None, true);
         overlay.begin_flash(area, 0);
-        if FLASH_HIDDEN_AT_FIRST {
-            let mut state = lock(&overlay.state);
-            state.start_hidden = true;
-            state.hidden.fill(true);
-        }
         overlay
     }
 
@@ -307,15 +305,14 @@ impl RegionOverlay {
     /// eframe can create them while the main window is hidden, which it
     /// cannot do for immediate viewports.
     fn show_windows(&self, ctx: &egui::Context) {
-        let (infos, start_hidden, hidden) = {
+        let infos: Vec<MonitorInfo> = {
             let state = lock(&self.state);
             let monitors = state.frozen.monitors().iter();
-            let infos: Vec<MonitorInfo> = monitors.map(|m| m.info.clone()).collect();
-            (infos, state.start_hidden, state.hidden.clone())
+            monitors.map(|m| m.info.clone()).collect()
         };
         for (index, info) in infos.into_iter().enumerate() {
             let id = ViewportId::from_hash_of(("pixelpouch-region-overlay", info.id.0));
-            let title = format!("PixelPouch capture {}", index + 1);
+            let title = window_title(index);
             let mut builder = ViewportBuilder::default()
                 .with_title(title.as_str())
                 .with_decorations(false)
@@ -336,9 +333,6 @@ impl RegionOverlay {
             if !RAISE_AFTER_CREATION {
                 builder = builder.with_always_on_top();
             }
-            if start_hidden {
-                builder = builder.with_visible(false);
-            }
             #[cfg(target_os = "macos")]
             self.cover_monitor(ctx, index, &title, info.bounds);
             let state = Arc::clone(&self.state);
@@ -358,10 +352,6 @@ impl RegionOverlay {
                     ui.ctx().request_repaint_of(ViewportId::ROOT);
                 }
             });
-            if hidden[index] {
-                ctx.send_viewport_cmd_to(id, ViewportCommand::RequestPaintWhileHidden);
-                ctx.request_repaint_of(id);
-            }
         }
     }
 
@@ -414,6 +404,12 @@ impl RegionOverlay {
     }
 }
 
+/// Also how [`crate::macos::cover_monitor`] and `pixelpouch-cloak` find the
+/// windows.
+fn window_title(index: usize) -> String {
+    format!("PixelPouch capture {}", index + 1)
+}
+
 /// Where a monitor is in egui's points, on macOS, where desktop units are
 /// points before egui's own zoom.
 #[allow(clippy::cast_precision_loss)]
@@ -446,13 +442,17 @@ impl State {
             ctx.send_viewport_cmd_to(id, ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
         }
 
-        if std::mem::take(&mut self.hidden[index]) {
-            // Show the window with the desktop as it was; the flash starts
-            // with the next frame.
-            self.paint_frozen(ui, index, info, &map);
-            ctx.send_viewport_cmd_to(id, ViewportCommand::Visible(true));
+        if self.cloaked_frames[index] > 0 {
+            self.cloaked_frames[index] -= 1;
             ctx.request_repaint();
-            return None;
+            if self.flash.is_some() {
+                // The flash starts once it can be seen.
+                self.paint_frozen(ui, index, info, &map);
+                return None;
+            }
+        } else {
+            #[cfg(windows)]
+            pixelpouch_cloak::reveal(&window_title(index));
         }
 
         if self.flash.is_some() {

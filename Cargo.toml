@@ -15,6 +15,7 @@ pixelpouch-core = { path = "crates/pixelpouch-core" }
 pixelpouch-capture = { path = "crates/pixelpouch-capture" }
 pixelpouch-clipboard = { path = "crates/pixelpouch-clipboard" }
 pixelpouch-cursor = { path = "crates/pixelpouch-cursor" }
+pixelpouch-cloak = { path = "crates/pixelpouch-cloak" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
 pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
