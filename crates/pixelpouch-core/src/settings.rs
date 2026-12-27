@@ -54,6 +54,34 @@ impl ImageFormat {
     }
 }
 
+/// The colours of the windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Light or dark, whichever the system uses (default).
+    #[default]
+    System,
+    /// Dark text on a light background.
+    Light,
+    /// Light text on a dark background.
+    Dark,
+}
+
+impl Theme {
+    /// All themes, in display order.
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// Human-readable label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Same as the system",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 /// Global hotkey bindings, as accelerator strings (e.g. `"Ctrl+Shift+4"`).
 ///
 /// An empty string means "unbound". Parsing and registration happen in the capture layer.
@@ -324,6 +352,9 @@ pub struct Settings {
     /// dialog about that the first time only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub screen_access_asked: bool,
+    /// The colours of the windows.
+    #[serde(deserialize_with = "known_or_default")]
+    pub theme: Theme,
     /// Format for newly saved captures.
     pub image_format: ImageFormat,
     /// Global hotkeys.
@@ -350,6 +381,7 @@ impl Default for Settings {
             last_library: None,
             last_viewed: None,
             screen_access_asked: false,
+            theme: Theme::default(),
             image_format: ImageFormat::default(),
             hotkeys: Hotkeys::default(),
             start_with_os: false,
@@ -520,6 +552,7 @@ mod tests {
         let (_dir, store) = store();
         let settings = Settings {
             library_dir: PathBuf::from("/tmp/shots"),
+            theme: Theme::Light,
             image_format: ImageFormat::Jpeg,
             start_with_os: true,
             hotkeys: Hotkeys {
@@ -634,6 +667,15 @@ mod tests {
                 .expect("parse");
         assert_eq!(settings.library.sort, SortBy::Category);
         assert_eq!(settings.library.group, GroupBy::Category);
+    }
+
+    #[test]
+    fn theme_follows_the_system_unless_chosen() {
+        let theme = |text| Settings::from_toml(text).expect("parse").theme;
+        assert_eq!(theme("start_with_os = true\n"), Theme::System);
+        assert_eq!(theme("theme = \"light\"\n"), Theme::Light);
+        assert_eq!(theme("theme = \"dark\"\n"), Theme::Dark);
+        assert_eq!(theme("theme = \"sepia\"\n"), Theme::System);
     }
 
     #[test]

@@ -47,6 +47,8 @@ PixelPouch opens in the editor, on the screenshot you viewed last, or else on th
 
 The captured area flashes briefly when a screenshot is taken; turn that off under Settings if you'd rather not have it.
 
+The windows are light or dark like your system. To always have one of the two, choose it under **Settings › Appearance**. Linux doesn't tell PixelPouch which one it uses, so there it is dark unless you choose light.
+
 ```sh
 pixelpouch                      # open the window (or focus the running one)
 pixelpouch --quit               # quit the running one

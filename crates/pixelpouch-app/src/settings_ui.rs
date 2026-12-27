@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use pixelpouch_capture::DisplayServer;
-use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
+use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, Theme, default_library_dir};
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
 use crate::library_upkeep::{Activity, Work};
@@ -57,6 +57,7 @@ pub enum LibraryRequest {
 pub fn show(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) -> Asked {
     let mut asked = Asked::default();
     egui::ScrollArea::vertical().show(ui, |ui| {
+        section(ui, "Appearance", |ui| appearance(ui, settings));
         section(ui, "Library", |ui| {
             asked.library = library(ui, settings, &status.library);
         });
@@ -321,6 +322,22 @@ pub fn text_progress(ui: &mut egui::Ui, (done, total): (usize, usize)) {
         ui.add(egui::ProgressBar::new(part).desired_width(120.0));
         ui.weak(format!("Reading text in screenshots: {done} of {total}"));
     });
+}
+
+fn appearance(ui: &mut egui::Ui, settings: &mut Settings) {
+    ui.horizontal(|ui| {
+        ui.label("Theme:");
+        egui::ComboBox::from_id_salt("theme")
+            .selected_text(settings.theme.label())
+            .show_ui(ui, |ui| {
+                for theme in Theme::ALL {
+                    ui.selectable_value(&mut settings.theme, theme, theme.label());
+                }
+            });
+    });
+    if settings.theme == Theme::System && ui.ctx().system_theme().is_none() {
+        ui.weak("This system doesn't tell PixelPouch its theme, so it is dark.");
+    }
 }
 
 fn captures(ui: &mut egui::Ui, settings: &mut Settings) {

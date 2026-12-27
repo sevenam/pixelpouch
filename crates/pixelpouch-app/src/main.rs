@@ -28,6 +28,7 @@ mod screen_access;
 mod settings_ui;
 mod share;
 mod text_reader;
+mod theme;
 mod thumbnails;
 mod tray;
 mod updates;
