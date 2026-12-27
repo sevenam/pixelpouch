@@ -37,6 +37,7 @@ use crate::screen_access::{self, ScreenAccess};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
 use crate::share::{self, Done, Item, Share};
 use crate::text_reader::{self, TextReader};
+use crate::theme;
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
@@ -929,10 +930,12 @@ impl PixelPouchApp {
     /// the tray and hotkeys require on macOS and Windows.
     pub fn new(ctx: &egui::Context, store: Option<SettingsStore>, startup: Startup) -> Self {
         icons::install(ctx);
+        theme::install(ctx);
         let mut settings = store
             .as_ref()
             .map_or_else(Settings::default, SettingsStore::load_or_default);
         tracing::info!(library = %settings.library_dir.display(), "settings loaded");
+        theme::apply(ctx, settings.theme);
 
         let (sender, events) = events::channel(ctx);
         events::forward_system_events(&sender);
@@ -1948,6 +1951,9 @@ impl PixelPouchApp {
                 &self.sender,
             );
         }
+        if self.settings.theme != self.saved.theme {
+            theme::apply(ctx, self.settings.theme);
+        }
         self.hotkeys.apply(&self.settings.hotkeys);
         if self.settings.start_with_os != self.saved.start_with_os {
             self.autostart_error = autostart::set(self.settings.start_with_os).err();
@@ -2789,6 +2795,7 @@ impl PixelPouchApp {
 impl eframe::App for PixelPouchApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
+        theme::keep_title_bar(ctx);
         let editing = self.section == Section::Editor && self.window.visible;
         self.save_edited(ctx, !editing);
         if let Some(text_reader) = &self.library.text_reader {

@@ -32,6 +32,7 @@ use crate::library_actions::{self, Command};
 use crate::library_grid::Grid;
 use crate::library_labels::Labels;
 use crate::share::{CAN_DRAG, SAVE_AS, Share};
+use crate::theme;
 use crate::thumbnails::Thumbnails;
 use crate::zoom::{Moves, View, ZOOM_STEP, Zoom};
 
@@ -966,7 +967,7 @@ fn preview(
 ) {
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 0.0, theme::canvas(ui.visuals()));
     if rect.width() <= 2.0 * MARGIN || rect.height() <= 2.0 * MARGIN {
         return;
     }
@@ -1491,7 +1492,7 @@ fn canvas(
     let (rect, response) =
         ui.allocate_exact_size(ui.available_size(), egui::Sense::CLICK | egui::Sense::DRAG);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 0.0, theme::canvas(ui.visuals()));
     if rect.width() <= 2.0 * MARGIN || rect.height() <= 2.0 * MARGIN {
         return;
     }
