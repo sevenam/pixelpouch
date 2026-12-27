@@ -16,10 +16,11 @@ use pixelpouch_editor::editor::main_color;
 use pixelpouch_editor::render::flatten;
 use pixelpouch_editor::text::SIZES;
 use pixelpouch_editor::{
-    Change, Color, Document, Editor, Ends, Handle, Head, Hover, Lettering, Look, Point, Shape,
-    Step, Tool,
+    Change, Color, Document, Editor, Ends, Handle, Head, Hover, Lettering, Look, Point, Rect,
+    Shape, Step, Tool,
 };
 use pixelpouch_library::image::RgbaImage;
+use pixelpouch_library::thumbs::{self, THUMB_SIZE};
 use pixelpouch_library::{Library, Screenshot, annotations};
 
 use crate::editor_canvas::Canvas;
@@ -52,7 +53,7 @@ const HANDLE: f32 = 4.0;
 const BIG_NUDGE: f32 = 10.0;
 
 /// Each tool with its icon, its name, its key and what it does.
-const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 8] = [
+const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 9] = [
     (
         Tool::Select,
         Icon::MousePointer2,
@@ -110,6 +111,14 @@ const TOOLS: [(Tool, Icon, &str, egui::Key, &str); 8] = [
         "Make an area unreadable. For passwords and the like, a filled box is safer: large \
          or simple text can sometimes be guessed from the squares.",
     ),
+    (
+        Tool::Crop,
+        Icon::Crop,
+        "Crop",
+        egui::Key::C,
+        "Show only a part of the screenshot; nothing is lost, and it can be changed or reset \
+         at any time",
+    ),
 ];
 
 /// How round corners can be made, in pixels of the screenshot.
@@ -144,6 +153,8 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x2f, 0x80, 0xed);
 struct Open {
     canvas: Canvas,
     editor: Editor,
+    /// The part of the image that was shown last.
+    shown: Rect,
     /// The annotations as they are on disk.
     saved: Document,
     /// Those last seen, and since when they are like that.
@@ -295,7 +306,9 @@ enum Action {
     ToFront,
     ToBack,
     SelectAll,
-    EditText,
+    /// Crop to the frame, or type in the selected text.
+    Confirm,
+    Uncrop,
     Nudge(f32, f32),
     Cancel,
     Restyle(Change),
@@ -343,7 +356,7 @@ impl EditorPage {
             return None;
         };
         let mut image = open.canvas.base().clone();
-        flatten(&mut image, open.editor.objects());
+        flatten(&mut image, open.editor.document());
         Some(image)
     }
 
@@ -360,7 +373,7 @@ impl EditorPage {
     /// The text in the screenshot with this id was read just now.
     pub fn text_read(&mut self, id: i64) {
         if self.screenshot.id == id {
-            self.details.text_read();
+            self.details.text_changed();
         }
     }
 
@@ -374,9 +387,9 @@ impl EditorPage {
         }
     }
 
-    /// Whether there is anything on the screenshot.
+    /// Whether there is anything on the screenshot, or it is cropped.
     pub fn is_annotated(&self) -> bool {
-        matches!(&self.state, State::Open(open) if !open.editor.objects().is_empty())
+        matches!(&self.state, State::Open(open) if !open.editor.document().is_empty())
     }
 
     /// Opens it once its image is read, and has its neighbours read ahead.
@@ -411,6 +424,7 @@ impl EditorPage {
                     editor.choose(tool);
                     State::Open(Box::new(Open {
                         canvas: Canvas::new(image, ctx.input(|i| i.max_texture_side)),
+                        shown: editor.shown(),
                         editor,
                         saved: document.clone(),
                         seen: document,
@@ -492,6 +506,9 @@ impl EditorPage {
         match library.save_annotations(self.screenshot.id, document, SystemTime::now()) {
             Ok(screenshot) => {
                 self.screenshot = screenshot;
+                if open.saved.crop != document.crop {
+                    self.details.text_changed();
+                }
                 open.saved = document.clone();
                 open.failed = None;
                 true
@@ -569,7 +586,9 @@ impl EditorPage {
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             match &self.state {
                 State::Open(open) => {
-                    keyboard(ui, open.editor.has_selection(), &mut actions);
+                    let editor = &open.editor;
+                    let movable = editor.has_selection() || editor.cropping().is_some();
+                    keyboard(ui, movable, &mut actions);
                     if escape {
                         actions.push(Action::Cancel);
                     }
@@ -602,15 +621,25 @@ impl EditorPage {
                 asked = open.map(Asked::Command).or(asked);
             }
             if view.show_details {
-                let command =
-                    self.details
-                        .show(ui, s, library, labels, grid.search(), &mut self.note);
+                let crop = match &self.state {
+                    State::Open(open) => open.editor.crop(),
+                    _ => None,
+                };
+                let search = grid.search();
+                let note = &mut self.note;
+                let command = self
+                    .details
+                    .show(ui, s, crop, library, labels, search, note);
                 asked = command.map(Asked::Command).or(asked);
             }
         }
         let on_image = self.image(ui, around, keys && is_typing, &actions, looks);
         if let State::Open(open) = &self.state {
-            *tool = open.editor.tool;
+            // Another screenshot isn't cropped just because this one was.
+            *tool = match open.editor.tool {
+                Tool::Crop => Tool::Select,
+                tool => tool,
+            };
         }
         let ctx = ui.ctx();
         self.keys_elsewhere = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
@@ -639,6 +668,7 @@ impl EditorPage {
 
     /// The image, filling the rest of `ui`, after doing `actions` to what is
     /// on it. `takes_typing` is whether what is typed goes there.
+    #[allow(clippy::too_many_lines)] // one short part for each action
     fn image(
         &mut self,
         ui: &mut egui::Ui,
@@ -686,7 +716,21 @@ impl EditorPage {
                 | Action::ToggleDetails
                 | Action::ToggleRecent
                 | Action::CopyText => {}
-                Action::Tool(tool) => editor.choose(*tool),
+                // Nothing is selected then, and the crop goes on.
+                Action::Delete
+                | Action::Duplicate
+                | Action::Forward
+                | Action::Backward
+                | Action::ToFront
+                | Action::ToBack
+                    if editor.cropping().is_some() => {}
+                Action::Tool(tool) => {
+                    if *tool == Tool::Crop && editor.cropping().is_none() {
+                        // To see what there is to choose from.
+                        *zoom = Zoom::Fit;
+                    }
+                    editor.choose(*tool);
+                }
                 Action::Undo if !editor.can_undo() => {
                     // Perhaps of deleting the screenshot before this one.
                     asked = Some(Asked::Command(Command::UndoDelete));
@@ -709,7 +753,8 @@ impl EditorPage {
                 Action::ToFront => editor.bring_to_front(),
                 Action::ToBack => editor.send_to_back(),
                 Action::SelectAll => editor.select_all(),
-                Action::EditText => editor.edit_selected(),
+                Action::Confirm => editor.confirm(),
+                Action::Uncrop => editor.uncrop(),
                 Action::Nudge(x, y) => editor.nudge(*x, *y),
                 Action::Cancel => {
                     if !editor.cancel() {
@@ -718,6 +763,10 @@ impl EditorPage {
                 }
                 Action::Restyle(change) => editor.restyle(*change),
             }
+        }
+        if editor.cropping().is_some() && matches!(asked, Some(Asked::Share(_) | Asked::DragOut)) {
+            // What gets out is what is in the frame.
+            editor.finish();
         }
         let held = ui.input(|i| {
             let arrow = |(key, ..): &(egui::Key, f32, f32)| i.key_down(*key);
@@ -856,7 +905,10 @@ impl EditorPage {
         if let State::Open(open) = &self.state {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                style_bar(ui, &open.editor, actions);
+                match open.editor.cropping() {
+                    Some(frame) => crop_bar(ui, &open.editor, &frame, actions),
+                    None => style_bar(ui, &open.editor, actions),
+                }
                 // Not in the row above: where that is full, it would add a
                 // row as it comes and goes, and move the image.
                 ui.separator();
@@ -965,6 +1017,28 @@ fn change_bar(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
     }
 }
 
+/// How large to show a screenshot of this `size` by its thumbnail: that is
+/// smaller, and of another shape if the screenshot is cropped.
+fn preview_size(size: [u32; 2], thumb: Option<[usize; 2]>) -> egui::Vec2 {
+    #[allow(clippy::cast_precision_loss)]
+    let whole = egui::vec2(size[0] as f32, size[1] as f32);
+    let (width, height) = thumbs::fit(size[0], size[1], THUMB_SIZE);
+    match thumb {
+        Some([w, h]) if [w, h] != [width as usize, height as usize] => {
+            #[allow(clippy::cast_precision_loss)]
+            let part = egui::vec2(w as f32, h as f32);
+            if w.max(h) < THUMB_SIZE as usize {
+                // It wasn't made smaller.
+                part
+            } else {
+                // How much isn't known before the image is read.
+                part * (whole / part).min_elem()
+            }
+        }
+        _ => whole,
+    }
+}
+
 /// The thumbnail in place of the image, until that is read.
 fn preview(
     ui: &mut egui::Ui,
@@ -978,13 +1052,11 @@ fn preview(
     if rect.width() <= 2.0 * MARGIN || rect.height() <= 2.0 * MARGIN {
         return;
     }
-    #[allow(clippy::cast_precision_loss)]
-    let size = egui::vec2(
-        screenshot.width.max(1) as f32,
-        screenshot.height.max(1) as f32,
-    );
+    let thumb = thumbs.and_then(|t| t.get(screenshot).ok().flatten());
+    let size = [screenshot.width.max(1), screenshot.height.max(1)];
+    let size = preview_size(size, thumb.map(egui::TextureHandle::size));
     let view = zoom.update(ui, rect.shrink(MARGIN), size, &Moves::default());
-    if let Some(Ok(Some(thumb))) = thumbs.map(|t| t.get(screenshot)) {
+    if let Some(thumb) = thumb {
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         painter.image(thumb.id(), view.image, uv, egui::Color32::WHITE);
     } else {
@@ -1046,6 +1118,35 @@ fn drag_button(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         .on_hover_text("Drag from here into another app or a folder");
     if response.drag_started_by(egui::PointerButton::Primary) {
         actions.push(Action::Ask(Asked::DragOut));
+    }
+}
+
+/// The size of the frame being chosen, and what to do with it.
+fn crop_bar(ui: &mut egui::Ui, editor: &Editor, frame: &Rect, actions: &mut Vec<Action>) {
+    ui.label(format!("{} × {} px", frame.width(), frame.height()));
+    ui.separator();
+    let mut button = tool_button(actions);
+    for (enabled, face, hint, action) in [
+        (
+            true,
+            Face::Both(Icon::Check, "Crop"),
+            "Show only what is in the frame (Enter)",
+            Action::Confirm,
+        ),
+        (
+            true,
+            Face::Both(Icon::X, "Cancel"),
+            "Leave it as it was (Esc)",
+            Action::Cancel,
+        ),
+        (
+            !editor.is_uncropped(),
+            Face::Both(Icon::Maximize, "Whole screenshot"),
+            "Make the frame as large as the screenshot, to show all of it again",
+            Action::Uncrop,
+        ),
+    ] {
+        button(ui, enabled, false, face, hint, action);
     }
 }
 
@@ -1404,11 +1505,11 @@ fn page_keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// The keys for what is on the image. With nothing selected to move, Left
-/// and Right go to other screenshots.
-fn keyboard(ui: &egui::Ui, has_selection: bool, actions: &mut Vec<Action>) {
+/// The keys for what is on the image. Unless there is something
+/// `movable`, Left and Right go to other screenshots.
+fn keyboard(ui: &egui::Ui, movable: bool, actions: &mut Vec<Action>) {
     use egui::{Key, Modifiers};
-    if !has_selection {
+    if !movable {
         ui.input_mut(|i| {
             for (key, to) in [(Key::ArrowLeft, Go::Previous), (Key::ArrowRight, Go::Next)] {
                 if i.consume_key(Modifiers::NONE, key) {
@@ -1472,7 +1573,7 @@ fn keyboard(ui: &egui::Ui, has_selection: bool, actions: &mut Vec<Action>) {
         for (key, action) in [
             (Key::Delete, Action::Delete),
             (Key::Backspace, Action::Delete),
-            (Key::Enter, Action::EditText),
+            (Key::Enter, Action::Confirm),
             (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
             (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
             (Key::Minus, Action::ZoomBy(1.0 / ZOOM_STEP)),
@@ -1508,10 +1609,19 @@ fn canvas(
     let space = !open.editor.is_typing() && ui.input(|i| i.key_down(egui::Key::Space));
     let pans = response.dragged_by(egui::PointerButton::Middle)
         || (space && !open.editor.is_busy() && response.dragged());
+    let shown = open.editor.shown();
+    if shown != open.shown {
+        // What is seen stays where it is, unless it is fitted to the view.
+        let before = std::mem::replace(&mut open.shown, shown);
+        let by = shown.center() - before.center();
+        if let Zoom::Scale { scale, pan } = zoom {
+            *pan += egui::vec2(by.x, by.y) * (*scale / ui.ctx().pixels_per_point());
+        }
+    }
     let view = zoom.update(
         ui,
         rect.shrink(MARGIN),
-        open.canvas.size(),
+        egui::vec2(shown.width(), shown.height()),
         &Moves {
             hover: response.hover_pos(),
             zoom_by,
@@ -1523,7 +1633,9 @@ fn canvas(
             },
         },
     );
-    let per_point = open.canvas.size().x / view.image.width();
+    let per_point = shown.width() / view.image.width();
+    // From here on, `view` is of the whole image.
+    let (part, view) = (view.image, whole_view(&view, &shown, open.canvas.size()));
     *toggle_zoom_at = pointer(ui, &response, &mut open.editor, &view, per_point, space);
     if toggle_zoom_at.is_some() {
         ui.ctx().request_repaint();
@@ -1534,7 +1646,14 @@ fn canvas(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    open.canvas.paint(&painter, &view, open.editor.objects());
+    let within = painter.with_clip_rect(painter.clip_rect().intersect(part));
+    open.canvas.paint(&within, &view, open.editor.objects());
+    if open.editor.is_whole_selected() {
+        dashed_border(&painter, part);
+    }
+    if let Some(frame) = open.editor.cropping() {
+        crop_frame(&painter, &frame, &view, per_point);
+    }
     selection(&painter, &open.editor, &view, per_point);
     typed(ui, &painter, &open.editor, &view, per_point);
     painter.text(
@@ -1544,6 +1663,39 @@ fn canvas(
         egui::FontId::proportional(12.0),
         ui.visuals().weak_text_color(),
     );
+}
+
+/// Where all of an image of `size` pixels is, if `view` is of the part of it
+/// that is `shown`.
+fn whole_view(view: &View, shown: &Rect, size: egui::Vec2) -> View {
+    let per_pixel = view.image.width() / shown.width();
+    let corner = view.image.min - egui::vec2(shown.min.x, shown.min.y) * per_pixel;
+    View {
+        image: egui::Rect::from_min_size(corner, size * per_pixel),
+        ..*view
+    }
+}
+
+/// Darkens what is outside the frame of the crop being chosen.
+fn crop_frame(painter: &egui::Painter, frame: &Rect, view: &View, per_point: f32) {
+    let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
+    let (all, frame) = (
+        view.image,
+        egui::Rect::from_min_max(to_screen(frame.min), to_screen(frame.max)),
+    );
+    for outside in [
+        all.with_max_y(frame.top()),
+        all.with_min_y(frame.bottom()),
+        frame.with_min_x(all.left()).with_max_x(frame.left()),
+        frame.with_min_x(frame.right()).with_max_x(all.right()),
+    ] {
+        painter.rect_filled(outside, 0.0, egui::Color32::from_black_alpha(150));
+    }
+    let line = |color| egui::Stroke::new(1.0, color);
+    // Seen on any screenshot.
+    let outer = line(egui::Color32::WHITE);
+    painter.rect_stroke(frame.expand(1.0), 0.0, outer, egui::StrokeKind::Outside);
+    painter.rect_stroke(frame, 0.0, line(ACCENT), egui::StrokeKind::Outside);
 }
 
 /// Hands the editor what the pointer does. `per_point` is how many pixels of
@@ -1619,8 +1771,8 @@ fn pointer(
             Hover::Handle(Handle::Side(_, 0)) => egui::CursorIcon::ResizeHorizontal,
             Hover::Handle(Handle::Side(h, v)) if h == v => egui::CursorIcon::ResizeNwSe,
             Hover::Handle(Handle::Side(..)) => egui::CursorIcon::ResizeNeSw,
-            _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
             Hover::Object => egui::CursorIcon::Move,
+            _ if editor.tool != Tool::Select => egui::CursorIcon::Crosshair,
             Hover::Nothing => egui::CursorIcon::Default,
         };
         ui.ctx().set_cursor_icon(icon);
@@ -1663,8 +1815,7 @@ fn typed(ui: &egui::Ui, painter: &egui::Painter, editor: &Editor, view: &View, p
         return;
     };
     let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
-    let to_rect =
-        |r: pixelpouch_editor::Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
+    let to_rect = |r: Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
     for part in editor.selected_text_boxes() {
         painter.rect_filled(to_rect(part), 0.0, ACCENT.gamma_multiply(0.35));
     }
@@ -1720,11 +1871,7 @@ fn dashed_border(painter: &egui::Painter, image: egui::Rect) {
 /// Marks what is selected.
 fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f32) {
     let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
-    let to_rect =
-        |r: pixelpouch_editor::Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
-    if editor.is_whole_selected() {
-        dashed_border(painter, view.image);
-    }
+    let to_rect = |r: Rect| egui::Rect::from_min_max(to_screen(r.min), to_screen(r.max));
     let line = egui::Stroke::new(1.0, ACCENT);
     let handles = editor.handles();
     // One object has its handles; several get a frame each.
@@ -1777,6 +1924,28 @@ mod tests {
         assert_eq!(last.target(Go::Previous), Some(1));
         assert_eq!(last.target(Go::Next), None);
         assert_eq!(last.target(Go::Last), None);
+    }
+
+    #[test]
+    fn a_cropped_thumbnail_keeps_its_shape() {
+        let size = |thumb| preview_size([1920, 1080], thumb);
+        assert_eq!(size(None), egui::vec2(1920.0, 1080.0));
+        assert_eq!(size(Some([384, 216])), egui::vec2(1920.0, 1080.0));
+        assert_eq!(size(Some([200, 90])), egui::vec2(200.0, 90.0));
+        assert_eq!(size(Some([384, 384])), egui::vec2(1080.0, 1080.0));
+    }
+
+    #[test]
+    fn the_whole_image_is_around_what_is_shown() {
+        let shown = Rect::from_corners(Point::new(100.0, 50.0), Point::new(300.0, 150.0));
+        let view = View {
+            scale: 2.0,
+            image: egui::Rect::from_min_size(egui::pos2(500.0, 400.0), egui::vec2(400.0, 200.0)),
+            can_pan: false,
+        };
+        let whole = whole_view(&view, &shown, egui::vec2(600.0, 500.0)).image;
+        assert_eq!(whole.min, egui::pos2(300.0, 300.0));
+        assert_eq!(whole.size(), egui::vec2(1200.0, 1000.0));
     }
 
     #[test]

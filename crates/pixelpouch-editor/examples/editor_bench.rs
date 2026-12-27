@@ -111,6 +111,6 @@ fn main() {
     drag("drawing a long line", &mut editor, &base, start, doodle());
     let mut image = base.clone();
     let start = Instant::now();
-    flatten(&mut image, editor.objects());
+    flatten(&mut image, editor.document());
     println!("flattening: {:.2?}", start.elapsed());
 }

@@ -2,7 +2,8 @@
 //!
 //! What is shown is the flattened image itself, drawn tile by tile by
 //! [`pixelpouch_editor::render`]; after a change only the tiles it touches
-//! are drawn and uploaded again, and only those in view. Zoomed out, a half,
+//! are drawn and uploaded again, and only those in view. A crop only limits
+//! what of it is in view. Zoomed out, a half,
 //! quarter or eighth size copy is used, which keeps text from shimmering.
 
 use bytemuck::cast_slice_mut;

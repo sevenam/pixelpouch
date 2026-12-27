@@ -6,14 +6,17 @@
 //! - [`editor`] is what the pointer and keys do to it: selecting, moving,
 //!   resizing, reordering and drawing, and undoing that. It knows nothing
 //!   of the UI toolkit.
+//! - [`crop`] is the part of the screenshot that is shown.
 //! - [`freehand`] smooths the lines drawn by hand.
 //! - [`text`] lays out the text among them.
 //! - [`render`] draws it. The screen and flattened copies both get their
 //!   pixels there, in the same tiles, so they can't differ.
 //!
-//! Coordinates are in pixels of the screenshot, from its top left corner.
+//! Coordinates are in pixels of the screenshot, from its top left corner, also
+//! if it is cropped.
 
 mod clip;
+pub mod crop;
 pub mod document;
 pub mod editor;
 mod frame;
@@ -24,6 +27,7 @@ pub mod render;
 pub mod text;
 mod typing;
 
+pub use crop::Crop;
 pub use document::{Color, Document, Ends, Head, Look, Object, Shape, Style};
 pub use editor::{Change, Editor, Handle, Hover, Tool};
 pub use freehand::Freehand;

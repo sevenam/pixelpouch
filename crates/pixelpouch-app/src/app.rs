@@ -2246,7 +2246,7 @@ impl PixelPouchApp {
                 self.share(share, items, Instant::now());
             }
             Command::CopyText(id) => {
-                let notice = match reader.recognized_text(id).map(|t| t.map(|t| t.text())) {
+                let notice = match reader.visible_text(id) {
                     Ok(Some(text)) if !text.is_empty() => match self.clipboard.copy_text(text) {
                         Ok(()) => Notice::new("Copied the text.", false),
                         Err(e) => Notice::new(format!("Could not copy: {e}"), true),

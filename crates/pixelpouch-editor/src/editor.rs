@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use pixelpouch_core::settings::AnnotationLooks;
 
 use crate::clip;
+use crate::crop::{self, Crop, Grip};
 use crate::document::{BLOCKS, Color, Document, Ends, Head, Look, Object, Shape, Style};
 use crate::freehand::Freehand;
 use crate::geometry::{Point, Rect};
@@ -47,6 +48,9 @@ pub enum Tool {
     Pixelate,
     /// Place text and type it, or change some that is there.
     Text,
+    /// Choose the part of the screenshot to show. It is put away once that is
+    /// done. Only for [`Editor::choose`].
+    Crop,
 }
 
 /// A change to how objects look.
@@ -181,6 +185,14 @@ enum Gesture {
     SelectText,
     /// Drawing the topmost object.
     Draw { start: Point },
+    /// Changing the frame of the crop, or drawing a new one if it isn't held
+    /// by anything.
+    Crop {
+        start: Point,
+        grip: Option<Grip>,
+        before: Rect,
+        moved: bool,
+    },
 }
 
 /// How new objects look.
@@ -260,7 +272,9 @@ pub struct Editor {
     gesture: Option<Gesture>,
     /// The text being typed, which is all that is selected then.
     typing: Option<Typing>,
-    /// Of the screenshot.
+    /// The frame of the crop being chosen, while that is the tool.
+    cropping: Option<Rect>,
+    /// Of the screenshot, all of it.
     area: Rect,
     /// How far the pointer moves at least to drag something.
     slop: f32,
@@ -430,6 +444,7 @@ impl Editor {
             history: History::new(state),
             gesture: None,
             typing: None,
+            cropping: None,
             area: Rect::from_corners(Point::default(), size),
             slop: 0.0,
         }
@@ -461,11 +476,57 @@ impl Editor {
         self.whole
     }
 
+    /// The part of the screenshot that isn't cut off.
+    fn kept(&self) -> Rect {
+        self.crop().map_or(self.area, Crop::rect)
+    }
+
+    /// How the screenshot is cropped, if it is.
+    #[must_use]
+    pub fn crop(&self) -> Option<Crop> {
+        let Crop { width, height, .. } = Crop::from_rect(&self.area);
+        self.document.crop?.on(width, height)
+    }
+
+    /// The part of the screenshot to show: all of it while the crop is being
+    /// chosen.
+    #[must_use]
+    pub fn shown(&self) -> Rect {
+        self.cropping.map_or_else(|| self.kept(), |_| self.area)
+    }
+
+    /// The frame of the crop being chosen, if that is what is being done.
+    #[must_use]
+    pub fn cropping(&self) -> Option<Rect> {
+        self.cropping
+    }
+
+    /// Whether that frame is all of the screenshot.
+    #[must_use]
+    pub fn is_uncropped(&self) -> bool {
+        self.cropping == Some(self.area)
+    }
+
+    /// Makes the frame of the crop being chosen as large as the screenshot.
+    pub fn uncrop(&mut self) {
+        self.pointer_up();
+        self.cropping = self.cropping.map(|_| self.area);
+    }
+
+    /// Whether that frame was changed since cropping began.
+    fn is_crop_changed(&self) -> bool {
+        self.cropping.is_some_and(|frame| frame != self.kept())
+    }
+
     /// Chooses a tool. One that draws lets go of the selection, so that the
     /// looks shown and changed are those of what it draws.
     pub fn choose(&mut self, tool: Tool) {
+        if tool == Tool::Crop && self.cropping.is_some() {
+            return;
+        }
         self.finish();
         self.tool = tool;
+        self.cropping = (tool == Tool::Crop).then(|| self.kept());
         if tool != Tool::Select {
             self.selected.clear();
         }
@@ -522,18 +583,21 @@ impl Editor {
 
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.history.can_undo()
+        self.is_crop_changed() || self.history.can_undo()
     }
 
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.history.can_redo()
+        !self.is_crop_changed() && self.history.can_redo()
     }
 
-    /// Takes back the last change, or the drag under way.
+    /// Takes back the last change, or the drag under way, or what was done to
+    /// the crop being chosen.
     pub fn undo(&mut self) {
         if self.is_busy() {
             self.cancel();
+        } else if self.is_crop_changed() {
+            self.cropping = Some(self.kept());
         } else {
             self.travel(true);
         }
@@ -541,7 +605,7 @@ impl Editor {
 
     /// Makes the change again that was undone last.
     pub fn redo(&mut self) {
-        if !self.is_busy() {
+        if !self.is_busy() && !self.is_crop_changed() {
             self.travel(false);
         }
     }
@@ -554,6 +618,7 @@ impl Editor {
         let Some(state) = self.history.travel(back) else {
             return;
         };
+        let is_cropping = self.cropping.take().is_some();
         self.document = state.document;
         self.selected = state.selected;
         self.typing = state.typing;
@@ -565,6 +630,7 @@ impl Editor {
             // The looks shown are still those of what the tool draws.
             self.selected.clear();
         }
+        self.cropping = is_cropping.then(|| self.kept());
         self.record(Kind::Single);
     }
 
@@ -620,7 +686,7 @@ impl Editor {
             text,
         } = self.new;
         let shape = match self.tool {
-            Tool::Select => return None,
+            Tool::Select | Tool::Crop => return None,
             Tool::Arrow => Shape::Arrow {
                 from: p,
                 to: p,
@@ -650,10 +716,13 @@ impl Editor {
         Some(Object::new(shape, style))
     }
 
-    /// The handles to show: those of the selected object, if it is one and
-    /// not being typed.
+    /// The handles to show: those of the crop being chosen, or of the selected
+    /// object, if it is one and not being typed.
     #[must_use]
     pub fn handles(&self) -> Vec<(Handle, Point)> {
+        if let Some(frame) = &self.cropping {
+            return around(frame);
+        }
         self.only_selected()
             .filter(|_| self.typing.is_none())
             .map(|i| handles(&self.document.objects[i]))
@@ -693,6 +762,10 @@ impl Editor {
     }
 
     fn object_at(&self, p: Point, reach: f32) -> Option<usize> {
+        // What was cut off can't be seen, so it isn't there to be clicked.
+        if self.crop().is_some() && !self.kept().expand(reach).contains(p) {
+            return None;
+        }
         // An object right under the pointer goes before one next to it.
         [0.0, reach].into_iter().find_map(|reach| {
             self.document
@@ -711,9 +784,22 @@ impl Editor {
             .map(|(handle, _)| handle)
     }
 
+    /// What pressing at `p` takes hold of the crop's `frame` by. There is no
+    /// use in moving one that is all of the screenshot.
+    fn crop_grip(&self, frame: &Rect, p: Point, reach: f32) -> Option<Grip> {
+        crop::grip_at(frame, p, reach).filter(|g| *g != (0, 0) || *frame != self.area)
+    }
+
     /// What pressing at `p` would take hold of.
     #[must_use]
     pub fn hover(&self, p: Point, reach: f32) -> Hover {
+        if let Some(frame) = &self.cropping {
+            return match self.crop_grip(frame, p, reach) {
+                Some((0, 0)) => Hover::Object,
+                Some((h, v)) => Hover::Handle(Handle::Side(h, v)),
+                None => Hover::Nothing,
+            };
+        }
         let on_text = self.typed().is_some_and(|(_, t)| t.frame().contains(p));
         if on_text {
             Hover::Text
@@ -738,6 +824,15 @@ impl Editor {
     pub fn pointer_down(&mut self, p: Point, add: bool, reach: f32, slop: f32) {
         self.pointer_up();
         self.slop = slop;
+        if let Some(before) = self.cropping {
+            self.gesture = Some(Gesture::Crop {
+                start: p,
+                grip: self.crop_grip(&before, p, reach),
+                before,
+                moved: false,
+            });
+            return;
+        }
         if let Some((typing, text)) = self.typed_mut() {
             if text.frame().contains(p) {
                 typing.point(text, p, add);
@@ -780,10 +875,11 @@ impl Editor {
             return;
         }
         let Defaults { style, text, .. } = self.new;
+        let area = self.kept();
         // Broken at the edge of the screenshot, but not right away.
         let least = text.size * TEXT_ROOM;
-        let edge = self.area.max.x - text.padding();
-        let x = p.x.min(edge - least).max(0.0).round();
+        let edge = area.max.x - text.padding();
+        let x = p.x.min(edge - least).max(area.min.x).round();
         let wrap = (edge - x).max(least).round();
         let mut text = Text::new(Point::new(x, 0.0), "", text, Some(wrap));
         // The cursor is where the click was.
@@ -825,8 +921,9 @@ impl Editor {
         self.record(Kind::Single);
     }
 
-    /// Starts typing at the end of the selected object, if it is a text.
-    pub fn edit_selected(&mut self) {
+    /// Crops to the frame, if that is being chosen; else starts typing at the
+    /// end of the selected object, if it is a text (Enter).
+    pub fn confirm(&mut self) {
         self.finish();
         if let Some(index) = self.only_selected()
             && let Shape::Text(text) = &self.document.objects[index].shape
@@ -941,7 +1038,8 @@ impl Editor {
     }
 
     /// Ends what is being done: a drag as if the pointer came up, and
-    /// typing. Text with nothing in it is removed.
+    /// typing. Text with nothing in it is removed. A crop being chosen is
+    /// made, and that tool put away.
     pub fn finish(&mut self) {
         self.pointer_up();
         let blank = self
@@ -952,6 +1050,14 @@ impl Editor {
         {
             self.document.objects.remove(typing.index);
             self.selected.clear();
+        }
+        if let Some(frame) = self.cropping {
+            if self.is_crop_changed() {
+                let crop = (frame != self.area).then(|| Crop::from_rect(&frame));
+                self.document.crop = crop;
+            }
+            self.cropping = None;
+            self.tool = Tool::Select;
         }
         self.record(Kind::Single);
     }
@@ -1009,6 +1115,8 @@ impl Editor {
             }
             return;
         }
+        let kept = self.kept();
+        let is_cropped = self.crop().is_some();
         let objects = &mut self.document.objects;
         match &mut self.gesture {
             None | Some(Gesture::SelectText) => {}
@@ -1020,7 +1128,7 @@ impl Editor {
             }) => {
                 *moved |= start.distance(p) > self.slop;
                 if *moved {
-                    let by = keep_visible((p - *start).round(), before, &self.area);
+                    let by = keep_visible((p - *start).round(), before, &kept);
                     for (i, object) in before {
                         objects[*i].clone_from(object);
                         objects[*i].translate(by);
@@ -1044,8 +1152,29 @@ impl Editor {
                 *now = p;
                 let area = Rect::from_corners(*start, p);
                 self.selected.clone_from(before);
-                let inside = objects.iter().enumerate().filter(|(_, o)| o.meets(&area));
+                // Not what was cut off.
+                let area = if is_cropped {
+                    area.intersection(&kept)
+                } else {
+                    Some(area)
+                };
+                let objects = objects.iter().enumerate();
+                let inside = objects.filter(|(_, o)| area.is_some_and(|area| o.meets(&area)));
                 self.selected.extend(inside.map(|(i, _)| i));
+            }
+            Some(Gesture::Crop {
+                start,
+                grip,
+                before,
+                moved,
+            }) => {
+                *moved |= start.distance(p) > self.slop;
+                if *moved {
+                    self.cropping = Some(match grip {
+                        Some(grip) => crop::drag(before, *grip, p - *start, &self.area),
+                        None => crop::draw(*start, p, &self.area),
+                    });
+                }
             }
             Some(Gesture::Draw { start }) => {
                 if let Some(object) = objects.last_mut() {
@@ -1072,6 +1201,7 @@ impl Editor {
                 ..
             }) => self.selected = BTreeSet::from([clicked]),
             Some(Gesture::Draw { .. }) => {
+                let kept = self.kept();
                 // Only a click draws nothing, except for a dot by hand. That
                 // has to be on the screenshot, or it couldn't be found again.
                 let keep = self
@@ -1079,7 +1209,7 @@ impl Editor {
                     .objects
                     .last()
                     .is_some_and(|o| match &o.shape {
-                        Shape::Freehand(_) => o.meets(&self.area),
+                        Shape::Freehand(_) => o.meets(&kept),
                         _ => length(o) > self.slop,
                     });
                 if !keep {
@@ -1093,7 +1223,7 @@ impl Editor {
     }
 
     /// Steps back from what is being done (Esc): the drag under way, else
-    /// typing, the drawing tool, or the selection. `false` if there was nothing.
+    /// typing, the crop being chosen, the drawing tool, or the selection. `false` if there was nothing.
     pub fn cancel(&mut self) -> bool {
         let objects = &mut self.document.objects;
         match self.gesture.take() {
@@ -1109,7 +1239,9 @@ impl Editor {
                 self.selected.clear();
             }
             Some(Gesture::SelectText) => {}
+            Some(Gesture::Crop { before, .. }) => self.cropping = Some(before),
             None if self.is_typing() => self.finish(),
+            None if self.cropping.take().is_some() => self.tool = Tool::Select,
             None if self.tool != Tool::Select => self.tool = Tool::Select,
             None if self.whole || self.has_selection() => self.selected.clear(),
             None => return false,
@@ -1118,13 +1250,19 @@ impl Editor {
         true
     }
 
-    /// Selects the screenshot as a whole, and all objects on it.
+    /// Selects the screenshot as a whole, and all objects that can be seen on
+    /// it. While the crop is chosen, that becomes the whole screenshot.
     pub fn select_all(&mut self) {
+        if self.cropping.is_some() {
+            return self.uncrop();
+        }
         self.finish();
+        let kept = self.crop().map(Crop::rect);
+        let is_kept = |o: &Object| kept.is_none_or(|kept| o.may_draw_in(&kept));
         self.tool = Tool::Select;
         let objects = self.document.objects.iter().enumerate();
         self.selected = objects
-            .filter(|(_, o)| o.shape != Shape::Unknown)
+            .filter(|(_, o)| o.shape != Shape::Unknown && is_kept(o))
             .map(|(i, _)| i)
             .collect();
         self.record(Kind::Single);
@@ -1148,7 +1286,7 @@ impl Editor {
         self.finish();
         let mut copies: Vec<(usize, Object)> = self.selection().cloned().enumerate().collect();
         let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
-        let by = keep_visible(offset, &copies, &self.area);
+        let by = keep_visible(offset, &copies, &self.kept());
         shift(&mut copies, by);
         self.add(copies);
     }
@@ -1179,13 +1317,13 @@ impl Editor {
         };
         self.finish();
         let mut new_ones: Vec<(usize, Object)> = copied.objects.into_iter().enumerate().collect();
-        let by = bring_inside(&new_ones, &self.area);
+        let by = bring_inside(&new_ones, &self.kept());
         shift(&mut new_ones, by);
         // As JSON, since that rounds, and the copies were.
         let there: Vec<_> = self.objects().iter().map(Object::to_json).collect();
         while new_ones.iter().any(|(_, c)| there.contains(&c.to_json())) {
             let offset = Point::new(DUPLICATE_OFFSET, DUPLICATE_OFFSET);
-            let by = keep_visible(offset, &new_ones, &self.area);
+            let by = keep_visible(offset, &new_ones, &self.kept());
             if by == Point::default() {
                 break;
             }
@@ -1204,15 +1342,20 @@ impl Editor {
         self.record(Kind::Single);
     }
 
-    /// Moves the selected objects by this many pixels.
+    /// Moves the selected objects by this many pixels, or the frame of the crop
+    /// being chosen.
     pub fn nudge(&mut self, x: f32, y: f32) {
+        if let Some(frame) = &self.cropping {
+            self.cropping = Some(crop::drag(frame, (0, 0), Point::new(x, y), &self.area));
+            return;
+        }
         self.finish();
         let before: Vec<(usize, Object)> = self
             .selected
             .iter()
             .map(|&i| (i, self.document.objects[i].clone()))
             .collect();
-        let by = keep_visible(Point::new(x, y), &before, &self.area);
+        let by = keep_visible(Point::new(x, y), &before, &self.kept());
         for (i, _) in before {
             self.document.objects[i].translate(by);
         }
@@ -1302,17 +1445,17 @@ fn bring_inside(objects: &[(usize, Object)], area: &Rect) -> Point {
     let Some(bounds) = bounds.reduce(|a, b| a.union(&b)) else {
         return Point::default();
     };
-    let along = |min: f32, middle: f32, max: f32, size: f32| {
-        if (0.0..=size).contains(&middle) {
+    let along = |min: f32, middle: f32, max: f32, from: f32, to: f32| {
+        if (from..=to).contains(&middle) {
             0.0
         } else {
-            (size - max).min(0.0).max(-min).round()
+            (to - max).min(0.0).max(from - min).round()
         }
     };
     let middle = bounds.center();
     Point::new(
-        along(bounds.min.x, middle.x, bounds.max.x, area.max.x),
-        along(bounds.min.y, middle.y, bounds.max.y, area.max.y),
+        along(bounds.min.x, middle.x, bounds.max.x, area.min.x, area.max.x),
+        along(bounds.min.y, middle.y, bounds.max.y, area.min.y, area.max.y),
     )
 }
 
@@ -1322,15 +1465,15 @@ fn keep_visible(by: Point, objects: &[(usize, Object)], area: &Rect) -> Point {
     let Some(bounds) = bounds.reduce(|a, b| a.union(&b)) else {
         return by;
     };
-    let limit = |by: f32, min: f32, max: f32, size: f32| {
+    let limit = |by: f32, min: f32, max: f32, from: f32, to: f32| {
         // Zero is always allowed, wherever they are now.
-        let least = (KEEP_VISIBLE - max).ceil().min(0.0);
-        let most = (size - KEEP_VISIBLE - min).floor().max(0.0);
+        let least = (from + KEEP_VISIBLE - max).ceil().min(0.0);
+        let most = (to - KEEP_VISIBLE - min).floor().max(0.0);
         by.clamp(least, most)
     };
     Point::new(
-        limit(by.x, bounds.min.x, bounds.max.x, area.max.x),
-        limit(by.y, bounds.min.y, bounds.max.y, area.max.y),
+        limit(by.x, bounds.min.x, bounds.max.x, area.min.x, area.max.x),
+        limit(by.y, bounds.min.y, bounds.max.y, area.min.y, area.max.y),
     )
 }
 
@@ -1404,6 +1547,103 @@ mod tests {
         click(&mut e, p(100.0, 100.0), false);
         assert_eq!(e.objects().len(), 1);
         assert!(!e.has_selection() && e.tool == Tool::Box);
+    }
+
+    fn crop(e: &mut Editor, from: Point, to: Point) {
+        e.choose(Tool::Crop);
+        // From a corner, or this would move the frame there is.
+        e.uncrop();
+        drag(e, from, to, false);
+        e.confirm();
+    }
+
+    #[test]
+    fn a_crop_is_chosen_changed_and_undone() {
+        let mut e = three();
+        let whole = Rect::from_corners(p(0.0, 0.0), p(800.0, 600.0));
+        e.choose(Tool::Crop);
+        assert_eq!(e.cropping(), Some(whole));
+        assert!(e.is_uncropped() && !e.has_selection());
+        // Inside, it draws a frame; nothing is cropped before it is confirmed.
+        drag(&mut e, p(90.0, 90.0), p(250.4, 300.0), false);
+        let first = Rect::from_corners(p(90.0, 90.0), p(250.0, 300.0));
+        assert_eq!(e.cropping(), Some(first));
+        assert_eq!((e.crop(), e.shown()), (None, whole));
+        e.confirm();
+        assert_eq!((e.crop().map(Crop::rect), e.shown()), (Some(first), first));
+        assert_eq!((e.tool, e.cropping()), (Tool::Select, None));
+
+        // Again, it starts with that, and can be made larger.
+        e.choose(Tool::Crop);
+        assert_eq!((e.cropping(), e.shown()), (Some(first), whole));
+        assert_eq!(
+            e.hover(p(250.0, 200.0), REACH),
+            Hover::Handle(Handle::Side(1, 0))
+        );
+        drag(&mut e, p(250.0, 200.0), p(350.0, 200.0), false);
+        drag(&mut e, p(150.0, 150.0), p(140.0, 160.0), false);
+        e.nudge(1.0, 0.0);
+        let second = Rect::from_corners(p(81.0, 100.0), p(341.0, 310.0));
+        assert_eq!(e.cropping(), Some(second));
+        e.choose(Tool::Arrow);
+        assert_eq!((e.shown(), e.tool), (second, Tool::Arrow));
+
+        e.undo();
+        assert_eq!(e.shown(), first);
+        e.undo();
+        assert_eq!(e.shown(), whole);
+        e.redo();
+        assert_eq!(e.shown(), first);
+
+        // Cancelled, or taken back before it was made.
+        e.choose(Tool::Crop);
+        e.uncrop();
+        assert!(e.cancel());
+        assert_eq!((e.shown(), e.tool), (first, Tool::Select));
+        e.choose(Tool::Crop);
+        e.uncrop();
+        e.undo();
+        assert_eq!((e.cropping(), e.tool), (Some(first), Tool::Crop));
+        // Then what was done before.
+        e.undo();
+        assert_eq!((e.cropping(), e.document().crop), (Some(whole), None));
+        e.redo();
+        e.uncrop();
+        e.confirm();
+        assert_eq!((e.document().crop, e.shown()), (None, whole));
+        assert_eq!(e.objects().len(), 3);
+    }
+
+    #[test]
+    fn what_was_cut_off_is_left_alone() {
+        let mut e = three();
+        // Only the first box is in it, and all stay where they are.
+        let before = e.objects().to_vec();
+        crop(&mut e, p(90.0, 90.0), p(250.0, 300.0));
+        assert_eq!(e.objects(), before);
+        click(&mut e, p(300.0, 150.0), false);
+        assert!(!e.has_selection());
+        drag(&mut e, p(95.0, 95.0), p(700.0, 500.0), false);
+        assert_eq!(selected(&e), [1]);
+        e.select_all();
+        assert_eq!(selected(&e), [1]);
+        // It can't be moved out of sight.
+        e.nudge(999.0, -999.0);
+        assert_eq!(rect(&e.objects()[1]).min, p(244.0, -4.0));
+    }
+
+    #[test]
+    fn a_crop_larger_than_the_screenshot_is_no_crop() {
+        let mut document = Document::default();
+        document.crop = Some(Crop {
+            x: 0,
+            y: 0,
+            width: 900,
+            height: 900,
+        });
+        let e = Editor::new(document.clone(), 800, 600);
+        assert_eq!((e.crop(), e.document()), (None, &document));
+        assert_eq!(e.shown().max, p(800.0, 600.0));
     }
 
     #[test]
@@ -1679,7 +1919,7 @@ mod tests {
         e.select_all();
         e.nudge(1.0, 0.0);
         let copied = e.copy().expect("a selection");
-        e.edit_selected();
+        e.confirm();
         e.paste(&copied);
         assert_eq!(e.document().text().as_deref(), Some("one one "));
         let mut boxes = three();
@@ -2045,7 +2285,7 @@ mod tests {
         e.insert("nice");
         assert_eq!(text(&e, 0).as_str(), "nice morning");
         e.finish();
-        e.edit_selected();
+        e.confirm();
         e.insert("!");
         e.choose(Tool::Text);
         click(&mut e, at, false);
@@ -2319,7 +2559,7 @@ mod tests {
         typed(&mut e, p(500.0, 500.0), "word");
         e.finish();
         e.send_to_back();
-        e.edit_selected();
+        e.confirm();
         e.select_all_text();
         e.erase(Step::Previous);
         e.finish();

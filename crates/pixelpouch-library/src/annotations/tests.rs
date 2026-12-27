@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use image::{Rgba, RgbaImage};
 use pixelpouch_core::settings::ImageFormat;
-use pixelpouch_editor::{Lettering, Look, Object, Point, Rect, Shape, Style, Text};
+use pixelpouch_editor::{Crop, Lettering, Look, Object, Point, Rect, Shape, Style, Text};
 
 use super::*;
 use crate::thumbs::{ThumbRequest, read_image, render_source};
-use crate::{CaptureMode, NewCapture, Search, Task, ViewQuery};
+use crate::{CaptureMode, NewCapture, RecognizedText, Search, Task, ViewQuery};
 
 fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(1_790_000_000_250 + secs * 1000)
@@ -164,4 +164,62 @@ fn what_cannot_be_read_is_not_overwritten() {
         fs::read_to_string(sidecar::path_for(&file)).expect("read"),
         "{ broken"
     );
+}
+
+#[test]
+fn a_crop_hides_the_rest_but_keeps_it() {
+    let (dir, mut lib, shot) = library();
+    let file = lib.file_path(&shot);
+    let original = fs::read(&file).expect("read");
+    let word = |text: &str, left| (text.to_owned(), left, 5, 10, 10).into();
+    let text = RecognizedText {
+        lines: vec![vec![word("secret", 0), word("invoice", 40)]],
+    };
+    lib.set_recognized_text(shot.id, &text).expect("text");
+    let find = |lib: &Library, text: &str| {
+        let query = ViewQuery {
+            search: Search::parse(text),
+            ..ViewQuery::default()
+        };
+        lib.order(&query).expect("search").ids.len()
+    };
+    assert_eq!((find(&lib, "secret"), find(&lib, "invoice")), (1, 1));
+
+    // Without any annotations.
+    let mut cropped = Document::default();
+    cropped.crop = Some(Crop {
+        x: 30,
+        y: 0,
+        width: 30,
+        height: 25,
+    });
+    let saved = lib
+        .save_annotations(shot.id, &cropped, at(5))
+        .expect("save");
+    assert_eq!(saved.edited_at, Some(at(5)));
+    let thumbs = lib.thumbs();
+    let request = ThumbRequest::new(&dir.path().join("lib"), &saved);
+    let thumb = thumbs.get_or_create(&request).expect("thumb");
+    assert_eq!(thumb.dimensions(), (30, 25));
+    assert_eq!(render_source(&file).expect("copy").dimensions(), (30, 25));
+    assert_eq!(fs::read(&file).expect("read"), original);
+    assert_eq!((saved.width, saved.height), (60, 40));
+    let visible = |lib: &Library| lib.visible_text(shot.id).expect("text");
+    assert_eq!((find(&lib, "secret"), find(&lib, "invoice")), (0, 1));
+    assert_eq!(visible(&lib).as_deref(), Some("invoice"));
+
+    // Also if the text is read, or read again, later on.
+    lib.set_recognized_text(shot.id, &text).expect("text");
+    assert_eq!((find(&lib, "secret"), find(&lib, "invoice")), (0, 1));
+    drop(lib);
+    let mut lib = Library::open(dir.path().join("lib")).expect("reopen");
+    assert_eq!(read(&file).expect("read"), cropped);
+
+    let saved = lib
+        .save_annotations(shot.id, &Document::default(), at(9))
+        .expect("reset");
+    assert_eq!(saved.edited_at, None);
+    assert_eq!(render_source(&file).expect("copy").dimensions(), (60, 40));
+    assert_eq!((find(&lib, "secret"), find(&lib, "invoice")), (1, 1));
+    assert_eq!(visible(&lib).as_deref(), Some("secret invoice"));
 }

@@ -43,6 +43,25 @@ pub struct RecognizedText {
 }
 
 impl RecognizedText {
+    /// The words of which the middle is in this part of the image. They keep
+    /// their places.
+    #[must_use]
+    pub fn within(mut self, left: u32, top: u32, width: u32, height: u32) -> Self {
+        let is_in = |at: u32, size: u32, from: u32, length: u32| {
+            // Doubled, so that it is a whole number.
+            let middle = 2 * u64::from(at) + u64::from(size);
+            let from = u64::from(from);
+            (2 * from..2 * (from + u64::from(length))).contains(&middle)
+        };
+        for line in &mut self.lines {
+            line.retain(|w| {
+                is_in(w.left, w.width, left, width) && is_in(w.top, w.height, top, height)
+            });
+        }
+        self.lines.retain(|l| !l.is_empty());
+        self
+    }
+
     /// The text alone, one line of it per line; empty if there is none.
     #[must_use]
     pub fn text(&self) -> String {
@@ -93,6 +112,21 @@ mod tests {
         };
         assert_eq!(text.text(), "Total: 42\nPaid");
         assert_eq!(RecognizedText::default().text(), "");
+    }
+
+    #[test]
+    fn a_part_has_the_words_that_are_mostly_in_it() {
+        let word = |text: &str, left, top| (text.to_owned(), left, top, 40, 10).into();
+        let text = RecognizedText {
+            lines: vec![
+                vec![word("above", 0, 0)],
+                vec![word("a", 0, 50), word("b", 50, 50), word("c", 100, 50)],
+            ],
+        };
+        // Half of "a" is left of it, and a little of "c" right of it.
+        assert_eq!(text.clone().within(20, 40, 110, 30).text(), "a b c");
+        assert_eq!(text.clone().within(21, 40, 99, 30).text(), "b");
+        assert_eq!(text.within(500, 500, 9, 9), RecognizedText::default());
     }
 
     #[test]

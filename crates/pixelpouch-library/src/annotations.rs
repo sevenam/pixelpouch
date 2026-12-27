@@ -1,5 +1,5 @@
-//! Annotations of screenshots (#19): kept as objects in the sidecar, next
-//! to the original, which is never changed. The index only knows when they
+//! Annotations of screenshots (#19) and how they are cropped (#114): kept in
+//! the sidecar, next to the original, which is never changed. The index only knows when they
 //! were last edited, and the text in them, for searching.
 
 use std::path::Path;
@@ -64,9 +64,15 @@ impl Library {
         let after = tx
             .query_row(&get, [id], screenshot_from_row)
             .map_err(db_err)?;
+        let file = crate::layout::absolute(&self.root, &before.path);
+        // Those there were may be broken; then it isn't known what is found.
+        if read(&file).map_or(true, |old| old.crop != document.crop) {
+            let crop = document.crop;
+            let crop = crop.and_then(|c| c.on(before.width, before.height));
+            Self::crop_text(&tx, id, crop)?;
+        }
         // The sidecar is the only place they are in, so nothing is saved
         // unless this works.
-        let file = crate::layout::absolute(&self.root, &before.path);
         sidecar::update(&file, |s| {
             s.annotations = (*document != Document::default()).then(|| document.to_json());
             s.annotation_text = text;

@@ -5,6 +5,7 @@
 use std::ops::Range;
 
 use eframe::egui;
+use pixelpouch_editor::Crop;
 use pixelpouch_library::search::Field;
 use pixelpouch_library::{Kind, Library, Screenshot, Search};
 
@@ -92,16 +93,19 @@ pub struct DetailsPanel {
 
 impl DetailsPanel {
     /// Reads the details again, as the text in the screenshot was read just
-    /// now.
-    pub fn text_read(&mut self) {
+    /// now, or cropped.
+    pub fn text_changed(&mut self) {
         self.known = None;
     }
 
     /// Draws the panel at the right of `ui`. What `search` matches is marked.
+    /// `crop` is how the screenshot is cropped, if it is.
+    #[allow(clippy::too_many_arguments)] // all are only passed on
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         s: &Screenshot,
+        crop: Option<Crop>,
         library: &Library,
         labels: &Labels,
         search: &Search,
@@ -120,7 +124,7 @@ impl DetailsPanel {
             .default_size(240.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .show(ui, |ui| details(ui, s, labels, known, entry, note))
+                    .show(ui, |ui| details(ui, s, crop, labels, known, entry, note))
                     .inner
             })
             .inner
@@ -136,10 +140,9 @@ impl Details {
             .remove(&s.id)
             .unwrap_or_default();
         let text = library
-            .recognized_text(s.id)
+            .visible_text(s.id)
             .inspect_err(|e| tracing::warn!(error = %e, "could not read the text"))
-            .unwrap_or_default()
-            .map(|t| t.text());
+            .unwrap_or_default();
         Self {
             of: (s.id, labels.generation),
             search: search.clone(),
@@ -182,6 +185,7 @@ pub fn star_button(ui: &mut egui::Ui, favourite: bool) -> egui::Response {
 fn details(
     ui: &mut egui::Ui,
     s: &Screenshot,
+    crop: Option<Crop>,
     labels: &Labels,
     known: &Details,
     entry: &mut TagEntry,
@@ -207,7 +211,7 @@ fn details(
             let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".to_owned());
             marked_row(ui, "App", &or_none(&s.source_app), &matches.app);
             marked_row(ui, "Window", &or_none(&s.window_title), &matches.title);
-            row(ui, "Size", &format!("{} × {} px", s.width, s.height));
+            row(ui, "Size", &format_size(s, crop));
             row(ui, "File size", &format_bytes(s.file_size));
             row(
                 ui,
@@ -314,6 +318,19 @@ pub fn no_text(read: bool) -> &'static str {
         "No text was found in this screenshot."
     } else {
         "The text in this screenshot hasn't been read yet."
+    }
+}
+
+/// The size of a screenshot as it is shown, and that of the file if it is
+/// cropped.
+fn format_size(s: &Screenshot, crop: Option<Crop>) -> String {
+    let (width, height) = (s.width, s.height);
+    match crop {
+        Some(c) => format!(
+            "{} × {} px, cropped from {width} × {height} px",
+            c.width, c.height
+        ),
+        None => format!("{width} × {height} px"),
     }
 }
 
