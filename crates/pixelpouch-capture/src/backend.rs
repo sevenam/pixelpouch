@@ -2,8 +2,10 @@
 
 use image::{RgbaImage, imageops};
 
+use crate::cursor;
 use crate::geometry::{MonitorId, MonitorInfo, Rect, Size, WindowId, WindowInfo};
 use pixelpouch_core::{Error, Result};
+use pixelpouch_cursor::Cursor;
 
 /// Options shared by all capture calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,16 +64,17 @@ pub trait CaptureBackend {
         false
     }
 
-    /// Captures `region` of `monitor` at the monitor's native resolution.
+    /// The mouse cursor, or `None` while it is hidden.
+    fn cursor(&self) -> Result<Option<Cursor>> {
+        Err(Error::Unsupported("reading the mouse cursor"))
+    }
+
+    /// Captures `region` of `monitor` at the monitor's native resolution,
+    /// without the mouse cursor.
     ///
     /// `region` is in desktop units relative to the monitor's top-left
     /// corner and lies entirely within the monitor.
-    fn capture_monitor_region(
-        &self,
-        monitor: &MonitorInfo,
-        region: Rect,
-        options: &CaptureOptions,
-    ) -> Result<RgbaImage>;
+    fn capture_monitor_region(&self, monitor: &MonitorInfo, region: Rect) -> Result<RgbaImage>;
 
     /// Captures a whole monitor at its native resolution.
     fn capture_monitor(&self, id: MonitorId, options: &CaptureOptions) -> Result<Capture> {
@@ -81,7 +84,11 @@ pub trait CaptureBackend {
             .find(|m| m.id == id)
             .ok_or(Error::MonitorNotFound(id.0))?;
         let local = Rect::new(0, 0, monitor.bounds.width, monitor.bounds.height);
-        let image = self.capture_monitor_region(monitor, local, options)?;
+        let cursor = cursor::wanted(self, *options);
+        let mut image = self.capture_monitor_region(monitor, local)?;
+        if let Some(cursor) = cursor {
+            cursor::draw(&cursor, &mut image, monitor.bounds);
+        }
         Ok(Capture {
             image,
             bounds: monitor.bounds,
@@ -98,9 +105,14 @@ pub trait CaptureBackend {
     /// on Windows and X11), pixels are copied exactly.
     fn capture_rect(&self, rect: Rect, options: &CaptureOptions) -> Result<Capture> {
         let monitors = self.monitors()?;
-        compose(&monitors, rect, |m, local| {
-            self.capture_monitor_region(m, local, options)
-        })
+        let cursor = cursor::wanted(self, *options);
+        let mut capture = compose(&monitors, rect, |m, local| {
+            self.capture_monitor_region(m, local)
+        })?;
+        if let Some(cursor) = cursor {
+            cursor::draw(&cursor, &mut capture.image, rect);
+        }
+        Ok(capture)
     }
 }
 
@@ -238,12 +250,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn capture_monitor_region(
-            &self,
-            monitor: &MonitorInfo,
-            region: Rect,
-            _options: &CaptureOptions,
-        ) -> Result<RgbaImage> {
+        fn capture_monitor_region(&self, monitor: &MonitorInfo, region: Rect) -> Result<RgbaImage> {
             let local_full = Rect::new(0, 0, monitor.bounds.width, monitor.bounds.height);
             assert_eq!(
                 local_full.intersection(&region),

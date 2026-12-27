@@ -18,10 +18,6 @@ pub enum Target {
     Window(Option<String>),
 }
 
-const OPTIONS: CaptureOptions = CaptureOptions {
-    include_cursor: false,
-};
-
 pub fn monitors() -> anyhow::Result<Vec<MonitorInfo>> {
     if DisplayServer::current().is_wayland() {
         return Ok(portal::monitors());
@@ -99,12 +95,12 @@ pub fn find_window(windows: Vec<WindowInfo>, wanted: &str) -> anyhow::Result<Win
     Ok(window)
 }
 
-fn capture_window(wanted: Option<&str>) -> anyhow::Result<Capture> {
+fn capture_window(wanted: Option<&str>, options: CaptureOptions) -> anyhow::Result<Capture> {
     let id = match wanted {
         Some(wanted) => find_window(windows()?, wanted)?.id,
         None => active_window()?.context("no window is active")?,
     };
-    Ok(window::capture_window(&default_backend(), id, &OPTIONS)?)
+    Ok(window::capture_window(&default_backend(), id, &options)?)
 }
 
 /// Fails if the screen may not be captured. Has macOS ask the user, which it
@@ -122,9 +118,17 @@ pub fn check_permission() -> anyhow::Result<()> {
     )
 }
 
-pub fn capture(target: &Target) -> anyhow::Result<Capture> {
+/// Fails if the mouse cursor is asked for where it can't be captured.
+pub fn check_cursor(wanted: Option<bool>) -> anyhow::Result<()> {
+    if wanted == Some(true) && DisplayServer::current().is_wayland() {
+        bail!("on Wayland, the mouse cursor can't be captured; leave out --cursor");
+    }
+    Ok(())
+}
+
+pub fn capture(target: &Target, options: CaptureOptions) -> anyhow::Result<Capture> {
     if let Target::Window(wanted) = target {
-        return capture_window(wanted.as_deref());
+        return capture_window(wanted.as_deref(), options);
     }
     if DisplayServer::current().is_wayland() {
         return Ok(capture_portal(target)?);
@@ -132,12 +136,12 @@ pub fn capture(target: &Target) -> anyhow::Result<Capture> {
     let backend = default_backend();
     let capture = match target {
         Target::Desktop => {
-            let frozen = FrozenDesktop::capture(&backend, &OPTIONS)?;
+            let frozen = FrozenDesktop::capture(&backend, &options)?;
             let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
             frozen.crop(geometry::virtual_desktop(&monitors))
         }
-        Target::Monitor(monitor) => backend.capture_monitor(monitor.id, &OPTIONS),
-        Target::Area(rect) => backend.capture_rect(*rect, &OPTIONS),
+        Target::Monitor(monitor) => backend.capture_monitor(monitor.id, &options),
+        Target::Area(rect) => backend.capture_rect(*rect, &options),
         Target::Window(_) => unreachable!("handled above"),
     };
     Ok(capture?)

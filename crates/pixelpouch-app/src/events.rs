@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use eframe::egui;
-use pixelpouch_core::selection::{Answer, Select};
+use pixelpouch_core::selection::{self, Answer};
 
 use crate::app::{CaptureKind, Section};
 use crate::library_location::MoveNews;
@@ -97,7 +97,7 @@ impl Caller {
 pub enum Event {
     Request(Request),
     /// Have the user select something for another program.
-    Select(Select, Caller),
+    Select(selection::Request, Caller),
     /// The program with this [`Caller::id`] no longer waits.
     CallerGone(u64),
     /// A global hotkey with this id was pressed.

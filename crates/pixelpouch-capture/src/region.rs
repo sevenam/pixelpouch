@@ -8,6 +8,7 @@
 use image::{RgbaImage, imageops};
 
 use crate::backend::{Capture, CaptureBackend, CaptureOptions, compose, output_size};
+use crate::cursor;
 use crate::geometry::{MonitorInfo, Point, Rect, Size, virtual_desktop};
 use pixelpouch_core::{Error, Result};
 
@@ -38,13 +39,14 @@ impl FrozenDesktop {
         if infos.is_empty() {
             return Err(Error::Capture("no monitors found".to_owned()));
         }
+        let cursor = cursor::wanted(backend, *options);
         let images: Vec<Result<RgbaImage>> = std::thread::scope(|s| {
             let handles: Vec<_> = infos
                 .iter()
                 .map(|m| {
                     s.spawn(move || {
                         let local = Rect::new(0, 0, m.bounds.width, m.bounds.height);
-                        backend.capture_monitor_region(m, local, options)
+                        backend.capture_monitor_region(m, local)
                     })
                 })
                 .collect();
@@ -59,7 +61,13 @@ impl FrozenDesktop {
         let monitors = infos
             .into_iter()
             .zip(images)
-            .map(|(info, image)| image.map(|image| FrozenMonitor { info, image }))
+            .map(|(info, image)| {
+                let mut image = image?;
+                if let Some(cursor) = &cursor {
+                    cursor::draw(cursor, &mut image, info.bounds);
+                }
+                Ok(FrozenMonitor { info, image })
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self::from_monitors(monitors))
     }
@@ -592,12 +600,7 @@ mod tests {
         fn windows(&self) -> Result<Vec<WindowInfo>> {
             Ok(Vec::new())
         }
-        fn capture_monitor_region(
-            &self,
-            monitor: &MonitorInfo,
-            region: Rect,
-            _options: &CaptureOptions,
-        ) -> Result<RgbaImage> {
+        fn capture_monitor_region(&self, monitor: &MonitorInfo, region: Rect) -> Result<RgbaImage> {
             let m = self
                 .0
                 .iter()

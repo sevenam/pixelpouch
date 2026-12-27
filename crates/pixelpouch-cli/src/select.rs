@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 
 use pixelpouch_capture::{Capture, CapturedWindow, Rect, RgbaImage};
 use pixelpouch_core::instance;
-use pixelpouch_core::selection::{self, Answer, START_FLAG, Select};
+use pixelpouch_core::selection::{self, Answer, Request, START_FLAG};
 
 use crate::programs;
 
@@ -35,8 +35,8 @@ pub fn start_app() -> anyhow::Result<()> {
 
 /// Has the user select something, and gives that and when the screen was as
 /// it shows; `None` if they cancel.
-pub fn select(what: Select) -> anyhow::Result<Option<(Capture, SystemTime)>> {
-    let selected = match selection::select(&instance::socket_name()?, what)? {
+pub fn select(request: Request) -> anyhow::Result<Option<(Capture, SystemTime)>> {
+    let selected = match selection::select(&instance::socket_name()?, request)? {
         Answer::Captured(selected) => selected,
         Answer::Cancelled => return Ok(None),
         Answer::Failed(e) => bail!(e),

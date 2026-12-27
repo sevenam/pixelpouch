@@ -17,6 +17,7 @@
 //! Coordinates are explained in [`geometry`].
 
 pub mod backend;
+mod cursor;
 pub mod geometry;
 pub mod permission;
 pub mod portal;

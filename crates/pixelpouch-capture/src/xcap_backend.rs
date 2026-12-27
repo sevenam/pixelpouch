@@ -4,7 +4,7 @@
 use image::RgbaImage;
 use pixelpouch_core::{Error, Result};
 
-use crate::backend::{CaptureBackend, CaptureOptions};
+use crate::backend::CaptureBackend;
 use crate::geometry::{MonitorId, MonitorInfo, Rect, Size, WindowId, WindowInfo};
 
 /// Capture backend using `xcap`.
@@ -154,6 +154,10 @@ impl CaptureBackend for XcapBackend {
             .transpose()
     }
 
+    fn cursor(&self) -> Result<Option<pixelpouch_cursor::Cursor>> {
+        pixelpouch_cursor::current().map_err(|e| Error::Capture(e.to_string()))
+    }
+
     /// On macOS it is, with the rounded corners cut out. The Dock can also
     /// cover a window there without being in [`Self::windows`].
     fn window_content_is_exact(&self) -> bool {
@@ -194,15 +198,7 @@ impl CaptureBackend for XcapBackend {
             .map_err(capture_err)
     }
 
-    fn capture_monitor_region(
-        &self,
-        monitor: &MonitorInfo,
-        region: Rect,
-        options: &CaptureOptions,
-    ) -> Result<RgbaImage> {
-        if options.include_cursor {
-            return Err(Error::Unsupported("cursor capture"));
-        }
+    fn capture_monitor_region(&self, monitor: &MonitorInfo, region: Rect) -> Result<RgbaImage> {
         // macOS would leave out every window instead of failing.
         if !crate::permission::granted() {
             return Err(Error::ScreenAccess);

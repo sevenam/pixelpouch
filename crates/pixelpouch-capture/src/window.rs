@@ -9,6 +9,7 @@
 use image::{RgbaImage, imageops};
 
 use crate::backend::{Capture, CaptureBackend, CaptureOptions, CapturedWindow};
+use crate::cursor;
 use crate::geometry::{
     MonitorInfo, Point, Rect, WindowId, WindowInfo, monitor_at, virtual_desktop,
 };
@@ -170,11 +171,18 @@ pub fn capture_window(
         return Err(Error::Capture("the window is not on the screen".to_owned()));
     };
     let mut capture = match &target.window {
-        Some(w) if covered || backend.window_content_is_exact() => Capture {
-            image: cut(backend.capture_window_alone(w)?, w.bounds, target.rect),
-            bounds: target.rect,
-            window: None,
-        },
+        Some(w) if covered || backend.window_content_is_exact() => {
+            let cursor = cursor::wanted(backend, *options);
+            let mut image = cut(backend.capture_window_alone(w)?, w.bounds, target.rect);
+            if let Some(cursor) = cursor {
+                cursor::draw(&cursor, &mut image, target.rect);
+            }
+            Capture {
+                image,
+                bounds: target.rect,
+                window: None,
+            }
+        }
         _ => backend.capture_rect(target.rect, options)?,
     };
     finish(&mut capture, &target);
@@ -503,7 +511,6 @@ mod tests {
             &self,
             _monitor: &MonitorInfo,
             region: Rect,
-            _options: &CaptureOptions,
         ) -> Result<RgbaImage> {
             Ok(RgbaImage::from_pixel(
                 region.width,

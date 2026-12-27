@@ -78,6 +78,7 @@ pub enum Command {
 
 /// What applies to every capture.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // they are flags
 pub struct Options {
     /// Write to this file instead of the library, or to stdout with `-`. An
     /// existing file is replaced
@@ -90,6 +91,12 @@ pub struct Options {
     /// Wait this many seconds first
     #[arg(short, long, value_name = "SECONDS", default_value = "0", value_parser = seconds, hide_default_value = true)]
     pub delay: Duration,
+    /// Include the mouse cursor [default: as in PixelPouch's settings]
+    #[arg(long, overrides_with = "no_cursor")]
+    cursor: bool,
+    /// Leave out the mouse cursor
+    #[arg(long, overrides_with = "cursor")]
+    no_cursor: bool,
     /// Also copy it to the clipboard
     #[arg(short, long)]
     pub clipboard: bool,
@@ -99,6 +106,15 @@ pub struct Options {
 }
 
 impl Options {
+    /// Whether the mouse cursor is to be in the picture, if that was said.
+    pub fn include_cursor(&self) -> Option<bool> {
+        match (self.cursor, self.no_cursor) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
+
     /// Whether the image itself goes to stdout.
     pub fn to_stdout(&self) -> bool {
         self.output.as_ref().is_some_and(|p| p.as_os_str() == "-")
@@ -190,6 +206,22 @@ mod tests {
     fn a_window_is_named_or_selected() {
         assert!(Cli::try_parse_from(["", "window", "--select"]).is_ok());
         assert!(Cli::try_parse_from(["", "window", "--select", "-w", "x"]).is_err());
+    }
+
+    #[test]
+    fn the_last_word_on_the_cursor_counts() {
+        let cursor = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["", "full"], args].concat()).expect("parse");
+            let Command::Full { options, .. } = cli.command else {
+                panic!("not full");
+            };
+            options.include_cursor()
+        };
+        assert_eq!(cursor(&[]), None);
+        assert_eq!(cursor(&["--cursor"]), Some(true));
+        assert_eq!(cursor(&["--no-cursor"]), Some(false));
+        assert_eq!(cursor(&["--cursor", "--no-cursor"]), Some(false));
+        assert_eq!(cursor(&["--no-cursor", "--cursor"]), Some(true));
     }
 
     #[test]
