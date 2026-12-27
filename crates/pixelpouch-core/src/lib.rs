@@ -141,6 +141,18 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// What went wrong, without the names of files, for the log.
+    #[must_use]
+    pub fn without_names(&self) -> String {
+        match self {
+            Self::BadFolder(_) => "a file or folder can't be used".into(),
+            Self::Trash(_) => "could not move to the trash".into(),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Convenience result alias using [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

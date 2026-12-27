@@ -34,5 +34,6 @@ fi
 "$exe" & pid=$!
 sleep 15
 kill -0 "$pid"
+grep " starting " "$HOME/Library/Application Support/$APP_NAME/logs/$APP_BIN.log"
 "$exe" --quit
 wait "$pid"

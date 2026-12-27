@@ -71,6 +71,8 @@ Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$env:TEMP\shot.png")) 'it takes a s
 $app = Start-Process $exe -PassThru
 Start-Sleep 15
 Assert (-not $app.HasExited) 'it starts and keeps running'
+$log = "$env:LOCALAPPDATA\$name\data\logs\$bin.log"
+Assert ((Test-Path $log) -and (Select-String ' starting ' $log -Quiet)) 'it writes a log'
 
 # As an upgrade does: another product code, over the running app. The app is
 # started from the login item afterwards, which must survive that.

@@ -107,8 +107,8 @@ build_appimage() {
   done
   fill_in "$ROOT/packaging/linux/AppRun.in" >"$work/AppRun"
   chmod 755 "$work/AppRun"
-  # The tools are AppImages too; this way they don't need FUSE. The binary
-  # was stripped by Cargo already.
+  # The tools are AppImages too; this way they don't need FUSE. Cargo
+  # stripped the binary already, except for what the log of a crash needs.
   APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 ARCH=$arch \
     LDAI_RUNTIME_FILE=$work/runtime \
     LDAI_OUTPUT=$DIST/$APP_NAME-$VERSION-linux-$arch.AppImage \

@@ -15,8 +15,8 @@ try_out() {
   echo "Trying $1"
   [[ $("$@" --version) == "$APP_NAME $VERSION" ]]
   # shellcheck disable=SC2016
-  timeout 120 env HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_RUNTIME_DIR="$home" \
-    APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a dbus-run-session -- bash -c '
+  timeout 120 env HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" \
+    XDG_RUNTIME_DIR="$home" APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a dbus-run-session -- bash -c '
       "$@" & app=$!
       for _ in {1..60}; do
         [[ -S $XDG_RUNTIME_DIR/'"${APP_NAME,,}"'/instance.sock ]] && break
@@ -27,6 +27,7 @@ try_out() {
       "$@" --quit
       wait $app
     ' bash "$@"
+  grep " starting " "$home/data/${APP_NAME,,}/logs/$APP_BIN.log"
 }
 
 # Has the terminal program "$1" say its version, take a screenshot and copy it.
@@ -48,8 +49,10 @@ try_cli() {
 desktop-file-validate "$ROOT/target/packaging/deb/usr/share/applications/$APP_ID.desktop"
 dpkg-deb --info "$deb"
 dpkg-deb --contents "$deb"
-# No changelog or manual page; and not made with the usual Debian tools.
-lintian --fail-on error --suppress-tags no-changelog,embedded-library "$deb"
+# No changelog or manual page; not made with the usual Debian tools; and the
+# names of functions are left in, for the backtrace of a crash in the log.
+lintian --fail-on error \
+  --suppress-tags no-changelog,embedded-library,unstripped-binary-or-object "$deb"
 
 sudo apt-get install -y --no-install-recommends "$deb"
 try_out "$APP_BIN"

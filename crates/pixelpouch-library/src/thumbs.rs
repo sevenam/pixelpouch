@@ -246,7 +246,8 @@ pub fn render_source(path: &Path) -> Result<RgbaImage> {
     match crate::annotations::read(path) {
         Ok(document) => pixelpouch_editor::render::flatten(&mut image, &document.objects),
         Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "showing it without annotations");
+            tracing::warn!(error = %e, "showing a screenshot without annotations");
+            tracing::debug!(path = %path.display(), "shown without annotations");
         }
     }
     Ok(image)

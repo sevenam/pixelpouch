@@ -18,6 +18,18 @@ To check a download, compare it with `SHA256SUMS.txt` in the release (`sha256sum
 
 PixelPouch asks GitHub once a day whether there is a newer version and then shows a link to it at the top of the window. It sends nothing about you or your screenshots, and can be turned off under **Settings › About**.
 
+## When something goes wrong
+
+PixelPouch keeps a log of what it did, also of crashes. **Settings › About › Open log folder** shows it:
+
+- **Windows:** `%LOCALAPPDATA%\PixelPouch\data\logs`
+- **macOS:** `~/Library/Application Support/PixelPouch/logs`
+- **Linux:** `~/.local/share/pixelpouch/logs`
+
+`pixelpouch.log` is the newest file. There are at most three, of up to 1 MB each. When you [report a problem](https://github.com/sevenam/pixelpouch/issues), adding it helps. Nothing is sent by itself, and the log has no window titles, text from screenshots or names of image files, but it does have the paths of your library and settings folders, which can contain your user name.
+
+A crash inside a graphics driver or another part of the system isn't in the log itself; it then ends without the line `ended`.
+
 ## Workspace layout
 
 | Crate | Purpose |
@@ -239,7 +251,7 @@ Pushing a version tag builds the installers and publishes them; see [packaging/R
 - Libraries return typed errors via `thiserror` (`pixelpouch_core::Error`); the binary uses `anyhow`.
 - User settings are TOML in the platform config directory (`%APPDATA%\PixelPouch\config\settings.toml`, `~/Library/Application Support/PixelPouch/settings.toml`, `~/.config/pixelpouch/settings.toml`). A corrupt file is moved to `settings.toml.bak` and defaults are used.
 - The library keeps its index and a thumbnail cache in `.pixelpouch/` inside the library folder. Thumbnails (`.pixelpouch/thumbs/`) are made on capture and on demand; deleting that folder is safe, they are made again as needed.
-- Logging uses `tracing`; set `RUST_LOG` (e.g. `RUST_LOG=debug`) to change verbosity.
+- Logging uses `tracing`, to stderr and to [a file](#when-something-goes-wrong); set `RUST_LOG` (e.g. `RUST_LOG=debug`) to change verbosity of both. Never log window titles, text or names of image files above the debug level. At that level the log does have them.
 - Rendering uses wgpu with DX12 on Windows (for fast startup). Set `WGPU_BACKEND` (e.g. `vulkan`, `gl`) to override.
 
 ## License

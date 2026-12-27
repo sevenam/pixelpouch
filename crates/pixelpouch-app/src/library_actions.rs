@@ -1,9 +1,7 @@
 //! What can be done to screenshots in the library, from the grid's context
 //! menu, the editor or the keyboard.
 
-#[cfg(not(target_os = "macos"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use pixelpouch_library::{Kind, Rgb, Screenshot};
@@ -174,13 +172,25 @@ fn reveal_label() -> &'static str {
 /// Shows `files` in the system file manager, selected where it can do that.
 /// Runs in the background; failures are only logged.
 pub fn reveal(files: Vec<PathBuf>) {
-    if files.is_empty() {
-        return;
+    if !files.is_empty() {
+        in_background(move || reveal_blocking(&files));
     }
+}
+
+/// Opens `folder` in the system file manager, and makes it if it isn't there.
+/// Runs in the background; failures are only logged.
+pub fn open_folder(folder: PathBuf) {
+    in_background(move || {
+        std::fs::create_dir_all(&folder)?;
+        open_blocking(&folder)
+    });
+}
+
+fn in_background(show: impl FnOnce() -> std::io::Result<()> + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("reveal".into())
         .spawn(move || {
-            if let Err(e) = reveal_blocking(&files) {
+            if let Err(e) = show() {
                 tracing::warn!(error = %e, "could not open the file manager");
             }
         });
@@ -200,7 +210,8 @@ fn run(command: &mut std::process::Command) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
-            "{command:?} failed: {status}"
+            "{} failed: {status}",
+            command.get_program().display()
         )))
     }
 }
@@ -208,6 +219,25 @@ fn run(command: &mut std::process::Command) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 fn reveal_blocking(files: &[PathBuf]) -> std::io::Result<()> {
     run(std::process::Command::new("open").arg("-R").args(files))
+}
+
+#[cfg(target_os = "macos")]
+fn open_blocking(folder: &Path) -> std::io::Result<()> {
+    run(std::process::Command::new("open").arg(folder))
+}
+
+#[cfg(windows)]
+fn open_blocking(folder: &Path) -> std::io::Result<()> {
+    // Its exit code is 1 even when it worked, so it isn't checked.
+    std::process::Command::new("explorer")
+        .arg(folder)
+        .status()?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn open_blocking(folder: &Path) -> std::io::Result<()> {
+    run(std::process::Command::new("xdg-open").arg(folder))
 }
 
 #[cfg(windows)]
@@ -253,8 +283,7 @@ fn reveal_blocking(files: &[PathBuf]) -> std::io::Result<()> {
         .arg("string:"));
     if let Err(e) = shown {
         tracing::debug!(error = %e, "no FileManager1; opening the folder");
-        let folder = files[0].parent().unwrap_or(Path::new("/"));
-        run(std::process::Command::new("xdg-open").arg(folder))?;
+        open_blocking(files[0].parent().unwrap_or(Path::new("/")))?;
     }
     Ok(())
 }

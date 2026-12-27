@@ -158,7 +158,8 @@ pub(crate) fn walk(root: &Path, skip: Option<&Path>, task: &Task<'_>) -> Result<
         for entry in entries {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                tracing::warn!(?name, "skipping a file whose name isn't Unicode");
+                tracing::warn!("skipping a file whose name isn't Unicode");
+                tracing::debug!(?name, "skipped");
                 continue;
             };
             if name.starts_with(['.', '$']) {
@@ -256,7 +257,10 @@ fn describe(path: &str, modified: Option<i64>, probe: &Probe, sidecar: Option<&S
 
 fn read_sidecar(file: &Path) -> Option<Sidecar> {
     sidecar::read(file)
-        .inspect_err(|e| tracing::warn!(error = %e, file = %file.display(), "bad sidecar"))
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, "bad sidecar");
+            tracing::debug!(file = %file.display(), "bad sidecar");
+        })
         .ok()
         .flatten()
 }
@@ -300,7 +304,7 @@ fn rename(conn: &Connection, root: &Path, old: &Known, new: &Found) -> Result<()
         && !sidecar::path_for(&to).exists()
         && let Err(e) = std::fs::rename(&from, sidecar::path_for(&to))
     {
-        tracing::warn!(error = %e, path = new.path, "could not move a sidecar");
+        tracing::warn!(error = %e, id = old.id, "could not move a sidecar");
     }
     conn.prepare_cached(
         "UPDATE screenshots SET path = ?2, name = ?3, modified_at = ?4, in_sidecar = 0 \
@@ -417,7 +421,8 @@ impl Library {
                 }
                 Err(e) => {
                     // Perhaps still being copied; the next rescan tries again.
-                    tracing::info!(error = %e, path = file.path, "could not read an image");
+                    tracing::info!(error = %e, "could not read an image");
+                    tracing::debug!(path = file.path, "could not read an image");
                     report.unreadable.push(file.path.clone());
                 }
             }
@@ -449,7 +454,8 @@ impl Library {
         let probe = match probe(&layout::absolute(&self.root, &file.path)) {
             Ok((p, _)) => p,
             Err(e) => {
-                tracing::info!(error = %e, path = file.path, "could not read an image");
+                tracing::info!(error = %e, "could not read an image");
+                tracing::debug!(path = file.path, "could not read an image");
                 report.unreadable.push(file.path.clone());
                 return Ok(());
             }
@@ -568,7 +574,8 @@ impl Library {
             match probe(&layout::absolute(&self.root, &file.path)) {
                 Ok((p, _)) => found.push((file, p)),
                 Err(e) => {
-                    tracing::warn!(error = %e, path = file.path, "could not read an image");
+                    tracing::warn!(error = %e, "could not read an image");
+                    tracing::debug!(path = file.path, "could not read an image");
                     report.unreadable.push(file.path);
                 }
             }
@@ -649,7 +656,8 @@ impl Library {
                     return Err(e.into());
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, path = file.path, "could not import an image");
+                    tracing::warn!(error = %e.without_names(), "could not import an image");
+                    tracing::debug!(path = file.path, "could not import an image");
                     report.failed.push(file.path.clone());
                 }
             }

@@ -588,7 +588,8 @@ impl LibraryState {
 
     /// Reports a failed change to the library.
     fn failed(&mut self, what: &str, e: &pixelpouch_library::Error) {
-        tracing::warn!(error = %e, "{what}");
+        tracing::warn!(error = %e.without_names(), "{what}");
+        tracing::debug!(error = %e, "in full");
         self.notice = Some(Notice::new(format!("{what}: {e}"), true));
     }
 }
@@ -1151,7 +1152,7 @@ impl PixelPouchApp {
             return;
         };
         if !editor.follow(reader) {
-            tracing::info!(path = editor.screenshot().path, "what was edited is gone");
+            tracing::info!(id = editor.screenshot().id, "what was edited is gone");
             self.editor = None;
         }
     }
@@ -1822,9 +1823,10 @@ impl PixelPouchApp {
             tracing::info!(
                 bounds = ?capture.bounds,
                 size = ?capture.image.dimensions(),
-                window = ?capture.window,
+                of_window = capture.window.is_some(),
                 "captured"
             );
+            tracing::debug!(window = ?capture.window, "captured from");
             let options = &self.settings.capture;
             let mut copy_failed = false;
             if options.copy_to_clipboard {
@@ -2397,7 +2399,8 @@ impl PixelPouchApp {
                 Notice::new(format!("Saved {} in {folder}.", screenshots(count)), false)
             }
             Done::Failed(error) => {
-                tracing::warn!(error, "could not share");
+                tracing::warn!("could not share");
+                tracing::debug!(error, "in full");
                 Notice::new(error, true)
             }
         });
@@ -2418,7 +2421,8 @@ impl PixelPouchApp {
             return;
         };
         if let Err(e) = share::drag(frame, &item) {
-            tracing::warn!(error = %e, "could not drag");
+            tracing::warn!("could not drag");
+            tracing::debug!(error = %e, "in full");
             self.library.notice = Some(Notice::new(format!("Could not drag it: {e}"), true));
         }
         // The system took over the mouse, so egui never hears of this.

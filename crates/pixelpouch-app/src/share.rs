@@ -325,7 +325,10 @@ fn save(items: &[Item], target: &Target) -> Result<PathBuf, String> {
             return Err("that is the screenshot itself; pick another name".into());
         }
         let bytes = encode(item.render()?.into_owned(), format)?;
-        write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        write(&path, &bytes).map_err(|e| {
+            tracing::warn!(error = %e, "could not write a copy");
+            format!("{}: {e}", path.display())
+        })?;
         first.get_or_insert(path);
     }
     first.ok_or_else(|| "there is nothing to save".into())

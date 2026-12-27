@@ -130,12 +130,20 @@ pub fn path_for(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// What is wrong with a JSON file. `serde_json` may quote what is in it, such
+/// as a window title, which doesn't belong in the log.
+pub(crate) fn json_error(e: &serde_json::Error) -> io::Error {
+    let (line, column) = (e.line(), e.column());
+    let text = format!("not the expected JSON at line {line} column {column}");
+    io::Error::new(io::ErrorKind::InvalidData, text)
+}
+
 /// Reads the sidecar of `file`; `None` if it has none.
 pub fn read(file: &Path) -> io::Result<Option<Sidecar>> {
     match std::fs::read(path_for(file)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            .map_err(|e| json_error(&e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
