@@ -199,6 +199,11 @@ fn layers(object: &Object) -> Vec<Layer> {
         }
         Shape::Pixelate { rect, block } => vec![Layer::Pixelate(*rect, *block)],
         Shape::Text(text) => text_layers(text, color),
+        Shape::Freehand(line) => line
+            .outline(width)
+            .map(|path| Layer::Fill(path, FillRule::Winding, color))
+            .into_iter()
+            .collect(),
         Shape::Unknown => Vec::new(),
     }
 }
@@ -556,6 +561,7 @@ mod tests {
 
     use super::*;
     use crate::document::Look;
+    use crate::freehand::Freehand;
     use crate::text::Lettering;
 
     const RED: Rgba<u8> = Rgba([0xe5, 0x34, 0x3d, 0xff]);
@@ -586,15 +592,20 @@ mod tests {
     /// Black arrows on white, half see-through.
     fn drawn(from: (f32, f32), to: (f32, f32), ends: Ends) -> RgbaImage {
         let mut object = arrow(from, to);
+        if let Shape::Arrow { ends: e, .. } = &mut object.shape {
+            *e = ends;
+        }
+        drawn_black(object)
+    }
+
+    /// An object on white, black and half see-through.
+    fn drawn_black(mut object: Object) -> RgbaImage {
         object.style.color = Color {
             r: 0,
             g: 0,
             b: 0,
             a: 0x80,
         };
-        if let Shape::Arrow { ends: e, .. } = &mut object.shape {
-            *e = ends;
-        }
         let mut image = RgbaImage::from_pixel(200, 200, Rgba([255; 4]));
         flatten(&mut image, &[object.clone()]);
         // Nothing is drawn outside of what is redrawn when it changes.
@@ -619,6 +630,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn freehand(points: &str, width: f32) -> Object {
+        let line = Freehand::from_text(points, 1e4).expect("points");
+        Object::new(Shape::Freehand(line), style(width))
+    }
+
+    #[test]
+    fn freehand_lines_are_evenly_see_through() {
+        // Across itself both ways, back on itself, and turning on the spot.
+        for points in [
+            "20,20 180,180 180,20 20,180",
+            "20,100 180,100 100,100 100,20 100,180 60,60",
+            "100,100 103,101 101,104 99,101 102,99 100,103",
+            "50,50 60,55",
+            "100,100",
+        ] {
+            for width in [3.0, 12.0, 40.0] {
+                let image = drawn_black(freehand(points, width));
+                let darkest = image.pixels().map(|p| p.0[0]).min();
+                assert_eq!(darkest, Some(127), "{points} at width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dot_is_round() {
+        let image = drawn_black(freehand("100,100", 20.0));
+        let at = |x, y| image.get_pixel(x, y).0[0] < 255;
+        assert!(at(100, 91) && at(91, 100) && at(108, 100) && at(100, 108));
+        assert!(!at(92, 92) && !at(107, 107) && !at(100, 88));
     }
 
     #[test]
@@ -713,6 +755,9 @@ mod tests {
                 vec![ellipse, b.clone(), hidden(100.0, 20.0)],
                 vec![filled.clone(), hidden(107.0, 20.0), b.clone()],
                 vec![hidden(107.0, 33.0), filled, b],
+                vec![freehand("10,10 500,30 250,600 900,640", 9.0)],
+                vec![freehand("10,10 500,30 250,600 900,640 990,300", 9.0)],
+                vec![freehand("700,600", 40.0)],
                 vec![],
             ]
         };

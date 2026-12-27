@@ -10,6 +10,7 @@ use pixelpouch_core::settings::AnnotationLooks;
 
 use crate::clip;
 use crate::document::{BLOCKS, Color, Document, Ends, Head, Look, Object, Shape, Style};
+use crate::freehand::Freehand;
 use crate::geometry::{Point, Rect};
 use crate::history::{History, Kind, State};
 use crate::text::{Lettering, SIZES, Text};
@@ -37,6 +38,9 @@ pub enum Tool {
     /// Draw a box, from corner to corner.
     Box,
     Ellipse,
+    /// Draw by hand. What was drawn isn't selected, as its handles would be
+    /// in the way of the next line.
+    Freehand,
     /// Draw a see-through area without a line around it.
     Highlight,
     /// Draw an area that hides what is in it.
@@ -77,7 +81,9 @@ pub enum Change {
 pub fn main_color(object: &Object) -> Option<Color> {
     match &object.shape {
         Shape::Box { look, .. } if !look.outline => look.fill,
-        Shape::Arrow { .. } | Shape::Box { .. } | Shape::Text(_) => Some(object.style.color),
+        Shape::Arrow { .. } | Shape::Box { .. } | Shape::Text(_) | Shape::Freehand(_) => {
+            Some(object.style.color)
+        }
         Shape::Pixelate { .. } | Shape::Unknown => None,
     }
 }
@@ -265,15 +271,15 @@ pub struct Editor {
 pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
     match &object.shape {
         Shape::Arrow { from, to, .. } => vec![(Handle::From, *from), (Handle::To, *to)],
-        Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => {
-            let c = rect.center();
-            let x = [(-1, rect.min.x), (0, c.x), (1, rect.max.x)];
-            let y = [(-1, rect.min.y), (0, c.y), (1, rect.max.y)];
-            y.iter()
-                .flat_map(|(v, y)| x.iter().map(move |(h, x)| (*h, *v, Point::new(*x, *y))))
-                .filter(|(h, v, _)| (*h, *v) != (0, 0))
-                .map(|(h, v, p)| (Handle::Side(h, v), p))
-                .collect()
+        Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => around(rect),
+        Shape::Freehand(line) => {
+            let frame = line.frame();
+            // There is nothing to stretch about a dot.
+            if frame.min == frame.max {
+                Vec::new()
+            } else {
+                around(&frame)
+            }
         }
         Shape::Text(text) => {
             let frame = text.frame();
@@ -286,6 +292,43 @@ pub fn handles(object: &Object) -> Vec<(Handle, Point)> {
         }
         Shape::Unknown => Vec::new(),
     }
+}
+
+/// Handles at the corners of `rect` and in the middle of its sides.
+fn around(rect: &Rect) -> Vec<(Handle, Point)> {
+    let c = rect.center();
+    let x = [(-1, rect.min.x), (0, c.x), (1, rect.max.x)];
+    let y = [(-1, rect.min.y), (0, c.y), (1, rect.max.y)];
+    y.iter()
+        .flat_map(|(v, y)| x.iter().map(move |(h, x)| (*h, *v, Point::new(*x, *y))))
+        .filter(|(h, v, _)| (*h, *v) != (0, 0))
+        .map(|(h, v, p)| (Handle::Side(h, v), p))
+        .collect()
+}
+
+/// Stretches a line by a handle that moved by `by`, about the opposite one.
+/// With `snap`, a corner keeps its proportions.
+fn stretch(line: &mut Freehand, (h, v): (i8, i8), by: Point, snap: bool) {
+    let Rect { min, max } = line.frame();
+    // How much larger it gets along one direction, and what stays there.
+    // Dragged past the opposite side it turns over, but never becomes so
+    // flat that it couldn't be stretched again.
+    let along = |side: i8, min: f32, max: f32, by: f32| {
+        let size = max - min;
+        if side == 0 || size <= 0.0 {
+            return (1.0, min);
+        }
+        let new = size + by * f32::from(side);
+        let new = new.abs().max(1.0).copysign(new);
+        (new / size, if side < 0 { max } else { min })
+    };
+    let (mut across, stays_x) = along(h, min.x, max.x, by.x);
+    let (mut down, stays_y) = along(v, min.y, max.y, by.y);
+    if snap && h != 0 && v != 0 {
+        let most = across.abs().max(down.abs());
+        (across, down) = (most.copysign(across), most.copysign(down));
+    }
+    line.scale(Point::new(stays_x, stays_y), Point::new(across, down));
 }
 
 /// The whole pixel nearest to `p`, or with `snap` nearest to it of those in
@@ -323,6 +366,7 @@ fn box_corner(anchor: Point, p: Point, snap: bool) -> Point {
 
 /// Moves a handle of `object` by `by`. With `snap`, an arrow keeps to steps
 /// of 45 degrees, and a box dragged by a corner becomes square.
+/// A line drawn by hand is stretched, and keeps its proportions with `snap`.
 /// Text changes its size, or where its lines are broken.
 fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
     match (&mut object.shape, handle) {
@@ -357,6 +401,7 @@ fn resize(object: &mut Object, handle: Handle, by: Point, snap: bool) {
             let before = text.clone();
             text.resize(&before, h, v, by);
         }
+        (Shape::Freehand(line), Handle::Side(h, v)) => stretch(line, (h, v), by, snap),
         _ => {}
     }
 }
@@ -590,6 +635,7 @@ impl Editor {
                     ..look
                 },
             },
+            Tool::Freehand => Shape::Freehand(Freehand::new(p)),
             Tool::Highlight => Shape::Box {
                 rect,
                 look: Look {
@@ -711,12 +757,21 @@ impl Editor {
         if self.tool == Tool::Text {
             return self.text_down(p, reach);
         }
-        let Some(object) = self.new_object(p.round()) else {
+        let start = if self.tool == Tool::Freehand {
+            p
+        } else {
+            p.round()
+        };
+        let Some(object) = self.new_object(start) else {
             return self.select_down(p, add, reach);
         };
         self.document.objects.push(object);
+        self.gesture = Some(Gesture::Draw { start });
+        if self.tool == Tool::Freehand {
+            self.selected.clear();
+            return;
+        }
         self.selected = BTreeSet::from([self.document.objects.len() - 1]);
-        self.gesture = Some(Gesture::Draw { start: p.round() });
     }
 
     /// Starts typing at `p`: in the text there, or new text.
@@ -999,6 +1054,7 @@ impl Editor {
                         Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => {
                             *rect = Rect::from_corners(*start, box_corner(*start, p, snap));
                         }
+                        Shape::Freehand(line) => line.draw_to(p, self.slop.max(1.0)),
                         Shape::Text(_) | Shape::Unknown => {}
                     }
                 }
@@ -1016,9 +1072,17 @@ impl Editor {
                 ..
             }) => self.selected = BTreeSet::from([clicked]),
             Some(Gesture::Draw { .. }) => {
-                let drawn = self.document.objects.last().map_or(0.0, length);
-                if drawn <= self.slop {
-                    // Only a click.
+                // Only a click draws nothing, except for a dot by hand. That
+                // has to be on the screenshot, or it couldn't be found again.
+                let keep = self
+                    .document
+                    .objects
+                    .last()
+                    .is_some_and(|o| match &o.shape {
+                        Shape::Freehand(_) => o.meets(&self.area),
+                        _ => length(o) > self.slop,
+                    });
+                if !keep {
                     self.document.objects.pop();
                     self.selected.clear();
                 }
@@ -1220,6 +1284,7 @@ fn length(object: &Object) -> f32 {
         Shape::Arrow { from, to, .. } => from.distance(*to),
         Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => rect.width().max(rect.height()),
         Shape::Text(text) => text.frame().width(),
+        Shape::Freehand(line) => line.frame().width().max(line.frame().height()),
         Shape::Unknown => 0.0,
     }
 }
@@ -1384,6 +1449,98 @@ mod tests {
         // Undoing what is typed goes on typing.
         e.undo();
         assert!(e.is_typing() && e.has_selection());
+    }
+
+    /// The places a line drawn by hand goes through.
+    fn points(e: &Editor, i: usize) -> Vec<Point> {
+        match &e.objects()[i].shape {
+            Shape::Freehand(line) => line.points().to_vec(),
+            other => panic!("not drawn by hand: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drawing_by_hand_follows_the_pointer() {
+        let mut e = editor();
+        e.choose(Tool::Freehand);
+        e.pointer_down(p(100.0, 100.0), false, REACH, SLOP);
+        for to in [p(120.0, 110.0), p(121.0, 110.0), p(140.0, 90.0)] {
+            e.pointer_move(to, false);
+        }
+        assert!(e.is_unfinished() && e.handles().is_empty());
+        e.pointer_up();
+        // The small step in between didn't stay.
+        let first = [p(100.0, 100.0), p(120.0, 110.0), p(140.0, 90.0)];
+        assert_eq!(points(&e, 0), first);
+        // The next one can start right where that has its handles.
+        assert!(!e.has_selection() && e.tool == Tool::Freehand);
+        drag(&mut e, p(140.0, 90.0), p(160.0, 150.0), false);
+        assert_eq!(e.objects().len(), 2);
+        assert_eq!(points(&e, 0), first);
+        // A click makes a dot, as on an i.
+        click(&mut e, p(200.0, 200.0), false);
+        assert_eq!(points(&e, 2), [p(200.0, 200.0)]);
+        // But not beside the screenshot.
+        click(&mut e, p(-50.0, 200.0), false);
+        assert_eq!(e.objects().len(), 3);
+        there_and_back(&mut e, 3);
+        // Esc takes back the line being drawn, then puts the pen away.
+        e.pointer_down(p(10.0, 10.0), false, REACH, SLOP);
+        e.pointer_move(p(90.0, 90.0), false);
+        e.cancel();
+        assert!(e.objects().len() == 3 && e.tool == Tool::Freehand);
+        e.cancel();
+        assert_eq!(e.tool, Tool::Select);
+    }
+
+    #[test]
+    fn what_was_drawn_by_hand_can_be_moved_and_stretched() {
+        let mut e = editor();
+        e.choose(Tool::Freehand);
+        e.pointer_down(p(100.0, 100.0), false, REACH, SLOP);
+        for to in [p(150.0, 100.0), p(200.0, 150.0)] {
+            e.pointer_move(to, false);
+        }
+        e.pointer_up();
+        e.choose(Tool::Select);
+        drag(&mut e, p(110.0, 100.0), p(120.0, 110.0), false);
+        assert_eq!(
+            points(&e, 0),
+            [p(110.0, 110.0), p(160.0, 110.0), p(210.0, 160.0)]
+        );
+        assert_eq!(e.handles().len(), 8);
+        // By a corner, then by a side past the opposite one.
+        drag(&mut e, p(210.0, 160.0), p(310.0, 135.0), false);
+        assert_eq!(
+            points(&e, 0),
+            [p(110.0, 110.0), p(210.0, 110.0), p(310.0, 135.0)]
+        );
+        drag(&mut e, p(310.0, 122.0), p(60.0, 122.0), false);
+        assert_eq!(
+            points(&e, 0),
+            [p(110.0, 110.0), p(85.0, 110.0), p(60.0, 135.0)]
+        );
+        // With Shift it keeps its proportions.
+        e.pointer_down(p(110.0, 135.0), false, REACH, SLOP);
+        e.pointer_move(p(160.0, 135.0), true);
+        e.pointer_up();
+        assert_eq!(
+            points(&e, 0),
+            [p(160.0, 110.0), p(110.0, 110.0), p(60.0, 160.0)]
+        );
+        // Pressed flat, it can still be stretched again.
+        drag(&mut e, p(160.0, 160.0), p(60.0, 110.0), false);
+        assert_eq!(
+            points(&e, 0),
+            [p(61.0, 110.0), p(60.5, 110.0), p(60.0, 111.0)]
+        );
+        // A dot can only be moved.
+        e.choose(Tool::Freehand);
+        click(&mut e, p(300.0, 300.0), false);
+        e.choose(Tool::Select);
+        drag(&mut e, p(300.0, 300.0), p(320.0, 300.0), false);
+        assert_eq!(points(&e, 1), [p(320.0, 300.0)]);
+        assert!(e.handles().is_empty());
     }
 
     #[test]

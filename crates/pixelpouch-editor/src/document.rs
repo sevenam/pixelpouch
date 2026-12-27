@@ -21,6 +21,9 @@
 //! `"color"`. It may have `"bold": true`, the colours `"outline"` and
 //! `"background"`, and `"wrap"`, the width that lines are broken at.
 //!
+//! A `freehand` line has a `"color"`, a `"width"` and `"points"`, the places
+//! it was drawn through, as in `"40,60 43.5,62"`.
+//!
 //! Objects are listed from the back to the front. What this build doesn't
 //! know, such as a type or a key from a newer one, is kept as it is. A
 //! change that older builds must not touch gets a new [`VERSION`]; they then
@@ -29,6 +32,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::frame::Frame;
+use crate::freehand::Freehand;
 use crate::geometry::{Point, Rect};
 use crate::render;
 use crate::text::{Lettering, Text};
@@ -195,6 +199,8 @@ pub enum Shape {
     },
     /// Of its [`Style`], only the colour counts.
     Text(Text),
+    /// A line drawn by hand.
+    Freehand(Freehand),
     /// Something from a newer build. It is kept, but not drawn, and can't
     /// be selected.
     Unknown,
@@ -230,6 +236,7 @@ impl Object {
             Shape::Box { rect, look } => Some(Frame::new(rect, self.style.width, look).outer.rect),
             Shape::Pixelate { rect, .. } => Some(*rect),
             Shape::Text(text) => Some(text.bounds()),
+            Shape::Freehand(line) => Some(line.frame().expand(self.style.width / 2.0)),
             Shape::Unknown => None,
         }
     }
@@ -245,6 +252,7 @@ impl Object {
                 .expand(render::arrow_reach(self.style.width, *ends))
                 .meets_segment(*from, *to),
             Shape::Text(text) => text.bounds().meets(&area),
+            Shape::Freehand(line) => line.may_meet(&area.expand(self.style.width / 2.0)),
             _ => self.meets(&area),
         }
     }
@@ -263,6 +271,7 @@ impl Object {
             }
             Shape::Pixelate { rect, .. } => rect.meets(area),
             Shape::Text(text) => text.frame().meets(area),
+            Shape::Freehand(line) => line.meets(&area.expand(self.style.width / 2.0)),
             Shape::Unknown => false,
         }
     }
@@ -284,6 +293,7 @@ impl Object {
             }
             Shape::Pixelate { rect, .. } => rect.expand(reach).contains(p),
             Shape::Text(text) => text.frame().expand(reach).contains(p),
+            Shape::Freehand(line) => line.is_near(p, self.style.width / 2.0 + reach),
             Shape::Unknown => false,
         }
     }
@@ -296,6 +306,7 @@ impl Object {
             }
             Shape::Box { rect, .. } | Shape::Pixelate { rect, .. } => *rect = rect.translate(by),
             Shape::Text(text) => text.translate(by),
+            Shape::Freehand(line) => line.translate(by),
             Shape::Unknown => {}
         }
     }
@@ -360,6 +371,10 @@ impl Object {
                     set("wrap", number(wrap));
                 }
                 return Value::Object(map);
+            }
+            Shape::Freehand(line) => {
+                set("type", json!("freehand"));
+                set("points", json!(line.to_text()));
             }
             Shape::Unknown => return Value::Object(map),
         }
@@ -454,6 +469,10 @@ fn parse(map: &Map<String, Value>) -> Option<(Shape, Style, &'static [&'static s
                 "wrap",
             ];
             return Some((shape, style, keys));
+        }
+        "freehand" => {
+            let line = Freehand::from_text(map.get("points")?.as_str()?, MAX_COORDINATE)?;
+            (Shape::Freehand(line), &["points"])
         }
         _ => return None,
     };
@@ -690,6 +709,28 @@ mod tests {
         assert_eq!(doc.to_json(), json);
         assert_eq!(doc.text().as_deref(), Some("Größe\nдва 三\nx"));
         assert_eq!(Document::default().text(), None);
+    }
+
+    #[test]
+    fn freehand_lines_are_saved() {
+        let line = |points: &str| json!({"type": "freehand", "points": points, "color": "#e5343d", "width": 4});
+        let json = json!({"version": 1, "objects": [
+            line("1,2 30.3,-4.7 100,0.1"),
+            line("5,6"),
+            line(""),
+            line("5,6 7"),
+            line("5,6 NaN,7"),
+            line("5,6 1e30,7"),
+        ]});
+        let doc = Document::from_json(json.clone()).expect("read");
+        let known = |o: &Object| matches!(o.shape, Shape::Freehand(_));
+        let known: Vec<bool> = doc.objects.iter().map(known).collect();
+        assert_eq!(known, [true, true, false, false, false, false]);
+        assert_eq!(doc.to_json(), json);
+        // Moving it doesn't make its numbers longer.
+        let mut moved = doc.objects[0].clone();
+        moved.translate(Point::new(7.0, 1000.0));
+        assert_eq!(moved.to_json()["points"], "8,1002 37.3,995.3 107,1000.1");
     }
 
     #[test]
