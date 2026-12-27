@@ -25,6 +25,7 @@ PixelPouch asks GitHub once a day whether there is a newer version and then show
 | `pixelpouch-core` | Shared types, configuration and error type |
 | `pixelpouch-capture` | Screen capture |
 | `pixelpouch-cursor` | What the mouse cursor looks like, to draw it into captures |
+| `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
