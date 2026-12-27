@@ -302,7 +302,8 @@ impl Relocation {
                     self.copy_screenshot(&file.path)
                 };
                 if let Err(e) = copied {
-                    tracing::warn!(error = %e, path = file.path, "left in the old folder");
+                    tracing::warn!(error = %e.without_names(), "left a file in the old folder");
+                    tracing::debug!(path = file.path, "left in the old folder");
                     report.left += 1;
                     continue;
                 }
@@ -311,7 +312,8 @@ impl Relocation {
             let sidecar = scan::sidecar_of(&self.from, &file.path);
             for old in std::iter::once(source).chain(sidecar) {
                 if let Err(e) = remove(&old, 1) {
-                    tracing::warn!(error = %e, file = %old.display(), "could not remove");
+                    tracing::warn!(error = %e, "could not remove a file from the old folder");
+                    tracing::debug!(file = %old.display(), "could not remove");
                     report.left += 1;
                 }
                 // Every folder up to the library's, to go if it is empty.

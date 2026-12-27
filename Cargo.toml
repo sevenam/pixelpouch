@@ -121,7 +121,15 @@ dbg_macro = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+# For the backtrace of a crash in the log. On Linux and macOS the names of
+# functions are enough, and stay in the program. On Windows they come from the
+# .pdb, which has the wrong ones for private functions without debug info.
+debug = "line-tables-only"
+strip = "debuginfo"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Would make the .pdb, which is installed too, several times as large.
+[profile.release.package."*"]
+debug = false

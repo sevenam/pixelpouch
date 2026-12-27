@@ -8,7 +8,7 @@ use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, Theme, default_l
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
 use crate::library_upkeep::{Activity, Work};
-use crate::{text_reader, updates};
+use crate::{library_actions, logging, text_reader, updates};
 
 /// How the parts of the app that talk to the OS are doing.
 #[derive(Debug)]
@@ -127,37 +127,64 @@ fn about(ui: &mut egui::Ui, settings: &mut Settings, status: &updates::Status) -
         "PixelPouch asks GitHub for the number of the latest version. It sends nothing about you \
          or your screenshots, and installs nothing by itself.",
     );
+    let check = ui
+        .horizontal(|ui| {
+            let check = ui
+                .add_enabled(
+                    *status != updates::Status::Checking,
+                    egui::Button::new("Check now"),
+                )
+                .clicked();
+            match status {
+                updates::Status::Unknown => {}
+                updates::Status::Checking => {
+                    ui.weak("Checking…");
+                }
+                updates::Status::UpToDate => {
+                    ui.weak("This is the latest version.");
+                }
+                updates::Status::Available(version) => {
+                    ui.hyperlink_to(
+                        format!("Version {version} is available"),
+                        updates::release_page(version),
+                    );
+                }
+                updates::Status::Failed(e) => {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Could not look for a new version: {e}"),
+                    );
+                }
+            }
+            check
+        })
+        .inner;
+    log(ui);
+    check
+}
+
+/// Where to find the log.
+fn log(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        let check = ui
-            .add_enabled(
-                *status != updates::Status::Checking,
-                egui::Button::new("Check now"),
+        let folder = logging::folder();
+        if ui
+            .add_enabled(folder.is_some(), egui::Button::new("Open log folder"))
+            .on_hover_text(
+                "The log helps to find out what went wrong, also after a crash. It has no window \
+                 titles or text from your screenshots, and isn't sent anywhere.",
             )
-            .clicked();
-        match status {
-            updates::Status::Unknown => {}
-            updates::Status::Checking => {
-                ui.weak("Checking…");
-            }
-            updates::Status::UpToDate => {
-                ui.weak("This is the latest version.");
-            }
-            updates::Status::Available(version) => {
-                ui.hyperlink_to(
-                    format!("Version {version} is available"),
-                    updates::release_page(version),
-                );
-            }
-            updates::Status::Failed(e) => {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Could not look for a new version: {e}"),
-                );
-            }
+            .clicked()
+            && let Some(folder) = folder
+        {
+            library_actions::open_folder(folder);
         }
-        check
-    })
-    .inner
+        if let Some(e) = logging::problem() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("No log is written: {e}"),
+            );
+        }
+    });
 }
 
 fn system(ui: &mut egui::Ui, settings: &mut Settings, status: &SystemStatus<'_>) {

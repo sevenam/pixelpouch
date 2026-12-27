@@ -20,6 +20,7 @@ mod library_labels;
 mod library_location;
 mod library_search;
 mod library_upkeep;
+mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
 mod portal_shortcuts;
@@ -36,7 +37,6 @@ mod zoom;
 
 use anyhow::Context as _;
 use pixelpouch_core::selection::START_FLAG;
-use tracing_subscriber::EnvFilter;
 
 use crate::app::{CaptureKind, Startup};
 use crate::events::Request;
@@ -121,7 +121,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 }
 
 fn main() -> anyhow::Result<()> {
-    init_logging();
+    logging::init();
     let (hidden, for_selection, capture) = match parse_args(std::env::args().skip(1)) {
         Ok(Args::Run {
             hidden,
@@ -169,7 +169,13 @@ fn main() -> anyhow::Result<()> {
         Some(instance::Claim::Primary(primary)) => Some(primary),
         None => None,
     };
-    tracing::info!(version = pixelpouch_core::VERSION, "starting");
+    logging::start_file();
+    tracing::info!(
+        version = pixelpouch_core::VERSION,
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        "starting"
+    );
 
     let store = match pixelpouch_core::settings::SettingsStore::platform() {
         Ok(store) => Some(store),
@@ -196,7 +202,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     macos::keep_windows_apart();
 
-    eframe::run_native(
+    let result = eframe::run_native(
         pixelpouch_core::APP_NAME,
         options,
         Box::new(move |cc| {
@@ -213,7 +219,13 @@ fn main() -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
-    .context("failed to run the application window")
+    .context("failed to run the application window");
+    // Without this line in the log, it crashed or was ended from outside.
+    match &result {
+        Ok(()) => tracing::info!("ended"),
+        Err(e) => tracing::error!("{e:#}"),
+    }
+    result
 }
 
 /// The icon of the window and the taskbar.
@@ -248,12 +260,6 @@ fn wgpu_options() -> eframe::WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
         ..Default::default()
     }
-}
-
-/// Logs to stderr; level is controlled by `RUST_LOG` (default `info`).
-fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
 #[cfg(test)]

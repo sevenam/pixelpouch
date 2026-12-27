@@ -5,7 +5,7 @@
 use pixelpouch_core::ocr::RecognizedText;
 use rusqlite::{OptionalExtension as _, params};
 
-use crate::{Error, Library, Result, Search, db_err};
+use crate::{Error, Library, Result, Search, db_err, sidecar};
 
 impl Library {
     /// Stores the text recognised in a screenshot, which may be none, and
@@ -36,7 +36,7 @@ impl Library {
             .optional()
             .map_err(db_err)?;
         words
-            .map(|w| serde_json::from_str(&w).map_err(|e| Error::Database(e.to_string())))
+            .map(|w| serde_json::from_str(&w).map_err(|e| sidecar::json_error(&e).into()))
             .transpose()
     }
 

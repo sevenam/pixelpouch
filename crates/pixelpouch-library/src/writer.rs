@@ -111,7 +111,7 @@ fn run(root: &Path, rx: &mpsc::Receiver<Job>, on_done: &dyn Fn(SaveResult)) {
         .and_then(|library: &Library| library.save(&job.capture, job.format));
         let elapsed = job.queued.elapsed();
         match &result {
-            Ok(s) => tracing::info!(id = s.id, path = %s.path, ?elapsed, "capture saved"),
+            Ok(s) => tracing::info!(id = s.id, ?elapsed, "capture saved"),
             Err(e) => tracing::warn!(error = %e, root = %root.display(), "could not save capture"),
         }
         // Made from the pixels in hand, so the library never has to decode

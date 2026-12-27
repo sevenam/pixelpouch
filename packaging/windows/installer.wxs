@@ -21,6 +21,8 @@
     <Feature Id="Main">
       <Component Id="App" Directory="INSTALLFOLDER" Guid="*">
         <File Id="AppExe" Source="$(BUILT)/$(APP_BIN).exe" Name="$(APP_BIN).exe" KeyPath="yes" />
+        <!-- The names of functions, for the backtrace of a crash in the log. -->
+        <File Id="AppSymbols" Source="$(BUILT)/$(APP_BIN).pdb" Name="$(APP_BIN).pdb" />
       </Component>
       <Component Id="Cli" Directory="INSTALLFOLDER" Guid="*">
         <File Id="CliExe" Source="$(BUILT)/$(CLI_BIN).exe" Name="$(CLI_BIN).exe" KeyPath="yes" />

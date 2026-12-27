@@ -26,7 +26,11 @@ pub fn move_to_trash(files: &[PathBuf]) -> std::result::Result<(), String> {
         context.set_delete_method(DeleteMethod::NsFileManager);
     }
     context.delete_all(files).map_err(|e| match e {
-        trash::Error::Unknown { description } | trash::Error::Os { description, .. } => description,
+        trash::Error::Unknown { description } => description,
+        trash::Error::Os { description, code } => {
+            tracing::warn!(code, "the system could not move to the trash");
+            description
+        }
         other => other.to_string(),
     })
 }
@@ -105,7 +109,8 @@ impl Library {
             return Ok(out);
         }
         if let Err(e) = dispose(&files) {
-            tracing::warn!(error = %e, "could not move to the trash");
+            tracing::warn!(files = files.len(), "could not move to the trash");
+            tracing::debug!(error = %e, "could not move to the trash");
             out.error = Some(e);
         }
         // Some may have been moved before one failed.
@@ -157,7 +162,8 @@ impl Library {
             match self.bring_back(&kept) {
                 Ok(id) => ids.push(id),
                 Err(e) => {
-                    tracing::warn!(error = %e, path = kept.screenshot.path, "could not undo");
+                    tracing::warn!(error = %e.without_names(), "could not undo");
+                    tracing::debug!(path = kept.screenshot.path, "could not undo");
                     if result.is_ok() {
                         result = Err(e);
                     }

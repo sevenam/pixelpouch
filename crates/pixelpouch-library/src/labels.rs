@@ -253,7 +253,7 @@ fn read_definitions(root: &Path) -> Result<Option<Definitions>> {
     match std::fs::read(definitions_path(root)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))),
+            .map_err(|e| Error::Io(sidecar::json_error(&e))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -914,7 +914,7 @@ fn restore_screenshots(
             Ok(Some(s)) => s,
             Ok(None) => continue,
             Err(e) => {
-                tracing::warn!(error = %e, path, "could not read a sidecar");
+                tracing::warn!(error = %e, id, "could not read a sidecar");
                 report.unreadable += 1;
                 continue;
             }
