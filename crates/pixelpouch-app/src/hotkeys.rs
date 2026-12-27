@@ -210,14 +210,7 @@ impl HotkeyService {
     /// Connects to the OS, or on Wayland starts registering `keys` with the
     /// desktop portal. Must run on the main thread (macOS, Windows).
     pub fn new(keys: &Hotkeys, sender: &EventSender) -> Self {
-        let mut service = Self {
-            manager: None,
-            portal: None,
-            note: None,
-            registered: Vec::new(),
-            applied: None,
-            status: Default::default(),
-        };
+        let mut service = Self::unconnected();
         if DisplayServer::current().is_wayland() {
             let shortcuts = plan(keys)
                 .into_iter()
@@ -237,6 +230,18 @@ impl HotkeyService {
             service.connect_grabs();
         }
         service
+    }
+
+    /// Without a connection to the OS, so no hotkey does anything.
+    pub fn unconnected() -> Self {
+        Self {
+            manager: None,
+            portal: None,
+            note: None,
+            registered: Vec::new(),
+            applied: None,
+            status: Default::default(),
+        }
     }
 
     fn connect_grabs(&mut self) {
