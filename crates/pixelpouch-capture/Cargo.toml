@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 pixelpouch-core.workspace = true
+pixelpouch-cursor.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 image = { workspace = true, features = ["png"] }

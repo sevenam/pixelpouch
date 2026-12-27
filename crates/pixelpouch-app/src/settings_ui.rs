@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use eframe::egui;
+use pixelpouch_capture::DisplayServer;
 use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, default_library_dir};
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
@@ -334,7 +335,12 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
             });
     });
     let capture = &mut settings.capture;
-    ui.checkbox(&mut capture.include_cursor, "Include the mouse cursor");
+    // The desktop portal takes the pictures there, always without it.
+    let wayland = DisplayServer::current().is_wayland();
+    ui.add_enabled_ui(!wayland, |ui| {
+        ui.checkbox(&mut capture.include_cursor, "Include the mouse cursor")
+            .on_disabled_hover_text("Not possible on Wayland.");
+    });
     ui.checkbox(
         &mut capture.copy_to_clipboard,
         "Copy to clipboard after capture",

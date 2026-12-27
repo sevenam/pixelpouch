@@ -1,0 +1,58 @@
+[package]
+name = "pixelpouch-cursor"
+description = "What the mouse cursor looks like and where it is, for PixelPouch's screenshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true, features = ["xfixes"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-registry.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+image = { workspace = true, features = ["png"] }
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSBitmapImageRep",
+    "NSCursor",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGImage",
+    "CGRemoteOperation",
+    "libc",
+] }
+objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSGeometry", "NSString"] }
+
+# The workspace's lints, except that `unsafe` is denied rather than forbidden:
+# the cursor's picture can only be read with unsafe functions on Windows and
+# macOS, so those two modules allow it.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "warn"
+dbg_macro = "warn"

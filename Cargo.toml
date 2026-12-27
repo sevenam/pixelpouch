@@ -14,6 +14,7 @@ repository = "https://github.com/sevenam/pixelpouch"
 pixelpouch-core = { path = "crates/pixelpouch-core" }
 pixelpouch-capture = { path = "crates/pixelpouch-capture" }
 pixelpouch-clipboard = { path = "crates/pixelpouch-clipboard" }
+pixelpouch-cursor = { path = "crates/pixelpouch-cursor" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
 pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
@@ -60,12 +61,14 @@ windows-version = "0.1"
 open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 # Windows.Media.Ocr.
 windows = "0.62"
+windows-registry = "0.6"
 # Apple's frameworks: Vision, Core Graphics for the screen recording permission,
 # and AppKit for how windows behave.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["std"] }
 thread-priority = "3"
 # Watches the library folder for changes made outside the app.

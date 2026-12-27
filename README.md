@@ -24,6 +24,7 @@ PixelPouch asks GitHub once a day whether there is a newer version and then show
 | --- | --- |
 | `pixelpouch-core` | Shared types, configuration and error type |
 | `pixelpouch-capture` | Screen capture |
+| `pixelpouch-cursor` | What the mouse cursor looks like, to draw it into captures |
 | `pixelpouch-library` | Screenshot library / storage |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
@@ -76,7 +77,8 @@ pixelpouch-cli windows                               # list them, with their num
 pixelpouch-cli full --output shot.jpg                # to a file instead of the library
 pixelpouch-cli full --output - | wl-copy             # the image itself, to another program
 pixelpouch-cli window --clipboard                    # also copy it
-pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with details as JSON
+pixelpouch-cli full --cursor --delay 3               # with the mouse cursor, after 3 seconds
+pixelpouch-cli full --json                           # print details as JSON
 ```
 
 It also suits a shortcut of your window manager, such as this one for Sway and i3:
@@ -189,7 +191,7 @@ Wayland doesn't let apps read the screen or see other windows, so in a Wayland s
 - **Permission:** GNOME asks once whether PixelPouch may take screenshots.
 - **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`) to a shortcut in your desktop settings instead.
 - **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.
-- The mouse cursor setting has no effect, since the portal doesn't offer it. The flash after a capture only appears when PixelPouch's own overlay was used; otherwise it is up to your desktop.
+- The mouse cursor is never in the picture, since the portal doesn't offer it. The flash after a capture only appears when PixelPouch's own overlay was used; otherwise it is up to your desktop.
 
 ### Windows dependencies
 

@@ -18,9 +18,9 @@ use std::time::SystemTime;
 use anyhow::Context as _;
 use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser as _};
-use pixelpouch_capture::{Capture, CapturedWindow, MonitorInfo, Rect};
+use pixelpouch_capture::{Capture, CaptureOptions, CapturedWindow, MonitorInfo, Rect};
 use pixelpouch_core::instance;
-use pixelpouch_core::selection::Select;
+use pixelpouch_core::selection::{Request, Select};
 use pixelpouch_core::settings::{ImageFormat, Settings, SettingsStore};
 use pixelpouch_library::{CaptureMode, Library, NewCapture, layout};
 use serde::Serialize;
@@ -158,13 +158,17 @@ impl From<Rect> for Bounds {
 
 fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result<()> {
     check_output(options);
+    screen::check_cursor(options.include_cursor())?;
     screen::check_permission()?;
     // Before the wait, so mistakes show at once.
     let destination = Destination::new(options)?;
+    let capture_options = CaptureOptions {
+        include_cursor: options.include_cursor().unwrap_or_else(cursor_setting),
+    };
 
     std::thread::sleep(options.delay);
     let captured_at = SystemTime::now();
-    let capture = screen::capture(target)?;
+    let capture = screen::capture(target, capture_options)?;
     let monitor = match target {
         Target::Monitor(m) => Some(m.name.as_str()),
         _ => None,
@@ -175,12 +179,17 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
 /// Has the user select something in the app's overlay.
 fn take_by_hand(what: Select, options: &Options) -> anyhow::Result<ExitCode> {
     check_output(options);
+    screen::check_cursor(options.include_cursor())?;
     let destination = Destination::new(options)?;
     // Before the wait too, as it can take a moment.
     select::start_app()?;
 
     std::thread::sleep(options.delay);
-    let Some((capture, captured_at)) = select::select(what)? else {
+    let request = Request {
+        what,
+        cursor: options.include_cursor(),
+    };
+    let Some((capture, captured_at)) = select::select(request)? else {
         eprintln!("pixelpouch-cli: cancelled");
         return Ok(ExitCode::from(CANCELLED));
     };
@@ -294,9 +303,7 @@ impl<'a> Destination<'a> {
                 Self::File(path, format)
             }
             None => {
-                let settings = SettingsStore::platform()?
-                    .load()
-                    .context("could not read PixelPouch's settings")?;
+                let settings = load_settings()?;
                 let library = open_library(&settings)?;
                 Self::Library(Box::new(library), format.unwrap_or(settings.image_format))
             }
@@ -312,6 +319,20 @@ fn format_of(path: &Path) -> Option<ImageFormat> {
         "webp" => Some(ImageFormat::Webp),
         _ => None,
     }
+}
+
+fn load_settings() -> anyhow::Result<Settings> {
+    SettingsStore::platform()?
+        .load()
+        .context("could not read PixelPouch's settings")
+}
+
+/// Whether the settings want the mouse cursor in the picture. Only the
+/// library needs settings that can be read.
+fn cursor_setting() -> bool {
+    load_settings()
+        .inspect_err(|e| tracing::warn!("{e:#}"))
+        .is_ok_and(|s| s.capture.include_cursor)
 }
 
 /// Opens the library the settings name. Like the app, it doesn't make a new

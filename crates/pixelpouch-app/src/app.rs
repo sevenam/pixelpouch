@@ -847,6 +847,8 @@ pub struct PixelPouchApp {
     /// taken; an area is picked on a frozen image, so that is the moment
     /// the capture shows.
     capture_kind: CaptureKind,
+    /// How the current capture is taken.
+    capture_options: CaptureOptions,
     captured_at: SystemTime,
     /// The program that waits for the current capture. It gets the capture
     /// instead of the library.
@@ -986,6 +988,7 @@ impl PixelPouchApp {
             save_error: None,
             region,
             capture_kind: startup.capture.unwrap_or(CaptureKind::Region),
+            capture_options: CaptureOptions::default(),
             captured_at: SystemTime::now(),
             caller: None,
             window: MainWindow {
@@ -1023,8 +1026,8 @@ impl PixelPouchApp {
         while let Ok(event) = self.events.try_recv() {
             let request = match event {
                 Event::Request(request) => Some(request),
-                Event::Select(what, caller) => {
-                    self.select_for(ctx, what, caller);
+                Event::Select(request, caller) => {
+                    self.select_for(ctx, request, caller);
                     None
                 }
                 Event::CallerGone(id) => {
@@ -1485,12 +1488,15 @@ impl PixelPouchApp {
     }
 
     /// Has the user select something for another program.
-    fn select_for(&mut self, ctx: &egui::Context, what: Select, caller: Caller) {
-        let kind = match what {
+    fn select_for(&mut self, ctx: &egui::Context, request: selection::Request, caller: Caller) {
+        let kind = match request.what {
             Select::Region => CaptureKind::Region,
             Select::Window => CaptureKind::Window,
         };
-        if self.start_capture(ctx, kind, self.window.visible) {
+        let cursor = request
+            .cursor
+            .unwrap_or(self.settings.capture.include_cursor);
+        if self.start_capture_with(ctx, kind, self.window.visible, cursor) {
             self.caller = Some(caller);
         } else if self.screen_access.allowed {
             caller.answer(selection::Answer::Failed(
@@ -1578,12 +1584,26 @@ impl PixelPouchApp {
         kind: CaptureKind,
         hide_main_window: bool,
     ) -> bool {
+        let cursor = self.settings.capture.include_cursor;
+        self.start_capture_with(ctx, kind, hide_main_window, cursor)
+    }
+
+    /// Like [`Self::start_capture`], with or without the mouse cursor
+    /// whatever the settings say.
+    fn start_capture_with(
+        &mut self,
+        ctx: &egui::Context,
+        kind: CaptureKind,
+        hide_main_window: bool,
+        cursor: bool,
+    ) -> bool {
         // The last capture's flash would be in the picture, so it is cut
         // short and given time to disappear.
         let flashing = matches!(self.region, RegionCapture::Flashing(_));
         if !flashing && !matches!(self.region, RegionCapture::Idle) {
             return false;
         }
+        self.capture_options.include_cursor = cursor;
         self.capture_error = None;
         // Without the permission macOS would leave every window out of the
         // picture.
@@ -1646,10 +1666,7 @@ impl PixelPouchApp {
         }
         let start = Instant::now();
         let backend = pixelpouch_capture::default_backend();
-        let options = CaptureOptions {
-            include_cursor: false,
-        };
-        match FrozenDesktop::capture(&backend, &options) {
+        match FrozenDesktop::capture(&backend, &self.capture_options) {
             Ok(frozen) if kind == CaptureKind::FullScreen => {
                 let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
                 match frozen.crop(geometry::virtual_desktop(&monitors)) {

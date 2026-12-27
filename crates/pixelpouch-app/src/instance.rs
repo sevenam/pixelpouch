@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Name};
 use pixelpouch_core::instance::{PING, socket_name};
-use pixelpouch_core::selection::{self, Select};
+use pixelpouch_core::selection;
 
 use crate::events::{Caller, Event, EventSender, Request};
 
@@ -126,9 +126,9 @@ fn handle(stream: LocalSocketStream, sender: &EventSender) -> io::Result<()> {
     let mut line = String::new();
     // A well-behaved client sends one short line.
     (&mut reader).take(256).read_line(&mut line)?;
-    if let Some(what) = Select::from_wire(&line) {
-        tracing::info!(?what, "selection for another program");
-        return wait_for_selection(reader.into_inner(), what, sender.clone());
+    if let Some(request) = selection::Request::from_wire(&line) {
+        tracing::info!(?request, "selection for another program");
+        return wait_for_selection(reader.into_inner(), request, sender.clone());
     }
     if line.trim() != PING {
         let request = Request::from_wire(&line)
@@ -145,7 +145,7 @@ fn handle(stream: LocalSocketStream, sender: &EventSender) -> io::Result<()> {
 /// gets a thread of its own.
 fn wait_for_selection(
     mut stream: LocalSocketStream,
-    what: Select,
+    request: selection::Request,
     sender: EventSender,
 ) -> io::Result<()> {
     std::thread::Builder::new()
@@ -153,7 +153,7 @@ fn wait_for_selection(
         .spawn(move || {
             let (caller, answers) = Caller::new();
             let id = caller.id();
-            sender.send(Event::Select(what, caller));
+            sender.send(Event::Select(request, caller));
             if let Err(e) = selection::write_answer(&mut stream, &answers) {
                 tracing::info!(error = %e, "the program that waited for a selection is gone");
                 sender.send(Event::CallerGone(id));

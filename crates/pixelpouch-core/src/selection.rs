@@ -1,7 +1,7 @@
 //! Letting the running PixelPouch have the user select something on the
 //! screen, for a program that waits for it.
 //!
-//! The program sends [`Select`]'s line. PixelPouch answers `ok`, then
+//! The program sends [`Request`]'s line. PixelPouch answers `ok`, then
 //! [`WAIT`] every now and then for as long as the user is selecting, and in
 //! the end the [`Answer`] as a line of JSON, followed by the pixels if there
 //! are any. The `wait` lines are how it finds out that the program is gone.
@@ -33,22 +33,50 @@ pub enum Select {
     Window,
 }
 
-impl Select {
+/// What a program asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub what: Select,
+    /// Whether the mouse cursor is to be in the picture; `None` leaves it to
+    /// the settings.
+    pub cursor: Option<bool>,
+}
+
+impl Request {
     /// The line that asks for it.
     #[must_use]
-    pub fn to_wire(self) -> &'static str {
-        match self {
-            Self::Region => "select region",
-            Self::Window => "select window",
-        }
+    pub fn to_wire(self) -> String {
+        let what = match self.what {
+            Select::Region => "region",
+            Select::Window => "window",
+        };
+        let cursor = match self.cursor {
+            Some(true) => " cursor",
+            Some(false) => " no-cursor",
+            None => "",
+        };
+        format!("select {what}{cursor}")
     }
 
-    /// Parses [`Select::to_wire`]'s output.
+    /// Parses [`Request::to_wire`]'s output.
     #[must_use]
     pub fn from_wire(line: &str) -> Option<Self> {
-        [Self::Region, Self::Window]
-            .into_iter()
-            .find(|s| s.to_wire() == line.trim())
+        let mut words = line.split_whitespace();
+        if words.next() != Some("select") {
+            return None;
+        }
+        let what = match words.next()? {
+            "region" => Select::Region,
+            "window" => Select::Window,
+            _ => return None,
+        };
+        let cursor = match words.next() {
+            None => None,
+            Some("cursor") => Some(true),
+            Some("no-cursor") => Some(false),
+            Some(_) => return None,
+        };
+        words.next().is_none().then_some(Self { what, cursor })
     }
 }
 
@@ -93,9 +121,9 @@ pub enum SelectError {
 
 /// Asks the running PixelPouch to have the user select something, and waits
 /// until that is done.
-pub fn select(name: &Name<'_>, what: Select) -> Result<Answer, SelectError> {
+pub fn select(name: &Name<'_>, request: Request) -> Result<Answer, SelectError> {
     let mut stream = LocalSocketStream::connect(name.borrow()).map_err(SelectError::NotRunning)?;
-    writeln!(stream, "{}", what.to_wire())
+    writeln!(stream, "{}", request.to_wire())
         .and_then(|()| stream.flush())
         .map_err(SelectError::NotRunning)?;
     let mut reader = BufReader::new(stream);
@@ -177,11 +205,25 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         for what in [Select::Region, Select::Window] {
-            assert_eq!(Select::from_wire(what.to_wire()), Some(what));
+            for cursor in [None, Some(true), Some(false)] {
+                let request = Request { what, cursor };
+                assert_eq!(Request::from_wire(&request.to_wire()), Some(request));
+            }
         }
-        assert_eq!(Select::from_wire("select region\r\n"), Some(Select::Region));
-        assert_eq!(Select::from_wire("select"), None);
-        assert_eq!(Select::from_wire("capture region"), None);
+        let region = Request {
+            what: Select::Region,
+            cursor: None,
+        };
+        assert_eq!(Request::from_wire("select region\r\n"), Some(region));
+        for line in [
+            "",
+            "select",
+            "capture region",
+            "select region now",
+            "select region cursor now",
+        ] {
+            assert_eq!(Request::from_wire(line), None, "{line:?}");
+        }
     }
 
     #[test]
