@@ -27,11 +27,11 @@ function Installer($what, $package) {
   }
 }
 
-# How often the program's folder is in the user's PATH.
-function PathEntries {
-  $folders = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
-  @($folders | Where-Object { $_.TrimEnd('\') -eq (Split-Path $exe) }).Count
-}
+# The folders in the user's PATH.
+function UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ } }
+
+# How often the program's folder is among them.
+function PathEntries { @(UserPath | Where-Object { $_.TrimEnd('\') -eq (Split-Path $exe) }).Count }
 
 function NewCode { [guid]::NewGuid().ToString('B').ToUpper() }
 
@@ -47,7 +47,7 @@ function Installed {
   $windowsInstaller.RelatedProducts("{$($names.MSI_UPGRADE_CODE)}") | ForEach-Object { $_ }
 }
 
-$path = [Environment]::GetEnvironmentVariable('Path', 'User')
+$path = @(UserPath) -join ';'
 Installer '/i' $msi
 Assert (Test-Path $exe) "$exe is there"
 Assert (Test-Path "$(Split-Path $exe)\THIRD-PARTY-LICENSES.txt") 'the licences are there'
@@ -103,6 +103,7 @@ Installer '/x' $other
 Assert $app.HasExited 'removing it has the running app quit'
 Assert (-not (Test-Path (Split-Path $exe))) 'its folder is gone'
 Assert (-not (Test-Path $shortcut)) 'the Start menu entry is gone'
-Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $path) 'the PATH is as it was'
+$left = @(UserPath) -join ';'
+Assert ($left -eq $path) "the PATH is '$left', as it was ('$path')"
 Assert (@(Installed).Count -eq 0) 'Windows no longer knows of it'
 Assert ($null -eq (Get-ItemProperty $run).$name) 'it no longer starts at login'
