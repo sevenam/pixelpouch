@@ -6,6 +6,7 @@
 
 mod args;
 mod screen;
+mod select;
 
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::Path;
@@ -17,6 +18,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser as _};
 use pixelpouch_capture::{Capture, CapturedWindow, MonitorInfo, Rect};
 use pixelpouch_core::instance;
+use pixelpouch_core::selection::Select;
 use pixelpouch_core::settings::{ImageFormat, Settings, SettingsStore};
 use pixelpouch_library::{CaptureMode, Library, NewCapture, layout};
 use serde::Serialize;
@@ -25,6 +27,9 @@ use tracing_subscriber::EnvFilter;
 use crate::args::{Cli, Command, Options};
 use crate::screen::Target;
 
+/// The user cancelled the selection.
+const CANCELLED: u8 = 3;
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("error"));
     tracing_subscriber::fmt()
@@ -32,7 +37,7 @@ fn main() -> ExitCode {
         .with_writer(io::stderr)
         .init();
     match run(Cli::parse().command) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("pixelpouch-cli: {}", message(&e));
             ExitCode::FAILURE
@@ -53,7 +58,7 @@ fn message(error: &anyhow::Error) -> String {
     text.trim_end().to_owned()
 }
 
-fn run(command: Command) -> anyhow::Result<()> {
+fn run(command: Command) -> anyhow::Result<ExitCode> {
     match command {
         Command::Full { monitor, options } => {
             let target = match monitor {
@@ -62,32 +67,45 @@ fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => Target::Desktop,
             };
-            take(&target, CaptureMode::FullScreen, &options)
+            take(&target, CaptureMode::FullScreen, &options)?;
         }
-        Command::Region { rect, options } => {
-            take(&Target::Area(rect.0), CaptureMode::Region, &options)
-        }
-        Command::Window { window, options } => {
+        Command::Region {
+            rect: Some(rect),
+            options,
+        } => take(&Target::Area(rect.0), CaptureMode::Region, &options)?,
+        Command::Region {
+            rect: None,
+            options,
+        } => return take_by_hand(Select::Region, &options),
+        Command::Window {
+            select: true,
+            options,
+            ..
+        } => return take_by_hand(Select::Window, &options),
+        Command::Window {
+            window, options, ..
+        } => {
             screen::check_permission()?;
             // A wrong one shows before the wait, but the active one is that
             // after it.
             if let Some(wanted) = &window {
                 screen::find_window(screen::windows()?, wanted)?;
             }
-            take(&Target::Window(window), CaptureMode::Window, &options)
+            take(&Target::Window(window), CaptureMode::Window, &options)?;
         }
         Command::Windows { json } => {
             // Without it, macOS leaves out the titles.
             screen::check_permission()?;
-            list_windows(json)
+            list_windows(json)?;
         }
-        Command::Monitors { json } => list_monitors(&screen::monitors()?, json),
+        Command::Monitors { json } => list_monitors(&screen::monitors()?, json)?,
         Command::Completions { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "pixelpouch-cli", &mut script);
-            print(&script)
+            print(&script)?;
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Where a capture went, as `--json` prints it.
@@ -129,6 +147,52 @@ impl From<Rect> for Bounds {
 }
 
 fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result<()> {
+    check_output(options);
+    screen::check_permission()?;
+    // Before the wait, so mistakes show at once.
+    let destination = Destination::new(options)?;
+
+    std::thread::sleep(options.delay);
+    let captured_at = SystemTime::now();
+    let capture = screen::capture(target)?;
+    let monitor = match target {
+        Target::Monitor(m) => Some(m.name.as_str()),
+        _ => None,
+    };
+    deliver(
+        capture,
+        captured_at,
+        mode,
+        monitor,
+        &destination,
+        options.json,
+    )
+}
+
+/// Has the user select something in the app's overlay.
+fn take_by_hand(what: Select, options: &Options) -> anyhow::Result<ExitCode> {
+    check_output(options);
+    let destination = Destination::new(options)?;
+    // Before the wait too, as it can take a moment.
+    select::start_app()?;
+
+    std::thread::sleep(options.delay);
+    let Some((capture, captured_at)) = select::select(what)? else {
+        eprintln!("pixelpouch-cli: cancelled");
+        return Ok(ExitCode::from(CANCELLED));
+    };
+    // Selecting a window can also give an area.
+    let mode = if capture.window.is_some() {
+        CaptureMode::Window
+    } else {
+        CaptureMode::Region
+    };
+    deliver(capture, captured_at, mode, None, &destination, options.json)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Ends the program if what is to go to stdout can't.
+fn check_output(options: &Options) {
     if options.to_stdout() {
         if options.json {
             wrong_usage("--json can't be used with --output -, as both print to stdout");
@@ -137,17 +201,22 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
             wrong_usage("not printing an image to the terminal; pipe it into a file or program");
         }
     }
-    screen::check_permission()?;
-    // Before the wait, so mistakes show at once.
-    let destination = Destination::new(options)?;
+}
 
-    std::thread::sleep(options.delay);
-    let captured_at = SystemTime::now();
+/// Puts a capture where it should go, and prints where that is.
+fn deliver(
+    capture: Capture,
+    captured_at: SystemTime,
+    mode: CaptureMode,
+    monitor: Option<&str>,
+    destination: &Destination,
+    json: bool,
+) -> anyhow::Result<()> {
     let Capture {
         image,
         bounds,
         window,
-    } = screen::capture(target)?;
+    } = capture;
     let (width, height) = image.dimensions();
     let (source_app, window_title) = window.map_or((None, None), |w: CapturedWindow| {
         let non_empty = |s: String| (!s.is_empty()).then_some(s);
@@ -162,18 +231,18 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
     };
 
     let (path, id) = match destination {
-        Destination::Stdout(format) => return print(&layout::encode(&capture.image, format)?),
+        Destination::Stdout(format) => return print(&layout::encode(&capture.image, *format)?),
         Destination::File(path, format) => {
-            std::fs::write(path, layout::encode(&capture.image, format)?)
+            std::fs::write(path, layout::encode(&capture.image, *format)?)
                 .with_context(|| format!("could not write {}", path.display()))?;
             (std::path::absolute(path)?, None)
         }
         Destination::Library(library, format) => {
-            let (path, id) = save(&library, &capture, format)?;
+            let (path, id) = save(library, &capture, *format)?;
             (path, Some(id))
         }
     };
-    if !options.json {
+    if !json {
         return print(format!("{}\n", path.display()).as_bytes());
     }
     print_json(&Report {
@@ -183,10 +252,7 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
         width,
         height,
         bounds: bounds.into(),
-        monitor: match target {
-            Target::Monitor(m) => Some(&m.name),
-            _ => None,
-        },
+        monitor,
         app: capture.source_app.as_deref(),
         title: capture.window_title.as_deref(),
         captured_at: jiff::Timestamp::try_from(captured_at)?.to_string(),

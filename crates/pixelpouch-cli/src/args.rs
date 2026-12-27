@@ -11,7 +11,8 @@ use pixelpouch_core::settings::ImageFormat;
 /// Takes screenshots from the terminal.
 ///
 /// A screenshot is saved to the PixelPouch library, and its path printed.
-/// PixelPouch doesn't have to be running.
+/// PixelPouch doesn't have to be running, except for selecting by hand, which
+/// starts it in the tray.
 #[derive(Debug, Parser)]
 #[command(name = "pixelpouch-cli", version, after_help = EXIT_CODES)]
 pub struct Cli {
@@ -20,7 +21,8 @@ pub struct Cli {
 }
 
 const EXIT_CODES: &str = "\
-Exit codes: 0 when done, 1 when something went wrong, 2 for wrong arguments.";
+Exit codes: 0 when done, 1 when something went wrong, 2 for wrong arguments,
+3 when you cancelled the selection.";
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -32,17 +34,17 @@ pub enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Capture a rectangle of the desktop
+    /// Capture an area that you select, or a rectangle
     Region {
-        /// Its left and top edge, width and height, in the units of
-        /// `pixelpouch-cli monitors`
+        /// The rectangle's left and top edge, width and height, in the units
+        /// of `pixelpouch-cli monitors` [default: select it by hand]
         #[arg(
             short,
             long,
             value_name = "X,Y,WIDTH,HEIGHT",
             allow_hyphen_values = true
         )]
-        rect: Area,
+        rect: Option<Area>,
         #[command(flatten)]
         options: Options,
     },
@@ -52,6 +54,9 @@ pub enum Command {
         /// [default: the active window]
         #[arg(short, long, value_name = "NUMBER|TITLE")]
         window: Option<String>,
+        /// Select it by hand
+        #[arg(short, long, conflicts_with = "window")]
+        select: bool,
         #[command(flatten)]
         options: Options,
     },
@@ -174,8 +179,14 @@ mod tests {
         let cli = Cli::try_parse_from(["", "region", "--rect", "-5,0,1,1"]).expect("parse");
         assert!(matches!(
             cli.command,
-            Command::Region { rect: Area(r), .. } if r.x == -5
+            Command::Region { rect: Some(Area(r)), .. } if r.x == -5
         ));
+    }
+
+    #[test]
+    fn a_window_is_named_or_selected() {
+        assert!(Cli::try_parse_from(["", "window", "--select"]).is_ok());
+        assert!(Cli::try_parse_from(["", "window", "--select", "-w", "x"]).is_err());
     }
 
     #[test]

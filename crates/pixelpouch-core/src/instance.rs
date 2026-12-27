@@ -2,12 +2,16 @@
 //!
 //! It listens on a local socket (a Unix socket in a per-user folder, or a
 //! per-user named pipe on Windows) for one line per connection, and answers
-//! `ok` once it has taken it.
+//! `ok` once it has taken it. [`crate::selection`] is the exception: there it
+//! answers more.
 
 use std::io::{self, BufRead as _, BufReader, Write as _};
 
 use interprocess::local_socket::Name;
 use interprocess::local_socket::prelude::*;
+
+/// A line that only checks that an instance is running.
+pub const PING: &str = "ping";
 
 /// Sends one line to the running instance and waits until it has taken it.
 /// Fails if none is running.

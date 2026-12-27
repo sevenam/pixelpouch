@@ -24,6 +24,9 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+open.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
