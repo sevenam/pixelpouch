@@ -1,0 +1,25 @@
+[package]
+name = "pixelpouch-clipboard"
+description = "Puts screenshots on the system clipboard."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pixelpouch-library.workspace = true
+arboard.workspace = true
+image.workspace = true
+rayon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing.workspace = true
+wl-clipboard-rs.workspace = true
+x11rb = { workspace = true, features = ["xfixes"] }
+
+[lints]
+workspace = true

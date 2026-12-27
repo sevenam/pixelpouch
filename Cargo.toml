@@ -13,6 +13,7 @@ repository = "https://github.com/sevenam/pixelpouch"
 [workspace.dependencies]
 pixelpouch-core = { path = "crates/pixelpouch-core" }
 pixelpouch-capture = { path = "crates/pixelpouch-capture" }
+pixelpouch-clipboard = { path = "crates/pixelpouch-clipboard" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
 pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
@@ -77,6 +78,8 @@ global-hotkey = "0.11"
 auto-launch = "0.6"
 interprocess = "2"
 arboard = { version = "3", features = ["wayland-data-control"] }
+# Tells when something else is copied; arboard uses it too.
+wl-clipboard-rs = "0.9"
 # Puts images on the clipboard on Windows; arboard uses it too.
 clipboard-win = "5"
 # Drags files into other apps. On Linux it only works with GTK windows.

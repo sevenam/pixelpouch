@@ -72,6 +72,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Keep the picture on stdin on the clipboard until something else is
+    /// copied
+    #[cfg(target_os = "linux")]
+    #[command(name = crate::clipboard::HOLD, hide = true)]
+    HoldClipboard { width: u32, height: u32 },
     /// Print a script that has a shell complete the arguments
     Completions { shell: clap_complete::Shell },
 }
@@ -90,6 +95,9 @@ pub struct Options {
     /// Wait this many seconds first
     #[arg(short, long, value_name = "SECONDS", default_value = "0", value_parser = seconds, hide_default_value = true)]
     pub delay: Duration,
+    /// Also copy it to the clipboard
+    #[arg(short, long)]
+    pub clipboard: bool,
     /// Print JSON about the capture instead of only its path
     #[arg(long)]
     pub json: bool,

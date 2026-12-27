@@ -25,6 +25,7 @@ PixelPouch asks GitHub once a day whether there is a newer version and then show
 | `pixelpouch-core` | Shared types, configuration and error type |
 | `pixelpouch-capture` | Screen capture |
 | `pixelpouch-library` | Screenshot library / storage |
+| `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
 | `pixelpouch-cli` | Screenshots from the terminal (`pixelpouch-cli`) |
@@ -68,13 +69,15 @@ pixelpouch-cli window --select                       # click one
 pixelpouch-cli windows                               # list them, with their numbers
 pixelpouch-cli full --output shot.jpg                # to a file instead of the library
 pixelpouch-cli full --output - | wl-copy             # the image itself, to another program
+pixelpouch-cli window --clipboard                    # also copy it
 pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with details as JSON
 ```
 
 `pixelpouch-cli --help` has all options, and `pixelpouch-cli completions bash` (or `zsh`, `fish`, `powershell`, `elvish`) prints a script for completing them.
 
 - It exits with 0 when done, 1 when something went wrong, 2 for wrong arguments, and 3 when you cancelled the selection. Errors go to stderr.
-- Selecting by hand happens in PixelPouch, which is started in the tray if it isn't running, and stays there. `Ctrl+C` in the terminal stops it. The screenshot goes only where the command says: it isn't copied and doesn't open in the editor, whatever the settings say.
+- After `--clipboard`, on Linux a small process stays behind to hand out the picture until you copy something else.
+- Selecting by hand happens in PixelPouch, which is started in the tray if it isn't running, and stays there. `Ctrl+C` in the terminal stops it. The screenshot goes only where the command says: without `--clipboard` it isn't copied, and it doesn't open in the editor, whatever the settings say.
 - On macOS it is the terminal that needs the permission to record the screen, except for selecting by hand, where it is PixelPouch.
 - On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected. There, a window can only be captured with `--select`.
 

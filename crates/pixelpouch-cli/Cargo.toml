@@ -15,6 +15,7 @@ winresource.workspace = true
 pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
 pixelpouch-library.workspace = true
+pixelpouch-clipboard.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true

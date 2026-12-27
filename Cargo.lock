@@ -4021,11 +4021,9 @@ name = "pixelpouch-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
  "ashpd",
  "auto-launch",
  "bytemuck",
- "clipboard-win",
  "directories",
  "drag",
  "eframe",
@@ -4040,6 +4038,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pixelpouch-capture",
+ "pixelpouch-clipboard",
  "pixelpouch-core",
  "pixelpouch-editor",
  "pixelpouch-library",
@@ -4086,6 +4085,7 @@ dependencies = [
  "jiff",
  "open",
  "pixelpouch-capture",
+ "pixelpouch-clipboard",
  "pixelpouch-core",
  "pixelpouch-library",
  "serde",
@@ -4094,6 +4094,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winresource",
+]
+
+[[package]]
+name = "pixelpouch-clipboard"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "clipboard-win",
+ "image",
+ "pixelpouch-library",
+ "rayon",
+ "tracing",
+ "wl-clipboard-rs",
+ "x11rb",
 ]
 
 [[package]]

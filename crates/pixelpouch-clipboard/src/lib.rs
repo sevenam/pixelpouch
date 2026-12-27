@@ -1,9 +1,15 @@
-//! Copying captures to the system clipboard.
+//! Copying screenshots to the system clipboard.
 
-use pixelpouch_capture::RgbaImage;
+#[cfg(target_os = "linux")]
+mod hold;
 
-/// The clipboard. Kept for the app's lifetime: on X11 the owner of a
-/// clipboard selection has to stay around to hand it out.
+use image::RgbaImage;
+
+#[cfg(target_os = "linux")]
+pub use hold::hold;
+
+/// The clipboard. Keep it for as long as what is on it should stay there: on
+/// Linux its owner has to stay around to hand it out (see `hold` too).
 #[derive(Default)]
 pub struct Clipboard {
     inner: Option<arboard::Clipboard>,
