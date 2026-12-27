@@ -19,6 +19,7 @@ winresource.workspace = true
 pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
 pixelpouch-library.workspace = true
+pixelpouch-clipboard.workspace = true
 pixelpouch-ocr.workspace = true
 pixelpouch-editor.workspace = true
 anyhow.workspace = true
@@ -31,7 +32,6 @@ tray-icon.workspace = true
 global-hotkey.workspace = true
 auto-launch.workspace = true
 interprocess.workspace = true
-arboard.workspace = true
 directories.workspace = true
 image.workspace = true
 bytemuck.workspace = true
@@ -48,9 +48,6 @@ serde_json.workspace = true
 ashpd = { workspace = true, features = ["global_shortcuts"] }
 pollster.workspace = true
 futures-util.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-clipboard-win.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 drag.workspace = true

@@ -5,6 +5,7 @@
 //! else goes to stderr.
 
 mod args;
+mod clipboard;
 mod screen;
 mod select;
 
@@ -99,6 +100,8 @@ fn run(command: Command) -> anyhow::Result<ExitCode> {
             list_windows(json)?;
         }
         Command::Monitors { json } => list_monitors(&screen::monitors()?, json)?,
+        #[cfg(target_os = "linux")]
+        Command::HoldClipboard { width, height } => clipboard::hold(width, height)?,
         Command::Completions { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "pixelpouch-cli", &mut script);
@@ -159,14 +162,7 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
         Target::Monitor(m) => Some(m.name.as_str()),
         _ => None,
     };
-    deliver(
-        capture,
-        captured_at,
-        mode,
-        monitor,
-        &destination,
-        options.json,
-    )
+    deliver(capture, captured_at, mode, monitor, &destination, options)
 }
 
 /// Has the user select something in the app's overlay.
@@ -187,7 +183,7 @@ fn take_by_hand(what: Select, options: &Options) -> anyhow::Result<ExitCode> {
     } else {
         CaptureMode::Region
     };
-    deliver(capture, captured_at, mode, None, &destination, options.json)?;
+    deliver(capture, captured_at, mode, None, &destination, options)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -203,21 +199,21 @@ fn check_output(options: &Options) {
     }
 }
 
-/// Puts a capture where it should go, and prints where that is.
+/// Puts a capture where it should go, prints where that is, and copies it if
+/// that was asked for.
 fn deliver(
     capture: Capture,
     captured_at: SystemTime,
     mode: CaptureMode,
     monitor: Option<&str>,
     destination: &Destination,
-    json: bool,
+    options: &Options,
 ) -> anyhow::Result<()> {
     let Capture {
         image,
         bounds,
         window,
     } = capture;
-    let (width, height) = image.dimensions();
     let (source_app, window_title) = window.map_or((None, None), |w: CapturedWindow| {
         let non_empty = |s: String| (!s.is_empty()).then_some(s);
         (non_empty(w.app_name), non_empty(w.title))
@@ -229,7 +225,21 @@ fn deliver(
         source_app,
         window_title,
     };
+    put(&capture, bounds, monitor, destination, options.json)?;
+    // Last, so it is safe if this fails.
+    if options.clipboard {
+        clipboard::copy(&capture.image).context("could not copy it to the clipboard")?;
+    }
+    Ok(())
+}
 
+fn put(
+    capture: &NewCapture,
+    bounds: Rect,
+    monitor: Option<&str>,
+    destination: &Destination,
+    json: bool,
+) -> anyhow::Result<()> {
     let (path, id) = match destination {
         Destination::Stdout(format) => return print(&layout::encode(&capture.image, *format)?),
         Destination::File(path, format) => {
@@ -238,7 +248,7 @@ fn deliver(
             (std::path::absolute(path)?, None)
         }
         Destination::Library(library, format) => {
-            let (path, id) = save(library, &capture, *format)?;
+            let (path, id) = save(library, capture, *format)?;
             (path, Some(id))
         }
     };
@@ -248,14 +258,14 @@ fn deliver(
     print_json(&Report {
         path: &path,
         id,
-        mode: mode.as_str(),
-        width,
-        height,
+        mode: capture.mode.as_str(),
+        width: capture.image.width(),
+        height: capture.image.height(),
         bounds: bounds.into(),
         monitor,
         app: capture.source_app.as_deref(),
         title: capture.window_title.as_deref(),
-        captured_at: jiff::Timestamp::try_from(captured_at)?.to_string(),
+        captured_at: jiff::Timestamp::try_from(capture.captured_at)?.to_string(),
     })
 }
 

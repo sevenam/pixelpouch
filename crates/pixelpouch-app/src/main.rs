@@ -4,7 +4,6 @@
 
 mod app;
 mod autostart;
-mod clipboard;
 mod editor_canvas;
 mod editor_details;
 mod editor_note;

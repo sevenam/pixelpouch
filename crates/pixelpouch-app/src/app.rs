@@ -8,6 +8,7 @@ use pixelpouch_capture::{
     Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, geometry,
     portal,
 };
+use pixelpouch_clipboard::Clipboard;
 use pixelpouch_core::selection::{self, Select, Selected};
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_editor::Tool;
@@ -17,7 +18,6 @@ use pixelpouch_library::{
     move_to_trash,
 };
 
-use crate::clipboard::Clipboard;
 use crate::editor_details;
 use crate::editor_page::{Around, Asked, EditorPage};
 use crate::editor_recent::Recent;
