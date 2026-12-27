@@ -55,7 +55,13 @@ pixelpouch --capture-region     # the same, as one flag (also --capture-window, 
 
 ### Screenshots from the terminal
 
-`pixelpouch-cli` takes a screenshot, saves it to the library and prints its path. PixelPouch doesn't have to be running; if it is, it shows the new screenshot right away. The installers don't include it yet: build it with `cargo build --release -p pixelpouch-cli`.
+`pixelpouch-cli` takes a screenshot, saves it to the library and prints its path. PixelPouch doesn't have to be running; if it is, it shows the new screenshot right away.
+
+It comes with PixelPouch, from the first version after 0.1.0:
+
+- **Windows, and Linux with the `.deb`:** it is there after installing. Open a new terminal if it isn't found.
+- **macOS:** make it available with `sudo mkdir -p /usr/local/bin && sudo ln -s /Applications/PixelPouch.app/Contents/MacOS/pixelpouch-cli /usr/local/bin/`.
+- **AppImage:** make a link to it with that name, in a folder that is in your `PATH`: `ln -s "$PWD"/PixelPouch-*.AppImage ~/.local/bin/pixelpouch-cli`.
 
 ```sh
 pixelpouch-cli full                                  # every monitor
@@ -73,7 +79,13 @@ pixelpouch-cli window --clipboard                    # also copy it
 pixelpouch-cli full --delay 3 --json                 # after 3 seconds, with details as JSON
 ```
 
-`pixelpouch-cli --help` has all options, and `pixelpouch-cli completions bash` (or `zsh`, `fish`, `powershell`, `elvish`) prints a script for completing them.
+It also suits a shortcut of your window manager, such as this one for Sway and i3:
+
+```
+bindsym Print exec pixelpouch-cli region --clipboard
+```
+
+`pixelpouch-cli --help` has all options, and `pixelpouch-cli completions bash` (or `zsh`, `fish`, `powershell`, `elvish`) prints a script for completing them, which the `.deb` has set up already.
 
 - It exits with 0 when done, 1 when something went wrong, 2 for wrong arguments, and 3 when you cancelled the selection. Errors go to stderr.
 - After `--clipboard`, on Linux a small process stays behind to hand out the picture until you copy something else.

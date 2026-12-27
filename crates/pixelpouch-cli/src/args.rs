@@ -72,11 +72,6 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Keep the picture on stdin on the clipboard until something else is
-    /// copied
-    #[cfg(target_os = "linux")]
-    #[command(name = crate::clipboard::HOLD, hide = true)]
-    HoldClipboard { width: u32, height: u32 },
     /// Print a script that has a shell complete the arguments
     Completions { shell: clap_complete::Shell },
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tries the packages in target/dist: checks them, installs the .deb (with sudo),
 # and starts and quits the app from both. Meant for CI, as it leaves things
-# behind. Needs desktop-file-utils, lintian, xvfb and dbus-x11.
+# behind. Needs desktop-file-utils, lintian, xvfb, dbus-x11 and xclip.
 set -euo pipefail
 # shellcheck source=../common.sh
 source "$(dirname "$0")/../common.sh"
@@ -29,6 +29,22 @@ try_out() {
     ' bash "$@"
 }
 
+# Has the terminal program "$1" say its version, take a screenshot and copy it.
+try_cli() {
+  echo "Trying $1"
+  [[ $("$1" --version) == "$CLI_BIN $VERSION" ]]
+  # Without -noreset, Xvfb starts over whenever nothing is connected.
+  # shellcheck disable=SC2016
+  timeout 120 env XDG_CONFIG_HOME="$home/config" XDG_RUNTIME_DIR="$home" \
+    xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" bash -ec '
+      "$1" full --clipboard --output "$2/shot.png"
+      xclip -selection clipboard -target image/png -out | file - | grep "PNG image"
+      # Ends the process that keeps the picture.
+      echo | xclip -selection clipboard
+    ' bash "$1" "$home"
+  file "$home/shot.png" | grep "PNG image"
+}
+
 desktop-file-validate "$ROOT/target/packaging/deb/usr/share/applications/$APP_ID.desktop"
 dpkg-deb --info "$deb"
 dpkg-deb --contents "$deb"
@@ -37,10 +53,15 @@ lintian --fail-on error --suppress-tags no-changelog,embedded-library "$deb"
 
 sudo apt-get install -y --no-install-recommends "$deb"
 try_out "$APP_BIN"
+try_cli "$CLI_BIN"
+[[ -s /usr/share/bash-completion/completions/$CLI_BIN ]]
 sudo apt-get remove -y "$APP_BIN"
 if command -v "$APP_BIN"; then
   echo "It is still there after removing the package." >&2
   exit 1
 fi
 
-APPIMAGE_EXTRACT_AND_RUN=1 try_out "$appimage"
+export APPIMAGE_EXTRACT_AND_RUN=1
+try_out "$appimage"
+ln -s "$appimage" "$home/$CLI_BIN"
+try_cli "$home/$CLI_BIN"

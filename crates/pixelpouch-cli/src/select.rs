@@ -2,7 +2,6 @@
 //! the running PixelPouch does it, and is started if there is none.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, bail};
@@ -10,6 +9,8 @@ use anyhow::{Context as _, bail};
 use pixelpouch_capture::{Capture, CapturedWindow, Rect, RgbaImage};
 use pixelpouch_core::instance;
 use pixelpouch_core::selection::{self, Answer, START_FLAG, Select};
+
+use crate::programs;
 
 /// How long PixelPouch may take to start.
 const START_TIME: Duration = Duration::from_secs(30);
@@ -53,19 +54,12 @@ pub fn select(what: Select) -> anyhow::Result<Option<(Capture, SystemTime)>> {
     Ok(Some((capture, selected.captured_at)))
 }
 
-/// The app's program next to this one, where installers and builds put it.
-fn app_beside() -> Option<PathBuf> {
-    let name = format!("pixelpouch{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::current_exe().ok()?.canonicalize().ok()?;
-    Some(path.with_file_name(name)).filter(|p| p.is_file())
-}
-
 /// Through the shell, because a child process would inherit the pipe that
 /// this program's output goes to, and whoever reads that would wait for
 /// PixelPouch to quit.
 #[cfg(windows)]
 fn launch() -> io::Result<()> {
-    let app = app_beside().map_or_else(
+    let app = programs::app_beside().map_or_else(
         || "pixelpouch.exe".to_owned(),
         |p| {
             let path = p.to_string_lossy();
@@ -80,7 +74,7 @@ fn launch() -> io::Result<()> {
 /// can only be started directly.
 #[cfg(target_os = "macos")]
 fn launch() -> io::Result<()> {
-    let beside = app_beside();
+    let beside = programs::app_beside();
     let bundle = beside
         .as_deref()
         .and_then(|p| p.ancestors().nth(3))
@@ -103,7 +97,10 @@ fn launch() -> io::Result<()> {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn launch() -> io::Result<()> {
-    spawn(&app_beside().unwrap_or_else(|| "pixelpouch".into()))
+    let program = programs::app_image()
+        .or_else(programs::app_beside)
+        .unwrap_or_else(|| "pixelpouch".into());
+    spawn(&program)
 }
 
 /// Starts the app so that it outlives this program and the terminal.
@@ -113,6 +110,7 @@ fn spawn(app: &std::path::Path) -> io::Result<()> {
     use std::process::Stdio;
 
     std::process::Command::new(app)
+        .arg0("pixelpouch")
         .arg(START_FLAG)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

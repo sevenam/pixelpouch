@@ -16,8 +16,16 @@ app=$copy/$APP_NAME.app
 exe=$app/Contents/MacOS/$APP_BIN
 codesign --verify --deep --strict --verbose=2 "$app"
 [[ -s $app/Contents/Resources/THIRD-PARTY-LICENSES.txt ]]
-lipo "$exe" -verify_arch arm64 x86_64
+cli=$app/Contents/MacOS/$CLI_BIN
+for bin in "$exe" "$cli"; do
+  lipo "$bin" -verify_arch arm64 x86_64
+done
 [[ $("$exe" --version) == "$APP_NAME $VERSION" ]]
+# As the README has it.
+ln -s "$cli" "$copy/$CLI_BIN"
+[[ $("$copy/$CLI_BIN" --version) == "$CLI_BIN $VERSION" ]]
+"$copy/$CLI_BIN" full --output "$copy/shot.png"
+[[ -s $copy/shot.png ]]
 if [[ -n ${NOTARY_KEY:-} ]]; then
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"

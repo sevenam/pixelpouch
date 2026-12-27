@@ -6,6 +6,7 @@
 
 mod args;
 mod clipboard;
+mod programs;
 mod screen;
 mod select;
 
@@ -37,6 +38,14 @@ fn main() -> ExitCode {
         .with_env_filter(filter)
         .with_writer(io::stderr)
         .init();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = clipboard::hold_if_asked() {
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     match run(Cli::parse().command) {
         Ok(code) => code,
         Err(e) => {
@@ -100,8 +109,6 @@ fn run(command: Command) -> anyhow::Result<ExitCode> {
             list_windows(json)?;
         }
         Command::Monitors { json } => list_monitors(&screen::monitors()?, json)?,
-        #[cfg(target_os = "linux")]
-        Command::HoldClipboard { width, height } => clipboard::hold(width, height)?,
         Command::Completions { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "pixelpouch-cli", &mut script);

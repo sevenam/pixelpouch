@@ -20,7 +20,17 @@
 
     <Feature Id="Main">
       <Component Id="App" Directory="INSTALLFOLDER" Guid="*">
-        <File Id="AppExe" Source="$(EXE)" Name="$(APP_BIN).exe" KeyPath="yes" />
+        <File Id="AppExe" Source="$(BUILT)/$(APP_BIN).exe" Name="$(APP_BIN).exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Cli" Directory="INSTALLFOLDER" Guid="*">
+        <File Id="CliExe" Source="$(BUILT)/$(CLI_BIN).exe" Name="$(CLI_BIN).exe" KeyPath="yes" />
+      </Component>
+      <!-- So that a terminal finds it. Windows takes only this folder out again. -->
+      <Component Id="Path" Directory="INSTALLFOLDER" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\$(APP_NAME)" Name="Path" Type="integer" Value="1"
+                       KeyPath="yes" />
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last"
+                     System="no" Permanent="no" />
       </Component>
       <Component Id="License" Directory="INSTALLFOLDER" Guid="*">
         <File Id="LicenseFile" Source="$(ROOT)/LICENSE" Name="LICENSE.txt" KeyPath="yes" />
