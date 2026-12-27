@@ -863,6 +863,8 @@ pub struct PixelPouchApp {
     tool: Tool,
     /// When that was opened.
     opened: Instant,
+    /// When the capture was taken that opens in the editor once it is saved.
+    awaited: Option<SystemTime>,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
     /// Whether macOS lets PixelPouch capture the screen.
@@ -1003,6 +1005,7 @@ impl PixelPouchApp {
             editor: None,
             tool: Tool::default(),
             opened: Instant::now(),
+            awaited: None,
             last_capture: None,
             capture_error: None,
             screen_access,
@@ -1121,6 +1124,8 @@ impl PixelPouchApp {
     /// Opens the library again, after its folder went away or came back.
     fn reopen_library(&mut self, ctx: &egui::Context) {
         self.save_edited(ctx, true);
+        // Its id may be another screenshot's in this library.
+        self.awaited = None;
         self.library = open_library(ctx, &mut self.settings, &self.sender);
         self.save_unsaved();
         self.follow_edited();
@@ -1834,6 +1839,8 @@ impl PixelPouchApp {
                     }
                 }
             }
+            // Of several captures in a row, the newest ends up open.
+            self.awaited = options.open_editor.then_some(self.captured_at);
             self.section = if options.open_editor {
                 Section::Editor
             } else {
@@ -1843,7 +1850,7 @@ impl PixelPouchApp {
             // up for the editor or to explain a problem; a failed save
             // brings it up when the writer reports back.
             show_window |= options.open_editor || copy_failed;
-            self.save_capture(capture);
+            self.save_capture(ctx, capture);
         } else {
             tracing::debug!("capture cancelled");
             show_window |= self.capture_error.is_some();
@@ -1868,7 +1875,7 @@ impl PixelPouchApp {
     }
 
     /// Hands a capture to the library writer.
-    fn save_capture(&mut self, capture: Capture) {
+    fn save_capture(&mut self, ctx: &egui::Context, capture: Capture) {
         let mode = capture_mode(self.capture_kind, &capture);
         let (source_app, window_title) = capture.window.map_or((None, None), |w| {
             let non_empty = |s: String| (!s.is_empty()).then_some(s);
@@ -1886,6 +1893,7 @@ impl PixelPouchApp {
         } else {
             // No writer thread: keep the capture on screen at least.
             self.capture_saved_result(
+                ctx,
                 new,
                 Err(self
                     .library
@@ -1905,20 +1913,26 @@ impl PixelPouchApp {
         if let (Ok(screenshot), Some(text_reader)) = (&saved.result, &self.library.text_reader) {
             text_reader.read(screenshot.id);
         }
-        let failed =
-            self.capture_saved_result(saved.capture, saved.result.map_err(|e| e.to_string()));
+        let result = saved.result.map_err(|e| e.to_string());
+        let failed = self.capture_saved_result(ctx, saved.capture, result);
         if failed {
             self.show_main_window(ctx);
         }
         ctx.request_repaint();
     }
 
-    /// Records where the last capture went; returns whether saving failed.
+    /// Records where the last capture went, and opens it in the editor if it
+    /// is to; returns whether saving failed.
     fn capture_saved_result(
         &mut self,
+        ctx: &egui::Context,
         capture: NewCapture,
         saved: Result<Screenshot, String>,
     ) -> bool {
+        let awaited = self
+            .awaited
+            .take_if(|at| *at == capture.captured_at)
+            .is_some();
         let failed = if let Err(e) = &saved {
             if self.unsaved.len() < MAX_UNSAVED {
                 self.unsaved.push(capture.clone());
@@ -1926,11 +1940,21 @@ impl PixelPouchApp {
             self.capture_error = Some(format!(
                 "The capture could not be saved to the library: {e}"
             ));
+            if awaited && self.section == Section::Editor {
+                // Only the library shows what went wrong.
+                self.section = Section::Library;
+            }
             true
         } else {
             self.library.refresh();
             false
         };
+        if awaited && let Ok(screenshot) = &saved {
+            // Whoever went to another section meanwhile stays there.
+            let section = self.section;
+            self.open_in_editor(ctx, screenshot.id);
+            self.section = section;
+        }
         self.last_capture = Some(LastCapture { capture, saved });
         failed
     }
@@ -2211,7 +2235,10 @@ impl PixelPouchApp {
             return;
         };
         match command {
-            Command::Open(id) => self.open_in_editor(ctx, id),
+            Command::Open(id) => {
+                self.awaited = None;
+                self.open_in_editor(ctx, id);
+            }
             Command::Share(share, items) => {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
                 self.share(share, items, Instant::now());
@@ -2681,6 +2708,15 @@ impl PixelPouchApp {
     fn editor_ui(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let keys = !self.has_dialog();
         self.library.update_view(&self.settings.library);
+        if self.awaited.is_some() {
+            // Another screenshot would look like the new one.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Saving the screenshot…");
+            });
+            self.library_dialogs(ui.ctx(), None);
+            return;
+        }
         if self.editor.is_none()
             && let Some(reader) = &self.library.reader
             && let Some(id) = to_open(reader, self.settings.last_viewed.as_deref())
@@ -2895,5 +2931,162 @@ mod tests {
         assert_eq!(to_open(&library, Some(&older.path)), Some(older.id));
         assert_eq!(to_open(&library, None), Some(newest.id));
         assert_eq!(to_open(&library, Some("gone.png")), Some(newest.id));
+    }
+
+    /// An app with an empty library in `dir` that opens captures in the
+    /// editor, without anything that reaches into the system.
+    fn app(ctx: &egui::Context, dir: &Path) -> PixelPouchApp {
+        let mut settings = Settings {
+            library_dir: dir.join("library"),
+            recognize_text: false,
+            check_for_updates: false,
+            ..Settings::default()
+        };
+        settings.capture.open_editor = true;
+        settings.capture.copy_to_clipboard = false;
+        let (sender, events) = events::channel(ctx);
+        let library = open_library(ctx, &mut settings, &sender);
+        PixelPouchApp {
+            section: Section::Library,
+            saved: settings.clone(),
+            store: None,
+            save_error: None,
+            region: RegionCapture::Idle,
+            capture_kind: CaptureKind::Region,
+            capture_options: CaptureOptions::default(),
+            captured_at: SystemTime::UNIX_EPOCH,
+            caller: None,
+            window: MainWindow::default(),
+            library,
+            editor: None,
+            tool: Tool::default(),
+            opened: Instant::now(),
+            awaited: None,
+            last_capture: None,
+            capture_error: None,
+            screen_access: ScreenAccess::new(&sender),
+            unsaved: Vec::new(),
+            location_prompt: None,
+            mover: None,
+            events,
+            tray: None,
+            tray_error: None,
+            hotkeys: HotkeyService::unconnected(),
+            autostart_error: None,
+            updates: UpdateChecker::new(false, &sender),
+            sender,
+            clipboard: Clipboard::default(),
+            release_pointer: false,
+            quitting: false,
+            wayland: false,
+            settings,
+        }
+    }
+
+    /// Takes a capture, `secs` after the first one could be, but leaves the
+    /// report of its save in the queue.
+    fn capture(app: &mut PixelPouchApp, ctx: &egui::Context, secs: u64) {
+        app.captured_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
+        let image = pixelpouch_library::image::RgbaImage::new(2, 2);
+        let bounds = geometry::Rect::new(0, 0, 2, 2);
+        let capture = Capture {
+            image,
+            bounds,
+            window: None,
+        };
+        app.finish_region_capture(ctx, Some(capture), None);
+    }
+
+    /// Handles events until the writer has reported `count` more saves.
+    fn wait_for_saves(app: &mut PixelPouchApp, ctx: &egui::Context, count: usize) {
+        for _ in 0..count {
+            loop {
+                let event = app.events.recv_timeout(Duration::from_secs(30));
+                if let Event::Saved(saved) = event.expect("a save is reported") {
+                    app.capture_saved(ctx, *saved);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn opened(app: &PixelPouchApp) -> Option<i64> {
+        app.editor.as_ref().map(|e| e.screenshot().id)
+    }
+
+    fn last_saved(app: &PixelPouchApp) -> i64 {
+        let last = app.last_capture.as_ref().expect("a capture");
+        last.saved.as_ref().expect("saved").id
+    }
+
+    #[test]
+    fn a_new_capture_opens_in_the_editor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+
+        // With the editor empty.
+        capture(&mut app, &ctx, 0);
+        assert!(app.awaited.is_some());
+        wait_for_saves(&mut app, &ctx, 1);
+        let first = last_saved(&app);
+        assert_eq!(opened(&app), Some(first));
+        assert_eq!(app.section, Section::Editor);
+        assert!(app.awaited.is_none());
+
+        // With another one open, which was also viewed last.
+        app.remember_viewed(&ctx, true);
+        capture(&mut app, &ctx, 1);
+        wait_for_saves(&mut app, &ctx, 1);
+        let second = last_saved(&app);
+        assert_ne!(first, second);
+        assert_eq!(opened(&app), Some(second));
+
+        // Of several at once, only the newest is opened.
+        capture(&mut app, &ctx, 2);
+        capture(&mut app, &ctx, 3);
+        wait_for_saves(&mut app, &ctx, 1);
+        assert_eq!(opened(&app), Some(second));
+        assert!(app.awaited.is_some());
+        wait_for_saves(&mut app, &ctx, 1);
+        assert_eq!(opened(&app), Some(last_saved(&app)));
+
+        // Going elsewhere before it is saved isn't undone.
+        capture(&mut app, &ctx, 4);
+        app.section = Section::Settings;
+        wait_for_saves(&mut app, &ctx, 1);
+        assert_eq!(opened(&app), Some(last_saved(&app)));
+        assert_eq!(app.section, Section::Settings);
+    }
+
+    #[test]
+    fn a_new_capture_stays_out_of_the_editor_if_that_is_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        app.settings.capture.open_editor = false;
+        capture(&mut app, &ctx, 0);
+        wait_for_saves(&mut app, &ctx, 1);
+        last_saved(&app);
+        assert_eq!(opened(&app), None);
+        assert_eq!(app.section, Section::Library);
+        assert!(!app.window.visible);
+    }
+
+    #[test]
+    fn a_capture_that_cannot_be_saved_shows_why() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        capture(&mut app, &ctx, 0);
+        wait_for_saves(&mut app, &ctx, 1);
+        let first = opened(&app);
+        app.library.writer = None;
+        capture(&mut app, &ctx, 1);
+        assert_eq!(opened(&app), first);
+        assert_eq!(app.section, Section::Library);
+        assert!(app.awaited.is_none());
+        assert!(app.capture_error.is_some());
+        assert_eq!(app.unsaved.len(), 1);
     }
 }
