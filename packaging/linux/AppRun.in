@@ -1,0 +1,9 @@
+#!/bin/sh
+# Starts what is in the AppImage: the app, or the terminal program if the
+# AppImage is started under its name, which a link to it does.
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+name=${ARGV0:-$0}
+case ${name##*/} in
+  @CLI_BIN@) exec "$here/usr/bin/@CLI_BIN@" "$@" ;;
+  *) exec "$here/usr/bin/@APP_BIN@" "$@" ;;
+esac

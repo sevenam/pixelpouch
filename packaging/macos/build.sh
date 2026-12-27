@@ -14,17 +14,21 @@ source "$(dirname "$0")/../common.sh"
 export MACOSX_DEPLOYMENT_TARGET=12.0
 targets=(aarch64-apple-darwin x86_64-apple-darwin)
 rustup target add "${targets[@]}"
-binaries=()
 for target in "${targets[@]}"; do
-  cargo build --release --locked -p "$APP_CRATE" --target "$target"
-  binaries+=("$ROOT/target/$target/release/$APP_BIN")
+  cargo build --release --locked -p "$APP_CRATE" -p "$CLI_BIN" --target "$target"
 done
 
 work=$ROOT/target/packaging
 rm -rf "$work"
 app=$work/dmg/$APP_NAME.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-lipo -create -output "$app/Contents/MacOS/$APP_BIN" "${binaries[@]}"
+for bin in "$APP_BIN" "$CLI_BIN"; do
+  binaries=()
+  for target in "${targets[@]}"; do
+    binaries+=("$ROOT/target/$target/release/$bin")
+  done
+  lipo -create -output "$app/Contents/MacOS/$bin" "${binaries[@]}"
+done
 fill_in "$ROOT/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 cp "$ROOT/assets/icon/icon.icns" "$app/Contents/Resources/icon.icns"
@@ -52,6 +56,8 @@ notarise() {
   fi
 }
 
+# What is inside comes first.
+sign "$app/Contents/MacOS/$CLI_BIN"
 sign "$app"
 codesign --verify --strict --verbose=2 "$app"
 

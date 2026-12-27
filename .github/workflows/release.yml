@@ -16,6 +16,8 @@ on:
       - Cargo.toml
       - crates/pixelpouch-app/Cargo.toml
       - crates/pixelpouch-app/build.rs
+      - crates/pixelpouch-cli/Cargo.toml
+      - crates/pixelpouch-cli/build.rs
   workflow_dispatch:
 
 permissions:
@@ -72,7 +74,7 @@ jobs:
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxcb1-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev \
             libgbm-dev libegl1-mesa-dev libdrm-dev \
-            dpkg-dev desktop-file-utils lintian xvfb dbus-x11 mesa-vulkan-drivers
+            dpkg-dev desktop-file-utils lintian xvfb dbus-x11 xclip mesa-vulkan-drivers
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -86,7 +88,7 @@ jobs:
       - name: Build
         run: |
           source packaging/common.sh
-          cargo build --release --locked -p "$APP_CRATE"
+          cargo build --release --locked -p "$APP_CRATE" -p "$CLI_BIN"
 
       - name: Package
         run: packaging/linux/build.sh
@@ -202,7 +204,7 @@ jobs:
       - name: Build
         run: |
           source packaging/common.sh
-          cargo build --release --locked -p "$APP_CRATE"
+          cargo build --release --locked -p "$APP_CRATE" -p "$CLI_BIN"
 
       - name: Log in to Azure
         if: env.HAS_SIGNING == 'true'
@@ -212,7 +214,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign the program
+      - name: Sign the programs
         if: env.HAS_SIGNING == 'true'
         uses: Azure/artifact-signing-action@208f8af4bf26cf2af8597424e3cb5582801523ba # v2.0.0
         with:

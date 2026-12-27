@@ -9,6 +9,7 @@ $name = $names.APP_NAME
 $bin = $names.APP_BIN
 $msi = (Get-Item "$root/target/dist/*.msi").FullName
 $exe = "$env:LOCALAPPDATA\Programs\$name\$bin.exe"
+$cli = "$($names.CLI_BIN).exe"
 $shortcut = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$name.lnk"
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -26,6 +27,12 @@ function Installer($what, $package) {
   }
 }
 
+# The folders in the user's PATH.
+function UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ } }
+
+# How often the program's folder is among them.
+function PathEntries { @(UserPath | Where-Object { $_.TrimEnd('\') -eq (Split-Path $exe) }).Count }
+
 function NewCode { [guid]::NewGuid().ToString('B').ToUpper() }
 
 # Closes the files these objects have open.
@@ -40,6 +47,7 @@ function Installed {
   $windowsInstaller.RelatedProducts("{$($names.MSI_UPGRADE_CODE)}") | ForEach-Object { $_ }
 }
 
+$path = @(UserPath) -join ';'
 Installer '/i' $msi
 Assert (Test-Path $exe) "$exe is there"
 Assert (Test-Path "$(Split-Path $exe)\THIRD-PARTY-LICENSES.txt") 'the licences are there'
@@ -51,6 +59,14 @@ Assert ($windowsInstaller.ProductInfo($code, 'AssignmentType') -eq '0') 'it is i
 $info = (Get-Item $exe).VersionInfo
 Assert ($info.ProductName -eq $name) "the program says it is $($info.ProductName) $($info.FileVersion)"
 Assert (-not (Get-Process $bin -ErrorAction SilentlyContinue)) 'a silent install does not start it'
+
+Assert ((PathEntries) -eq 1) 'its folder is in the PATH'
+# As a terminal opened now has it.
+$env:Path += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+$version = & $cli --version
+Assert ($version -like "$($names.CLI_BIN) *") "a terminal finds $version"
+& $cli full --output "$env:TEMP\shot.png"
+Assert ($LASTEXITCODE -eq 0 -and (Test-Path "$env:TEMP\shot.png")) 'it takes a screenshot'
 
 $app = Start-Process $exe -PassThru
 Start-Sleep 15
@@ -78,6 +94,7 @@ Installer '/i' $other
 Assert $app.HasExited 'an upgrade has the running app quit'
 Assert (Test-Path $exe) 'the program is there after the upgrade'
 Assert (@(Installed).Count -eq 1) 'the old version is gone'
+Assert ((PathEntries) -eq 1) 'its folder is in the PATH once after the upgrade'
 Assert ($null -ne (Get-ItemProperty $run).$name) 'it still starts at login after the upgrade'
 
 $app = Start-Process $exe -PassThru
@@ -86,5 +103,7 @@ Installer '/x' $other
 Assert $app.HasExited 'removing it has the running app quit'
 Assert (-not (Test-Path (Split-Path $exe))) 'its folder is gone'
 Assert (-not (Test-Path $shortcut)) 'the Start menu entry is gone'
+$left = @(UserPath) -join ';'
+Assert ($left -eq $path) "the PATH is '$left', as it was ('$path')"
 Assert (@(Installed).Count -eq 0) 'Windows no longer knows of it'
 Assert ($null -eq (Get-ItemProperty $run).$name) 'it no longer starts at login'

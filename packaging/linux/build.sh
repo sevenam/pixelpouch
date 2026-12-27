@@ -13,7 +13,7 @@ mkdir -p "$work"
 
 # Installs the app's files under $1, as they would be in /.
 install_files() {
-  install -Dm755 "$ROOT/target/release/$APP_BIN" "$1/usr/bin/$APP_BIN"
+  install -Dm755 -t "$1/usr/bin" "$ROOT/target/release/$APP_BIN" "$ROOT/target/release/$CLI_BIN"
   install -d "$1/usr/share/applications"
   fill_in "$ROOT/packaging/linux/app.desktop.in" >"$1/usr/share/applications/$APP_ID.desktop"
   chmod 644 "$1/usr/share/applications/$APP_ID.desktop"
@@ -26,10 +26,21 @@ install_files() {
     "$1/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 }
 
+# Has bash, zsh and fish complete the arguments of the terminal program.
+install_completions() {
+  local cli=$1/usr/bin/$CLI_BIN share=$1/usr/share
+  install -d "$share/bash-completion/completions" "$share/zsh/vendor-completions" \
+    "$share/fish/vendor_completions.d"
+  "$cli" completions bash >"$share/bash-completion/completions/$CLI_BIN"
+  "$cli" completions zsh >"$share/zsh/vendor-completions/_$CLI_BIN"
+  "$cli" completions fish >"$share/fish/vendor_completions.d/$CLI_BIN.fish"
+}
+
 build_deb() {
   local root=$work/deb arch depends
   arch=$(dpkg --print-architecture)
   install_files "$root"
+  install_completions "$root"
   install -d "$root/usr/share/doc/$APP_BIN"
   {
     cat "$ROOT/LICENSE"
@@ -38,11 +49,11 @@ build_deb() {
   } >"$root/usr/share/doc/$APP_BIN/copyright"
   chmod 644 "$root/usr/share/doc/$APP_BIN/copyright"
 
-  # What the program is linked with. dpkg-shlibdeps insists on a source package.
+  # What the programs are linked with. dpkg-shlibdeps insists on a source package.
   mkdir -p "$work/shlibs/debian"
   printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$APP_BIN" "$APP_BIN" \
     >"$work/shlibs/debian/control"
-  depends=$(cd "$work/shlibs" && dpkg-shlibdeps -O "$root/usr/bin/$APP_BIN" |
+  depends=$(cd "$work/shlibs" && dpkg-shlibdeps -O "$root/usr/bin/$APP_BIN" "$root/usr/bin/$CLI_BIN" |
     sed -n 's/^shlibs:Depends=//p')
   # What it loads when it starts, so the above doesn't see it: windows (winit)
   # and graphics (wgpu).
@@ -64,7 +75,7 @@ Homepage: $REPOSITORY
 Description: $APP_SUMMARY
  Captures a region, a window or the whole screen, keeps the screenshots in a
  library that can be searched by the text in them, and draws arrows, boxes and
- text on them.
+ text on them. $CLI_BIN does the capturing from a terminal or a script.
 EOF
   dpkg-deb --root-owner-group --build "$root" "$DIST/${APP_BIN}_${VERSION/-/\~}_$arch.deb"
 }
@@ -94,6 +105,8 @@ build_appimage() {
   for lib in libXcursor.so.1 libXi.so.6 libXrandr.so.2 libxkbcommon.so.0 libxkbcommon-x11.so.0; do
     libs+=(--library "$(ldconfig -p | awk -v lib="$lib" '$1 == lib && /x86-64/ { print $NF; exit }')")
   done
+  fill_in "$ROOT/packaging/linux/AppRun.in" >"$work/AppRun"
+  chmod 755 "$work/AppRun"
   # The tools are AppImages too; this way they don't need FUSE. The binary
   # was stripped by Cargo already.
   APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 ARCH=$arch \
@@ -101,6 +114,7 @@ build_appimage() {
     LDAI_OUTPUT=$DIST/$APP_NAME-$VERSION-linux-$arch.AppImage \
     "$work/linuxdeploy" --appdir "$appdir" "${libs[@]}" \
     --desktop-file "$appdir/usr/share/applications/$APP_ID.desktop" \
+    --custom-apprun "$work/AppRun" \
     --output appimage
 }
 

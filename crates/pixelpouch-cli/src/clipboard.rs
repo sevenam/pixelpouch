@@ -2,9 +2,10 @@
 
 use pixelpouch_capture::RgbaImage;
 
-/// The command that does [`hold`]. Not in the help.
+/// The command that does [`hold`], followed by the width and height. Not one
+/// of [`crate::args::Command`], or shells would complete it.
 #[cfg(target_os = "linux")]
-pub const HOLD: &str = "hold-clipboard";
+const HOLD: &str = "hold-clipboard";
 
 /// What [`hold`] answers when the picture can be pasted.
 #[cfg(target_os = "linux")]
@@ -28,7 +29,12 @@ pub fn copy(image: &RgbaImage) -> anyhow::Result<()> {
 
     use anyhow::Context as _;
 
-    let mut holder = Command::new(std::env::current_exe()?)
+    let program = match crate::programs::app_image() {
+        Some(path) => path,
+        None => std::env::current_exe()?,
+    };
+    let mut holder = Command::new(program)
+        .arg0("pixelpouch-cli")
         .arg(HOLD)
         .args([image.width().to_string(), image.height().to_string()])
         .stdin(Stdio::piped())
@@ -59,10 +65,22 @@ pub fn copy(image: &RgbaImage) -> anyhow::Result<()> {
     }
 }
 
+/// Does [`hold`] if that is what this process was started for.
+#[cfg(target_os = "linux")]
+pub fn hold_if_asked() -> Option<anyhow::Result<()>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != HOLD {
+        return None;
+    }
+    let mut size = || args.next()?.to_str()?.parse().ok();
+    let (width, height) = (size()?, size()?);
+    Some(hold(width, height))
+}
+
 /// Puts the picture on stdin, as RGBA, on the clipboard, says so (or what
 /// went wrong) in a line on stdout, and keeps it there until something else is copied.
 #[cfg(target_os = "linux")]
-pub fn hold(width: u32, height: u32) -> anyhow::Result<()> {
+fn hold(width: u32, height: u32) -> anyhow::Result<()> {
     use std::io::Read as _;
 
     use anyhow::Context as _;

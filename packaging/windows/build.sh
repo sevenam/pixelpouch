@@ -9,9 +9,9 @@ source "$(dirname "$0")/../common.sh"
 
 root=$(cygpath -m "$ROOT")
 defines=()
-for name in APP_NAME APP_BIN APP_SUMMARY PUBLISHER REPOSITORY NUMERIC_VERSION MSI_UPGRADE_CODE; do
+for name in APP_NAME APP_BIN CLI_BIN APP_SUMMARY PUBLISHER REPOSITORY NUMERIC_VERSION MSI_UPGRADE_CODE; do
   defines+=(-d "$name=${!name}")
 done
 wix build "$root/packaging/windows/installer.wxs" -arch x64 "${defines[@]}" \
-  -d "ROOT=$root" -d "EXE=$root/target/release/$APP_BIN.exe" -pdbtype none \
+  -d "ROOT=$root" -d "BUILT=$root/target/release" -pdbtype none \
   -o "$(cygpath -m "$DIST")/$APP_NAME-$VERSION-windows-x64.msi"
