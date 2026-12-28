@@ -42,6 +42,7 @@ use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
 use crate::window_order::MainWindowHandle;
+use crate::window_size;
 use crate::{autostart, settings_ui::SystemStatus};
 
 /// How long to wait after hiding the main window before freezing the
@@ -905,6 +906,7 @@ pub struct PixelPouchApp {
 }
 
 /// What the app keeps track of about its main window.
+#[allow(clippy::struct_excessive_bools)] // independent facts
 #[derive(Debug, Default)]
 struct MainWindow {
     /// Whether it is shown, as far as we've asked for it.
@@ -922,6 +924,11 @@ struct MainWindow {
     /// Where it was before it was hidden; some X11 window managers place it
     /// anew when it is shown again.
     pos: Option<egui::Pos2>,
+    /// Whether it was maximized before it was hidden, or is to be at first.
+    maximized: bool,
+    /// It hasn't been shown yet since the start.
+    just_started: bool,
+    size: window_size::Watch,
     /// eframe shows the window after painting its first frame whatever the
     /// viewport builder said, so a hidden start hides it again afterwards.
     hide_after_first_frame: bool,
@@ -971,14 +978,12 @@ impl PixelPouchApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         store: Option<SettingsStore>,
+        mut settings: Settings,
         startup: Startup,
     ) -> Self {
         let ctx = &cc.egui_ctx;
         icons::install(ctx);
         theme::install(ctx);
-        let mut settings = store
-            .as_ref()
-            .map_or_else(Settings::default, SettingsStore::load_or_default);
         tracing::info!(library = %settings.library_dir.display(), "settings loaded");
         theme::apply(ctx, settings.theme);
 
@@ -1026,6 +1031,7 @@ impl PixelPouchApp {
         share::clean_up();
         let updates = UpdateChecker::new(settings.check_for_updates, &sender);
         let saved = settings.clone();
+        let maximized = settings.window.maximized;
         let library = open_library(ctx, &mut settings, &sender);
 
         Self {
@@ -1043,6 +1049,8 @@ impl PixelPouchApp {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
                 handle: MainWindowHandle::new(cc),
+                maximized,
+                just_started: true,
                 ..MainWindow::default()
             },
             library,
@@ -1601,9 +1609,7 @@ impl PixelPouchApp {
         }
         if !self.window.visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            if let Some(pos) = self.window.pos.take() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            }
+            self.put_back(ctx);
             self.window.visible = true;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1646,12 +1652,62 @@ impl PixelPouchApp {
                 handle.focus_when_shown(false);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            if let Some(pos) = self.window.pos.take() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            }
+            self.put_back(ctx);
             self.window.lower = true;
         }
         ctx.request_repaint();
+    }
+
+    /// Puts the window, which was just shown, where it was before it was hidden.
+    fn put_back(&mut self, ctx: &egui::Context) {
+        let pos = self.window.pos.take();
+        // Elsewhere it still is maximized, and moving it would end that.
+        if self.window.maximized && !cfg!(target_os = "linux") {
+            return;
+        }
+        if let Some(pos) = pos {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+        if self.window.maximized {
+            // X11 window managers forget it when a window is hidden.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+    }
+
+    /// Maximizes the window after it was shown for the first time, if it is to
+    /// be, or is too large for the monitor it is on.
+    fn maximize_at_start(&mut self, ctx: &egui::Context) {
+        if !self.window.just_started || !self.window.visible {
+            return;
+        }
+        if ctx.cumulative_frame_nr() == 0 {
+            // It is only shown once this frame is painted, and X11 window
+            // managers don't maximize hidden windows.
+            ctx.request_repaint();
+            return;
+        }
+        self.window.just_started = false;
+        let size = self.settings.window;
+        let fits = ctx.input(|i| window_size::fits(size, i.viewport()));
+        if !fits || (size.maximized && cfg!(target_os = "linux")) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+    }
+
+    /// Has the settings remember how large the window is, once it has kept
+    /// that size for a moment.
+    fn remember_size(&mut self, ctx: &egui::Context) {
+        if self.window.visible
+            && !self.window.just_started
+            && let Some(size) = window_size::current(ctx, self.settings.window)
+        {
+            self.window.size.see(size, self.settings.window);
+        }
+        if let Some(size) = self.window.size.settled(false) {
+            self.settings.window = size;
+        } else if let Some(wait) = self.window.size.wait() {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     #[cfg(windows)]
@@ -1692,9 +1748,13 @@ impl PixelPouchApp {
     }
 
     fn hide_main_window(&mut self, ctx: &egui::Context) {
-        if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
-            self.window.pos = Some(rect.min);
-        }
+        ctx.input(|i| {
+            let window = i.viewport();
+            if let Some(rect) = window.outer_rect {
+                self.window.pos = Some(rect.min);
+            }
+            self.window.maximized = window.maximized == Some(true);
+        });
         // Wayland ignores hiding a window; minimizing gets it off the screen.
         let command = if self.wayland {
             egui::ViewportCommand::Minimized(true)
@@ -3073,6 +3133,8 @@ impl eframe::App for PixelPouchApp {
             ui.ctx().send_viewport_cmd(command);
             self.window.leaving = Leaving::Since(Instant::now());
         }
+        self.maximize_at_start(ui.ctx());
+        self.remember_size(ui.ctx());
         self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());
 
@@ -3111,11 +3173,15 @@ impl eframe::App for PixelPouchApp {
         let ctx = egui::Context::default();
         self.save_edited(&ctx, true);
         self.remember_viewed(&ctx, true);
-        if self.settings.last_viewed != self.saved.last_viewed
+        if let Some(size) = self.window.size.settled(true) {
+            self.settings.window = size;
+        }
+        if (self.settings.last_viewed != self.saved.last_viewed
+            || self.settings.window != self.saved.window)
             && let Some(store) = &self.store
             && let Err(e) = store.save(&self.settings)
         {
-            tracing::warn!(error = %e, "could not remember what was viewed last");
+            tracing::warn!(error = %e, "could not remember what was viewed last and how large the window is");
         }
     }
 }

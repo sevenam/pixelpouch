@@ -140,6 +140,26 @@ pub struct LastRegion {
     pub parts: Vec<ScreenPart>,
 }
 
+/// How large the main window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSize {
+    /// Without its frame, in points, when it isn't maximized.
+    pub width: u32,
+    pub height: u32,
+    /// It fills the screen, and has the size above when that ends.
+    pub maximized: bool,
+}
+
+impl Default for WindowSize {
+    fn default() -> Self {
+        Self {
+            width: 1100,
+            height: 720,
+            maximized: true,
+        }
+    }
+}
+
 /// What happens around a capture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -384,6 +404,9 @@ pub struct Settings {
         deserialize_with = "known_or_default"
     )]
     pub last_region: Option<LastRegion>,
+    /// How large the main window was last, to open it like that again.
+    #[serde(deserialize_with = "known_or_default")]
+    pub window: WindowSize,
     /// macOS was asked to let PixelPouch record the screen. It shows its own
     /// dialog about that the first time only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -417,6 +440,7 @@ impl Default for Settings {
             last_library: None,
             last_viewed: None,
             last_region: None,
+            window: WindowSize::default(),
             screen_access_asked: false,
             theme: Theme::default(),
             image_format: ImageFormat::default(),
@@ -614,6 +638,11 @@ mod tests {
                     },
                 }],
             }),
+            window: WindowSize {
+                width: 900,
+                height: 600,
+                maximized: false,
+            },
             capture: CaptureOptions {
                 include_cursor: true,
                 copy_to_clipboard: false,
@@ -687,6 +716,15 @@ mod tests {
         let saved = settings.to_toml().expect("serialise");
         let reloaded = Settings::from_toml(&saved).expect("parse");
         assert!(!reloaded.capture.confirm_on_release);
+    }
+
+    #[test]
+    fn the_window_is_maximized_until_its_size_is_known() {
+        for text in ["", "window = 5\n", "[window]\nwidth = -3\n"] {
+            let settings = Settings::from_toml(text).expect("parse");
+            assert_eq!(settings.window, WindowSize::default());
+            assert!(settings.window.maximized);
+        }
     }
 
     #[test]
