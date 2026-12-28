@@ -20,6 +20,8 @@ use crate::share::Done;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Capture(CaptureKind),
+    /// Wait this many seconds before captures from now on.
+    Delay(u32),
     /// Bring the main window to the front.
     Show,
     /// Show the main window at this section.
@@ -39,6 +41,7 @@ impl Request {
             Self::Capture(CaptureKind::Window) => "capture window",
             Self::Capture(CaptureKind::FullScreen) => "capture fullscreen",
             Self::Capture(CaptureKind::LastRegion) => "capture last-region",
+            Self::Delay(seconds) => return format!("delay {seconds}"),
             Self::Show => "show",
             Self::Open(Section::Library) => "open library",
             Self::Open(Section::Editor) => "open editor",
@@ -55,6 +58,7 @@ impl Request {
         let mut words = line.split_whitespace();
         let request = match (words.next()?, words.next()) {
             ("capture", Some(kind)) => Self::Capture(CaptureKind::from_name(kind)?),
+            ("delay", Some(seconds)) => Self::Delay(seconds.parse().ok()?),
             ("show", None) => Self::Show,
             ("open", Some("library")) => Self::Open(Section::Library),
             ("open", Some("editor")) => Self::Open(Section::Editor),
@@ -196,6 +200,7 @@ mod tests {
             Request::Capture(CaptureKind::Window),
             Request::Capture(CaptureKind::FullScreen),
             Request::Capture(CaptureKind::LastRegion),
+            Request::Delay(3),
             Request::Show,
             Request::Open(Section::Library),
             Request::Open(Section::Editor),
@@ -214,6 +219,7 @@ mod tests {
             "",
             "capture",
             "capture everything",
+            "delay soon",
             "show me",
             "open",
             "quit now",

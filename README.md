@@ -64,6 +64,8 @@ PixelPouch opens in the editor, on the screenshot you viewed last, or else on th
 
 **Capture last region** in the tray menu captures the same area as the last region again, without selecting it, for several screenshots of the same part of the screen. It can have a hotkey too, which you choose under **Settings › Hotkeys**. PixelPouch remembers the area until you select another one, also after a restart. If there is none yet, or it isn't on the same part of the same monitors any more, you select an area as usual.
 
+To capture something that takes a moment to set up, such as an open menu, choose a delay of 1, 3, 5 or 10 seconds next to the capture buttons, under **Delay** in the tray menu, or in the settings. It applies to all captures, also those started with a hotkey or `--capture`, until you choose **No delay** again. PixelPouch hides its window right away and counts down in the bottom right corner of the screen, which isn't in the screenshot. For a region or a window, you select it after that, on the picture taken then. To cancel, click the countdown, start the same capture again, or open PixelPouch. On Wayland the countdown isn't shown. `pixelpouch-cli` has its own `--delay`.
+
 The captured area flashes briefly when a screenshot is taken; turn that off under Settings if you'd rather not have it.
 
 The windows are light or dark like your system. To always have one of the two, choose it under **Settings › Appearance**. Linux doesn't tell PixelPouch which one it uses, so there it is dark unless you choose light.

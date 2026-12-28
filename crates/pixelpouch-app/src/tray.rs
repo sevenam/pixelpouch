@@ -1,6 +1,7 @@
 //! The tray (menu bar on macOS) icon and its menu.
 
-use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem};
+use pixelpouch_core::settings::CaptureOptions;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::app::{CaptureKind, Section};
@@ -10,6 +11,8 @@ use crate::events::Request;
 pub struct Tray {
     _icon: TrayIcon,
     items: Vec<(MenuId, Request)>,
+    /// The delays to choose from, in seconds.
+    delays: Vec<(u32, CheckMenuItem)>,
 }
 
 impl std::fmt::Debug for Tray {
@@ -20,10 +23,19 @@ impl std::fmt::Debug for Tray {
 
 impl Tray {
     /// Adds the icon to the tray. Must run on the main thread once the event
-    /// loop is running (macOS).
-    pub fn create() -> Result<Self, String> {
+    /// loop is running (macOS). `delay` is the one that is chosen.
+    pub fn create(delay: u32) -> Result<Self, String> {
         let menu = Menu::new();
         let mut items = Vec::new();
+        let delay_menu = Submenu::new("Delay", true);
+        let mut delays = Vec::new();
+        for seconds in CaptureOptions::DELAYS {
+            let label = CaptureOptions::delay_label(seconds);
+            let item = CheckMenuItem::new(label, true, seconds == delay, None);
+            delay_menu.append(&item).map_err(|e| e.to_string())?;
+            items.push((item.id().clone(), Request::Delay(seconds)));
+            delays.push((seconds, item));
+        }
         // `None` is a separator.
         let entries: [Option<(&str, Request)>; 9] = [
             Some(("Capture region", Request::Capture(CaptureKind::Region))),
@@ -54,6 +66,8 @@ impl Tray {
                     .map_err(|e| e.to_string())?,
             }
         }
+        // After the captures.
+        menu.insert(&delay_menu, 4).map_err(|e| e.to_string())?;
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -64,7 +78,19 @@ impl Tray {
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { _icon: icon, items })
+        Ok(Self {
+            _icon: icon,
+            items,
+            delays,
+        })
+    }
+
+    /// Checks this delay in the menu, and no other. Also needed after one was
+    /// clicked, as that only checks or unchecks that one.
+    pub fn set_delay(&self, delay: u32) {
+        for (seconds, item) in &self.delays {
+            item.set_checked(*seconds == delay);
+        }
     }
 
     /// What the menu item with `id` asks for.

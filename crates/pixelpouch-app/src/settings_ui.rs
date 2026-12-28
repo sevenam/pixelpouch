@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use pixelpouch_capture::DisplayServer;
-use pixelpouch_core::settings::{Hotkeys, ImageFormat, Settings, Theme, default_library_dir};
+use pixelpouch_core::settings::{
+    CaptureOptions, Hotkeys, ImageFormat, Settings, Theme, default_library_dir,
+};
 
 use crate::hotkeys::{HotkeyService, Note, Slot, Status};
 use crate::library_upkeep::{Activity, Work};
@@ -336,6 +338,19 @@ fn appearance(ui: &mut egui::Ui, settings: &mut Settings) {
     }
 }
 
+/// Lets the user choose how long to wait before a capture.
+pub fn delay(ui: &mut egui::Ui, id: &str, seconds: &mut u32) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(CaptureOptions::delay_label(*seconds))
+        .show_ui(ui, |ui| {
+            for choice in CaptureOptions::DELAYS {
+                ui.selectable_value(seconds, choice, CaptureOptions::delay_label(choice));
+            }
+        })
+        .response
+        .on_hover_text("How long to wait before a capture, to open a menu for example.");
+}
+
 fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
     ui.horizontal(|ui| {
         ui.label("Image format:");
@@ -348,6 +363,10 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
             });
     });
     let capture = &mut settings.capture;
+    ui.horizontal(|ui| {
+        ui.label("Wait before a capture:");
+        delay(ui, "capture_delay", &mut capture.delay);
+    });
     // The desktop portal takes the pictures there, always without it.
     let wayland = DisplayServer::current().is_wayland();
     ui.add_enabled_ui(!wayland, |ui| {

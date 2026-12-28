@@ -17,6 +17,7 @@ use pixelpouch_library::{
     move_to_trash,
 };
 
+use crate::countdown::Countdown;
 use crate::editor_details;
 use crate::editor_page::{Around, Asked, EditorPage};
 use crate::editor_recent::Recent;
@@ -54,6 +55,9 @@ const HIDE_DELAY: Duration = Duration::from_millis(120);
 const WAYLAND_HIDE_DELAY: Duration = Duration::from_millis(500);
 /// How often to look for the desktop portal's answer.
 const PORTAL_POLL: Duration = Duration::from_millis(50);
+
+/// How often to look whether the wait before a capture is over.
+const COUNTDOWN_POLL: Duration = Duration::from_millis(100);
 
 /// What kind of capture to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +105,14 @@ pub struct Startup {
 enum RegionCapture {
     #[default]
     Idle,
+    /// Counting down to the capture, with the main window hidden already.
+    /// There is nothing to see of that on Wayland, where a window can't be
+    /// kept from taking the focus.
+    Waiting {
+        until: Instant,
+        kind: CaptureKind,
+        countdown: Option<Countdown>,
+    },
     /// Waiting for the main window, or the last capture's overlay, to
     /// disappear. That starts with the first frame that sees this, as it
     /// is when the windows are closed.
@@ -993,7 +1005,7 @@ impl PixelPouchApp {
         if let Some(primary) = startup.instance {
             primary.serve(sender.clone());
         }
-        let (tray, tray_error) = match Tray::create() {
+        let (tray, tray_error) = match Tray::create(settings.capture.delay) {
             Ok(tray) => (Some(tray), None),
             Err(e) => {
                 tracing::warn!(error = %e, "no tray icon");
@@ -1022,7 +1034,14 @@ impl PixelPouchApp {
             if wayland {
                 // The window can't start hidden on Wayland; it is minimized
                 // after its first frame, so wait for that to finish.
-                region = RegionCapture::Hiding { since: None, kind };
+                region = match settings.capture.delay {
+                    0 => RegionCapture::Hiding { since: None, kind },
+                    delay => RegionCapture::Waiting {
+                        until: Instant::now() + Duration::from_secs(delay.into()),
+                        kind,
+                        countdown: None,
+                    },
+                };
             } else {
                 sender.send(Event::Request(Request::Capture(kind)));
             }
@@ -1523,7 +1542,16 @@ impl PixelPouchApp {
                 let hide = self.window.visible;
                 self.start_capture(ctx, kind, hide);
             }
+            Request::Delay(seconds) => {
+                self.settings.capture.delay = seconds;
+                self.apply_changes(ctx);
+                // Also if it was the same, which unchecked it.
+                if let Some(tray) = &self.tray {
+                    tray.set_delay(seconds);
+                }
+            }
             Request::Show => {
+                self.stop_waiting(ctx);
                 // What went wrong with a capture is shown in the library.
                 if !self.window.visible && self.capture_error.is_none() {
                     self.section = self.library.main_section();
@@ -1531,6 +1559,7 @@ impl PixelPouchApp {
                 self.show_main_window(ctx);
             }
             Request::Open(section) => {
+                self.stop_waiting(ctx);
                 self.section = section;
                 self.show_main_window(ctx);
             }
@@ -1557,7 +1586,7 @@ impl PixelPouchApp {
         let cursor = request
             .cursor
             .unwrap_or(self.settings.capture.include_cursor);
-        if self.start_capture_with(ctx, kind, self.window.visible, cursor) {
+        if self.start_capture_with(ctx, kind, self.window.visible, cursor, 0) {
             self.caller = Some(caller);
         } else if self.screen_access.allowed {
             caller.answer(selection::Answer::Failed(
@@ -1778,7 +1807,10 @@ impl PixelPouchApp {
         }
     }
 
-    /// Starts a region or window capture. With `hide_main_window` the main
+    /// Starts a capture, after the delay in the settings. Asking for the same
+    /// one again meanwhile cancels it, and for another one starts that instead.
+    ///
+    /// With `hide_main_window` the main
     /// window is hidden first and comes back afterwards the way it was, unless
     /// it is minimized; without it (e.g.
     /// from a global hotkey while the app is in the tray) the screen is
@@ -1789,18 +1821,27 @@ impl PixelPouchApp {
         kind: CaptureKind,
         hide_main_window: bool,
     ) -> bool {
-        let cursor = self.settings.capture.include_cursor;
-        self.start_capture_with(ctx, kind, hide_main_window, cursor)
+        if let RegionCapture::Waiting { kind: waiting, .. } = self.region {
+            if waiting == kind {
+                self.stop_waiting(ctx);
+                return false;
+            }
+            self.region = RegionCapture::Idle;
+        }
+        let options = &self.settings.capture;
+        let (cursor, delay) = (options.include_cursor, options.delay);
+        self.start_capture_with(ctx, kind, hide_main_window, cursor, delay)
     }
 
     /// Like [`Self::start_capture`], with or without the mouse cursor
-    /// whatever the settings say.
+    /// and after `delay` seconds, whatever the settings say.
     fn start_capture_with(
         &mut self,
         ctx: &egui::Context,
         kind: CaptureKind,
         hide_main_window: bool,
         cursor: bool,
+        delay: u32,
     ) -> bool {
         // The last capture's flash would be in the picture, so it is cut
         // short and given time to disappear.
@@ -1821,6 +1862,18 @@ impl PixelPouchApp {
         // A window that still had to come back after the last capture does so
         // after this one.
         let hiding = hide_main_window && self.hide_for_capture(ctx);
+        if delay > 0 {
+            // The last overlay goes first, as only one can be cloaked.
+            self.region = RegionCapture::Idle;
+            let until = Instant::now() + Duration::from_secs(delay.into());
+            self.region = RegionCapture::Waiting {
+                until,
+                kind,
+                countdown: (!self.wayland).then(|| Countdown::new(until)),
+            };
+            ctx.request_repaint();
+            return true;
+        }
         // Started in the tray just now, or right after another capture.
         let settling = match self.window.leaving {
             Leaving::Gone => false,
@@ -1834,6 +1887,13 @@ impl PixelPouchApp {
         }
         ctx.request_repaint();
         true
+    }
+
+    /// Cancels the capture if it is still counting down.
+    fn stop_waiting(&mut self, ctx: &egui::Context) {
+        if matches!(self.region, RegionCapture::Waiting { .. }) {
+            self.finish_region_capture(ctx, None, None);
+        }
     }
 
     /// How long the main window takes to disappear.
@@ -1931,6 +1991,10 @@ impl PixelPouchApp {
         let delay = self.hide_delay();
         match &mut self.region {
             RegionCapture::Idle => return,
+            RegionCapture::Waiting { .. } => {
+                self.wait_for_capture(ctx);
+                return;
+            }
             RegionCapture::Hiding { since, kind } => {
                 let remaining =
                     delay.saturating_sub(since.get_or_insert_with(Instant::now).elapsed());
@@ -2006,6 +2070,37 @@ impl PixelPouchApp {
         if !matches!(self.region, RegionCapture::Idle) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
+        }
+    }
+
+    /// Shows the countdown, until it is time to have it disappear.
+    fn wait_for_capture(&mut self, ctx: &egui::Context) {
+        let RegionCapture::Waiting {
+            until,
+            kind,
+            countdown,
+        } = &self.region
+        else {
+            return;
+        };
+        let remaining = until
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(self.hide_delay());
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        if remaining.is_zero() {
+            self.region = RegionCapture::Hiding {
+                since: None,
+                kind: *kind,
+            };
+            if self.window.visible {
+                // It was minimized, and may have been opened since.
+                self.hide_for_capture(ctx);
+            }
+            ctx.request_repaint();
+        } else if countdown.as_ref().is_some_and(|c| c.show(ctx)) {
+            self.stop_waiting(ctx);
+        } else {
+            ctx.request_repaint_after(remaining.min(COUNTDOWN_POLL));
         }
     }
 
@@ -2205,6 +2300,11 @@ impl PixelPouchApp {
                 &self.sender,
             );
         }
+        if self.settings.capture.delay != self.saved.capture.delay
+            && let Some(tray) = &self.tray
+        {
+            tray.set_delay(self.settings.capture.delay);
+        }
         if self.settings.theme != self.saved.theme {
             theme::apply(ctx, self.settings.theme);
         }
@@ -2401,6 +2501,8 @@ impl PixelPouchApp {
             {
                 self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
             }
+            ui.label(icon(Icon::Timer));
+            settings_ui::delay(ui, "delay", &mut self.settings.capture.delay);
             if let Some(count) = self.library.count {
                 ui.separator();
                 ui.label(format!(
@@ -3117,7 +3219,12 @@ impl eframe::App for PixelPouchApp {
         // Also runs instead of `ui` when the hidden main window is skipped.
         // The capture is driven from `ui` because the overlay windows need a
         // UI pass, so ask for one. They also need one to close.
-        if !matches!(self.region, RegionCapture::Idle) || self.window.leaving == Leaving::NextFrame
+        if matches!(self.region, RegionCapture::Waiting { .. }) {
+            // For as long as ten seconds, so not all the time.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(COUNTDOWN_POLL);
+        } else if !matches!(self.region, RegionCapture::Idle)
+            || self.window.leaving == Leaving::NextFrame
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
@@ -3393,6 +3500,42 @@ mod tests {
             (false, false),
             "in the tray"
         );
+    }
+
+    #[test]
+    fn a_delayed_capture_can_be_cancelled_or_replaced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        if !app.screen_access.allowed {
+            return;
+        }
+        // Without a countdown to see, which needs a screen.
+        app.wayland = true;
+        app.handle_request(&ctx, Request::Delay(10));
+        assert_eq!(app.saved.capture.delay, 10);
+        let waiting = |app: &PixelPouchApp| match app.region {
+            RegionCapture::Waiting { kind, until, .. } => {
+                assert!(until > Instant::now() + Duration::from_secs(5));
+                Some(kind)
+            }
+            RegionCapture::Idle => None,
+            _ => panic!("neither waiting nor idle: {:?}", app.region),
+        };
+        let capture = |kind| Request::Capture(kind);
+        for (request, expected) in [
+            (capture(CaptureKind::Region), Some(CaptureKind::Region)),
+            (capture(CaptureKind::Window), Some(CaptureKind::Window)),
+            (capture(CaptureKind::Window), None),
+            (
+                capture(CaptureKind::FullScreen),
+                Some(CaptureKind::FullScreen),
+            ),
+            (Request::Open(Section::Settings), None),
+        ] {
+            app.handle_request(&ctx, request);
+            assert_eq!(waiting(&app), expected, "after {request:?}");
+        }
     }
 
     #[test]

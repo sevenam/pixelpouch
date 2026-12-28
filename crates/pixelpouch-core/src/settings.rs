@@ -176,6 +176,23 @@ pub struct CaptureOptions {
     pub confirm_on_release: bool,
     /// Briefly flash the captured area to show that the capture was taken.
     pub flash: bool,
+    /// Seconds to wait before a capture, for getting the screen ready.
+    pub delay: u32,
+}
+
+impl CaptureOptions {
+    /// The delays to choose from, in seconds.
+    pub const DELAYS: [u32; 5] = [0, 1, 3, 5, 10];
+
+    /// Human-readable label of a delay.
+    #[must_use]
+    pub fn delay_label(seconds: u32) -> String {
+        match seconds {
+            0 => "No delay".to_owned(),
+            1 => "1 second".to_owned(),
+            _ => format!("{seconds} seconds"),
+        }
+    }
 }
 
 impl Default for CaptureOptions {
@@ -186,6 +203,7 @@ impl Default for CaptureOptions {
             open_editor: false,
             confirm_on_release: true,
             flash: true,
+            delay: 0,
         }
     }
 }
@@ -649,6 +667,7 @@ mod tests {
                 open_editor: true,
                 confirm_on_release: false,
                 flash: false,
+                delay: 5,
             },
             library: LibraryView {
                 thumbnail_size: 240,
