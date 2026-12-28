@@ -424,6 +424,7 @@ fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
                 (Slot::Region, &mut keys.capture_region),
                 (Slot::Window, &mut keys.capture_window),
                 (Slot::FullScreen, &mut keys.capture_fullscreen),
+                (Slot::LastRegion, &mut keys.capture_last_region),
             ] {
                 ui.label(slot.label());
                 ui.add_enabled_ui(editable, |ui| binding_field(ui, slot, value));

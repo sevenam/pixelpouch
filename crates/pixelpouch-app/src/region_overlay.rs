@@ -26,6 +26,9 @@ use pixelpouch_capture::{
     Capture, FrozenDesktop, Handle, Hit, MonitorInfo, Point, Rect, RegionSelector, WindowPicker,
     WindowTarget,
 };
+use pixelpouch_core::settings::LastRegion;
+
+use crate::last_region;
 
 /// Grab distance for resize handles, in points.
 const HANDLE_GRAB: f32 = 6.0;
@@ -89,8 +92,9 @@ pub enum Outcome {
     Pending,
     /// The user cancelled (Esc, right-click or closing the window).
     Cancelled,
-    /// The user confirmed a selection or clicked a window.
-    Captured(Capture),
+    /// The user confirmed a selection or clicked a window. With the area, if
+    /// they selected one.
+    Captured(Capture, Option<LastRegion>),
 }
 
 /// What one monitor's window asks for.
@@ -380,7 +384,11 @@ impl RegionOverlay {
             Some(Action::Cancel) => Outcome::Cancelled,
             Some(Action::Confirm) => {
                 match state.selector.selection().map(|r| state.frozen.crop(r)) {
-                    Some(Ok(capture)) => Outcome::Captured(capture),
+                    Some(Ok(capture)) => {
+                        let monitors = state.frozen.monitors().iter().map(|m| &m.info);
+                        let region = last_region::remember(capture.bounds, monitors);
+                        Outcome::Captured(capture, Some(region))
+                    }
                     Some(Err(e)) => {
                         tracing::warn!(error = %e, "could not crop the selection");
                         Outcome::Cancelled
@@ -390,7 +398,7 @@ impl RegionOverlay {
             }
             Some(Action::CaptureWindow) => {
                 match state.chosen.take().map(|t| state.frozen.crop_window(&t)) {
-                    Some(Ok(capture)) => Outcome::Captured(capture),
+                    Some(Ok(capture)) => Outcome::Captured(capture, None),
                     Some(Err(e)) => {
                         tracing::warn!(error = %e, "could not crop the window");
                         Outcome::Cancelled

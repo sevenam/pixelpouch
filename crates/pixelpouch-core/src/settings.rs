@@ -94,6 +94,9 @@ pub struct Hotkeys {
     pub capture_window: String,
     /// Capture the full screen.
     pub capture_fullscreen: String,
+    /// Capture the last region again. Unbound at first, so that it doesn't
+    /// take a combination from another app.
+    pub capture_last_region: String,
     /// Windows: also start a region capture with the Print Screen key,
     /// taking it over from the Snipping Tool.
     pub print_screen: bool,
@@ -105,9 +108,36 @@ impl Default for Hotkeys {
             capture_region: "Ctrl+Shift+4".to_owned(),
             capture_window: "Ctrl+Shift+5".to_owned(),
             capture_fullscreen: "Ctrl+Shift+3".to_owned(),
+            capture_last_region: String::new(),
             print_screen: false,
         }
     }
+}
+
+/// A rectangle on the screen, in the units monitors are laid out in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The part of an area that is on one monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenPart {
+    /// The monitor's name.
+    pub monitor: String,
+    /// Where the part is on the screen.
+    pub area: ScreenArea,
+}
+
+/// The area that was selected last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRegion {
+    pub area: ScreenArea,
+    /// What each monitor showed of it, to notice when they have changed.
+    pub parts: Vec<ScreenPart>,
 }
 
 /// What happens around a capture.
@@ -348,6 +378,12 @@ pub struct Settings {
     /// library, to open there again at the next start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_viewed: Option<String>,
+    /// The area that was selected last, to capture it again.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_default"
+    )]
+    pub last_region: Option<LastRegion>,
     /// macOS was asked to let PixelPouch record the screen. It shows its own
     /// dialog about that the first time only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -380,6 +416,7 @@ impl Default for Settings {
             library_dir: default_library_dir(),
             last_library: None,
             last_viewed: None,
+            last_region: None,
             screen_access_asked: false,
             theme: Theme::default(),
             image_format: ImageFormat::default(),
@@ -557,8 +594,26 @@ mod tests {
             start_with_os: true,
             hotkeys: Hotkeys {
                 capture_region: "Alt+R".to_owned(),
+                capture_last_region: "Alt+L".to_owned(),
                 ..Hotkeys::default()
             },
+            last_region: Some(LastRegion {
+                area: ScreenArea {
+                    x: -20,
+                    y: 10,
+                    width: 300,
+                    height: 200,
+                },
+                parts: vec![ScreenPart {
+                    monitor: "DP-1".to_owned(),
+                    area: ScreenArea {
+                        x: 0,
+                        y: 10,
+                        width: 280,
+                        height: 200,
+                    },
+                }],
+            }),
             capture: CaptureOptions {
                 include_cursor: true,
                 copy_to_clipboard: false,
@@ -632,6 +687,14 @@ mod tests {
         let saved = settings.to_toml().expect("serialise");
         let reloaded = Settings::from_toml(&saved).expect("parse");
         assert!(!reloaded.capture.confirm_on_release);
+    }
+
+    #[test]
+    fn a_strange_last_region_is_forgotten() {
+        let settings =
+            Settings::from_toml("start_with_os = true\nlast_region = \"left\"\n").expect("parse");
+        assert!(settings.start_with_os, "the rest of the file is kept");
+        assert_eq!(settings.last_region, None);
     }
 
     #[test]

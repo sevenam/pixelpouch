@@ -57,6 +57,8 @@ cargo run -p pixelpouch-app --release
 
 PixelPouch opens in the editor, on the screenshot you viewed last, or else on the newest one. It lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
 
+**Capture last region** in the tray menu captures the same area as the last region again, without selecting it, for several screenshots of the same part of the screen. It can have a hotkey too, which you choose under **Settings › Hotkeys**. PixelPouch remembers the area until you select another one, also after a restart. If there is none yet, or it isn't on the same part of the same monitors any more, you select an area as usual.
+
 The captured area flashes briefly when a screenshot is taken; turn that off under Settings if you'd rather not have it.
 
 The windows are light or dark like your system. To always have one of the two, choose it under **Settings › Appearance**. Linux doesn't tell PixelPouch which one it uses, so there it is dark unless you choose light.
@@ -65,8 +67,8 @@ The windows are light or dark like your system. To always have one of the two, c
 pixelpouch                      # open the window (or focus the running one)
 pixelpouch --quit               # quit the running one
 pixelpouch --hidden             # start in the tray (used for start at login)
-pixelpouch --capture region     # or window, fullscreen; the running instance takes it
-pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen)
+pixelpouch --capture region     # or window, fullscreen, last-region; the running instance takes it
+pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen, --capture-last-region)
 ```
 
 ### Screenshots from the terminal
@@ -206,10 +208,11 @@ macOS only lets apps take screenshots that you have allowed to record the screen
 Wayland doesn't let apps read the screen or see other windows, so in a Wayland session (detected from `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY`) PixelPouch goes through the [desktop portal](https://flatpak.github.io/xdg-desktop-portal/). This needs `xdg-desktop-portal` with a backend for your desktop (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, …), which GNOME and KDE Plasma install by default.
 
 - **Region:** with one monitor, PixelPouch takes a screenshot through the portal and shows its own selection overlay on it, as on X11. With several monitors it can't tell how they are laid out in the portal's image, so it opens your desktop's screenshot UI to pick the area instead.
+- **Last region:** with one monitor it works as elsewhere. With several, PixelPouch doesn't know where the area was that you picked in the desktop's screenshot UI, so you pick it again each time. The hotkey has no key at first: set one in your desktop's keyboard settings.
 - **Window:** always uses the desktop's screenshot UI (its window picker where it has one). Hover-to-pick isn't possible, and the capture doesn't record the window's title or app.
 - **Full screen:** one screenshot of every monitor, without any UI.
 - **Permission:** GNOME asks once whether PixelPouch may take screenshots.
-- **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`) to a shortcut in your desktop settings instead.
+- **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`, `--capture-last-region`) to a shortcut in your desktop settings instead.
 - **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.
 - The mouse cursor is never in the picture, since the portal doesn't offer it. The flash after a capture only appears when PixelPouch's own overlay was used; otherwise it is up to your desktop.
 
