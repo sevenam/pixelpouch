@@ -552,6 +552,7 @@ impl LibraryState {
                 self.pending_delete = None;
                 self.loader.reset();
                 self.grid.clear_selection();
+                self.recent.deselect();
                 self.filter = Filter::default();
                 self.refresh();
                 let mut text = format!(
@@ -2587,13 +2588,19 @@ impl PixelPouchApp {
                 format!("Delete {n} screenshots{for_good}?")
             });
             ui.add_space(4.0);
+            // Which one, as another may be open in the editor.
+            let name = match pending.items.as_slice() {
+                [one] => one.path.rsplit('/').next(),
+                _ => None,
+            };
             if let Some(why) = &pending.no_trash {
+                let what = name.unwrap_or("them");
                 ui.label(format!(
-                    "It wasn't possible to move to the {TRASH}: {why}. Deleting for good can't \
+                    "It wasn't possible to move {what} to the {TRASH}: {why}. Deleting for good can't \
                      be undone."
                 ));
-            } else if n == 1 {
-                ui.label(format!("The file goes to the {TRASH}."));
+            } else if let Some(name) = name {
+                ui.label(format!("{name} goes to the {TRASH}."));
             } else {
                 ui.label(format!("The files go to the {TRASH}."));
             }
@@ -2632,11 +2639,28 @@ impl PixelPouchApp {
         let Some(reader) = &mut self.library.reader else {
             return;
         };
-        // The selection moves to what takes the first one's place.
-        let first = items
-            .iter()
-            .filter_map(|s| self.library.grid.index_of(s.id))
-            .min();
+        let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
+        let edited = self
+            .editor
+            .as_ref()
+            .filter(|_| self.section == Section::Editor)
+            .map(|e| e.screenshot().id);
+        // The selection moves to what takes the first one's place, or that of
+        // the one in the editor.
+        let grid = &mut self.library.grid;
+        // Reads where they are, if saving made it forget that.
+        grid.len(reader);
+        let places: Vec<usize> = ids.iter().filter_map(|id| grid.index_of(*id)).collect();
+        let place = match edited {
+            Some(id) if ids.contains(&id) => grid.index_of(id),
+            _ => places.iter().min().copied(),
+        }
+        .map(|at| at - places.iter().filter(|p| **p < at).count());
+        // The library may be filtered by something else than what is edited.
+        let beside = edited.filter(|_| place.is_none()).and_then(|id| {
+            let revision = self.library.grid.revision();
+            self.library.recent.beside(reader, revision, id, &ids)
+        });
         let mut gone = Vec::new();
         let mut errors = Vec::new();
         if no_trash.is_some() {
@@ -2650,7 +2674,6 @@ impl PixelPouchApp {
                 }
             }
         } else {
-            let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
             match reader.trash(&ids, &move_to_trash) {
                 Ok(deleted) => {
                     gone.clone_from(&deleted.ids);
@@ -2681,23 +2704,11 @@ impl PixelPouchApp {
         {
             self.editor = None;
         }
-        let mut next = None;
-        if let (Some(index), Some(reader)) = (first, &self.library.reader) {
-            let grid = &mut self.library.grid;
-            let count = grid.len(reader);
-            if let Some(id) = grid
-                .get(reader, index.min(count.saturating_sub(1)))
-                .map(|s| s.id)
-            {
-                grid.select_only(id);
-                next = Some(id);
-            }
-        }
-        if self.section == Section::Editor && self.editor.is_none() {
-            match next {
-                Some(id) => self.open_in_editor(ctx, id),
-                None => self.section = Section::Library,
-            }
+        if self.section == Section::Editor && self.editor.is_some() {
+            // It stays open, and selected in the library.
+            self.library.recent.deselect();
+        } else {
+            self.go_beside_deleted(ctx, place, beside);
         }
         if let Some(first) = errors.first() {
             self.library.notice = Some(Notice::new(
@@ -2710,6 +2721,34 @@ impl PixelPouchApp {
                 undo: no_trash.is_none() && self.library.deleted.is_some(),
                 ..Notice::new(text, false)
             });
+        }
+    }
+
+    /// Selects what is at `place` in the grid now that others are deleted, and
+    /// opens it, or else `beside`, if the one in the editor is among those.
+    fn go_beside_deleted(
+        &mut self,
+        ctx: &egui::Context,
+        place: Option<usize>,
+        beside: Option<i64>,
+    ) {
+        let mut next = beside;
+        if let (Some(index), Some(reader)) = (place, &self.library.reader) {
+            let grid = &mut self.library.grid;
+            let count = grid.len(reader);
+            if let Some(id) = grid
+                .get(reader, index.min(count.saturating_sub(1)))
+                .map(|s| s.id)
+            {
+                grid.select_only(id);
+                next = Some(id);
+            }
+        }
+        if self.section == Section::Editor {
+            match next {
+                Some(id) => self.open_in_editor(ctx, id),
+                None => self.section = Section::Library,
+            }
         }
     }
 
@@ -3145,6 +3184,50 @@ mod tests {
         wait_for_saves(&mut app, &ctx, 1);
         assert_eq!(opened(&app), Some(last_saved(&app)));
         assert_eq!(app.section, Section::Settings);
+    }
+
+    #[test]
+    fn deleting_the_open_one_opens_the_one_beside_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        for secs in 0..6 {
+            capture(&mut app, &ctx, secs);
+            wait_for_saves(&mut app, &ctx, 1);
+        }
+        let reader = app.library.reader.as_ref().expect("a library");
+        let query = PageQuery {
+            after: None,
+            limit: 10,
+        };
+        let all = reader.page(&query).expect("page").items;
+        // For good, to leave the trash alone.
+        let delete = |app: &mut PixelPouchApp, which: &[usize]| {
+            let pending = PendingDelete {
+                items: which.iter().map(|i| all[*i].clone()).collect(),
+                no_trash: Some(String::new()),
+            };
+            app.delete_screenshots(&ctx, pending);
+        };
+
+        app.open_in_editor(&ctx, all[2].id);
+        delete(&mut app, &[0]);
+        assert_eq!(opened(&app), Some(all[2].id), "another one was deleted");
+        delete(&mut app, &[1, 2]);
+        assert_eq!(opened(&app), Some(all[3].id));
+
+        // The library shows none of them.
+        app.library.favourites_only = true;
+        app.library.update_view(&app.settings.library);
+        delete(&mut app, &[3]);
+        assert_eq!(opened(&app), Some(all[4].id));
+        app.open_in_editor(&ctx, all[5].id);
+        delete(&mut app, &[5]);
+        assert_eq!(opened(&app), Some(all[4].id), "it was the oldest");
+        assert_eq!(app.section, Section::Editor);
+        delete(&mut app, &[4]);
+        assert_eq!(opened(&app), None);
+        assert_eq!(app.section, Section::Library);
     }
 
     #[test]

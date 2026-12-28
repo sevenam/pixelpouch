@@ -314,6 +314,23 @@ enum Action {
     Restyle(Change),
 }
 
+impl Action {
+    /// Whether it is about what is on the image, or opens another one, so
+    /// that the keys are no longer for the strip of recent screenshots.
+    fn is_for_image(&self) -> bool {
+        !matches!(
+            self,
+            Self::Ask(_)
+                | Self::Favourite
+                | Self::ToggleDetails
+                | Self::ToggleRecent
+                | Self::CopyText
+                | Self::ZoomBy(_)
+                | Self::Zoom(_)
+        )
+    }
+}
+
 const UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
 const REDO: egui::KeyboardShortcut =
@@ -579,7 +596,11 @@ impl EditorPage {
         self.toolbar(ui, place, view, &mut actions);
         // What is typed on the image is not for the page.
         let is_typing = matches!(&self.state, State::Open(open) if open.editor.is_typing());
+        let mut delete = None;
         if keys && !is_typing && !ui.ctx().egui_wants_keyboard_input() {
+            if let Some(around) = &mut around {
+                delete = recent_keyboard(ui, around.recent, self.keys_elsewhere);
+            }
             page_keyboard(ui, &mut actions);
             // Left for the menu that it closes, if there is one.
             let escape = !self.keys_elsewhere
@@ -605,6 +626,9 @@ impl EditorPage {
         }
         let mut asked = None;
         if let Some(around) = &mut around {
+            if !view.show_recent || actions.iter().any(Action::is_for_image) {
+                around.recent.deselect();
+            }
             asked = self.asked_of_library(&actions, place, around);
             let Around {
                 library,
@@ -616,9 +640,15 @@ impl EditorPage {
             } = around;
             let s = &self.screenshot;
             if view.show_recent {
-                let clicked = recent.show(ui, library, grid.revision(), thumbs, s.id);
-                let open = clicked.filter(|id| *id != s.id).map(Command::Open);
-                asked = open.map(Asked::Command).or(asked);
+                let command = recent.show(ui, library, grid.revision(), thumbs, s.id);
+                asked = command.or(delete).map(Asked::Command).or(asked);
+                if let State::Open(open) = &mut self.state
+                    && open.editor.is_typing()
+                    && recent.has_selection()
+                {
+                    // The keys are for the strip now.
+                    open.editor.finish();
+                }
             }
             if view.show_details {
                 let crop = match &self.state {
@@ -1478,6 +1508,27 @@ fn typing_key(editor: &mut Editor, key: egui::Key, modifiers: egui::Modifiers, i
         _ => return,
     };
     editor.go(step, modifiers.shift);
+}
+
+/// The keys for what is selected in the strip of recent screenshots, before
+/// they are for the image: Delete asks to delete those, which is returned, and
+/// Escape deselects them, unless it is for something `elsewhere`.
+fn recent_keyboard(ui: &egui::Ui, recent: &mut Recent, elsewhere: bool) -> Option<Command> {
+    use egui::{Key, Modifiers};
+    if !recent.has_selection() {
+        return None;
+    }
+    let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    if pressed(Key::Delete) || pressed(Key::Backspace) {
+        // It may have been pressed because the menu says so.
+        egui::Popup::close_all(ui.ctx());
+        return recent.delete_selected();
+    }
+    // With only the open one selected there is nothing to see of that.
+    if !elsewhere && recent.has_others_selected() && pressed(Key::Escape) {
+        recent.deselect();
+    }
+    None
 }
 
 /// The keys for the screenshot as a whole: Page Up and Down, Home and End go

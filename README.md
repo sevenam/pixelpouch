@@ -137,6 +137,8 @@ The panel at the right shows its details. Its category and tags can be changed t
 
 The strip at the bottom has the 100 newest screenshots, whatever the library is filtered by. Click one to open it, and scroll with the mouse wheel for older ones. **Recent** in the toolbar hides the strip.
 
+Screenshots can be deleted there too: click one, or select several with `Ctrl`+click and `Shift`+click, and press `Delete`, or right-click and choose **Delete…**. PixelPouch asks first. After a click on the image, `Delete` is for the annotations again.
+
 Annotations are objects on top of it: they can be selected, moved, resized, reordered and deleted at any time, also after closing and reopening it. There are arrows, boxes and ellipses (optionally filled, with round corners), lines drawn by hand, highlights, text, and pixelated areas to hide something. How they look is set in the bar below the tools, for the selection and for what is drawn next. What was chosen last is kept for the next screenshot, also after a restart.
 
 A tool stays until another one is chosen, also in the next screenshot, so several things can be drawn in a row. What was drawn last is selected: drag its handles to change it, or press `Esc` or `V` for the select tool to move it. Lines drawn by hand aren't selected, so that the next one can start anywhere. Pasting, duplicating and `Ctrl+A` go to the select tool too.
