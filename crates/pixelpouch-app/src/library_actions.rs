@@ -101,13 +101,15 @@ fn ids(items: &[Screenshot]) -> Vec<i64> {
     items.iter().map(|s| s.id).collect()
 }
 
+/// An entry of a context menu; returns whether it was clicked.
+pub fn entry(ui: &mut egui::Ui, image: Icon, label: &str, shortcut: &str) -> bool {
+    ui.add(egui::Button::new((icon(image), label)).shortcut_text(shortcut))
+        .clicked()
+}
+
 /// The context menu's entries, for the screenshot it was opened on;
 /// returns the one picked.
 pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<MenuItem> {
-    let entry = |ui: &mut egui::Ui, image: Icon, label: &str, shortcut: &str| {
-        ui.add(egui::Button::new((icon(image), label)).shortcut_text(shortcut))
-            .clicked()
-    };
     let mut picked = None;
     if entry(ui, Icon::Pencil, "Open", "Enter") {
         picked = Some(MenuItem::Open);
