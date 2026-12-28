@@ -4,6 +4,7 @@
 
 mod app;
 mod autostart;
+mod countdown;
 mod editor_canvas;
 mod editor_details;
 mod editor_note;
