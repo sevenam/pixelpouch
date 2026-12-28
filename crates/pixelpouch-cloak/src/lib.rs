@@ -5,6 +5,8 @@
 //! what a hidden window paints. A cloaked window is a normal one that paints
 //! and can have the focus; Windows only leaves it out of the picture.
 //!
+//! Also hides and shows a window without changing its place among the others.
+//!
 //! Empty on other systems.
 #![cfg(windows)]
 
@@ -16,8 +18,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, GetWindowTextW, HC_ACTION, HHOOK, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_CALLWNDPROC, WM_SHOWWINDOW,
+    CWPSTRUCT, CallNextHookEx, GetWindowTextW, HC_ACTION, HHOOK, SET_WINDOW_POS_FLAGS,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_SHOWWINDOW,
 };
 use windows::core::BOOL;
 
@@ -94,6 +97,25 @@ impl Drop for Cloak {
     }
 }
 
+/// Hides a window, given its handle.
+pub fn hide(window: isize) {
+    set_shown(window, SWP_HIDEWINDOW);
+}
+
+/// Shows a hidden window where it was, behind the windows that were in front
+/// of it, without giving it the focus.
+pub fn show_in_place(window: isize) {
+    set_shown(window, SWP_SHOWWINDOW);
+}
+
+/// Not with `ShowWindow`, which puts the window on top even when it doesn't
+/// activate it.
+fn set_shown(window: isize, show_or_hide: SET_WINDOW_POS_FLAGS) {
+    let flags = show_or_hide | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE;
+    // SAFETY: only takes a handle, which may even be stale.
+    let _ = unsafe { SetWindowPos(HWND(window as *mut c_void), None, 0, 0, 0, 0, flags) };
+}
+
 /// Runs before each message that is sent to a window of the thread. The one
 /// that a window is about to be shown is the last chance to cloak it in time.
 unsafe extern "system" fn before_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -149,7 +171,8 @@ fn set_cloaked(window: HWND, cloaked: bool) {
 mod tests {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GW_HWNDNEXT, GetWindow, IsWindowVisible, SW_SHOWNOACTIVATE,
+        ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
     };
     use windows::core::{HSTRING, w};
 
@@ -198,6 +221,31 @@ mod tests {
         let later = show("two");
         assert!(!is_cloaked(later));
         for window in [one, two, other, later] {
+            unsafe { DestroyWindow(window) }.expect("destroy");
+        }
+    }
+
+    #[test]
+    fn a_window_comes_back_behind_the_one_in_front_of_it() {
+        let (behind, front) = (show("behind"), show("front"));
+        let handle = behind.0 as isize;
+        let is_below = || unsafe {
+            let mut next = GetWindow(front, GW_HWNDNEXT);
+            while let Ok(window) = next {
+                if window == behind {
+                    return true;
+                }
+                next = GetWindow(window, GW_HWNDNEXT);
+            }
+            false
+        };
+        assert!(is_below());
+        hide(handle);
+        assert!(!unsafe { IsWindowVisible(behind) }.as_bool());
+        show_in_place(handle);
+        assert!(unsafe { IsWindowVisible(behind) }.as_bool());
+        assert!(is_below());
+        for window in [behind, front] {
             unsafe { DestroyWindow(window) }.expect("destroy");
         }
     }

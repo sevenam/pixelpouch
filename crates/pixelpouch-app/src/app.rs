@@ -41,6 +41,7 @@ use crate::theme;
 use crate::thumbnails::{self, Thumbnails};
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
+use crate::window_order::MainWindowHandle;
 use crate::{autostart, settings_ui::SystemStatus};
 
 /// How long to wait after hiding the main window before freezing the
@@ -908,9 +909,16 @@ pub struct PixelPouchApp {
 struct MainWindow {
     /// Whether it is shown, as far as we've asked for it.
     visible: bool,
-    /// Whether it was hidden for the current capture and should come back
-    /// afterwards.
-    restore_after_capture: bool,
+    /// How it comes back after the current capture.
+    after_capture: Return,
+    handle: Option<MainWindowHandle>,
+    /// It was hidden without winit knowing, to show it in the same place.
+    #[cfg(windows)]
+    hidden_in_place: bool,
+    /// It was shown to go behind the other windows, which the window manager
+    /// only does once it is there.
+    #[cfg(target_os = "linux")]
+    lower: bool,
     /// Where it was before it was hidden; some X11 window managers place it
     /// anew when it is shown again.
     pos: Option<egui::Pos2>,
@@ -918,6 +926,30 @@ struct MainWindow {
     /// viewport builder said, so a hidden start hides it again afterwards.
     hide_after_first_frame: bool,
     leaving: Leaving,
+}
+
+/// How the main window comes back after a capture.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Return {
+    /// It stays as it is: in the tray or minimized.
+    #[default]
+    No,
+    /// It wasn't in use, so it comes back without the focus, behind other
+    /// windows.
+    Behind,
+    /// It comes to the front.
+    Front,
+}
+
+impl Return {
+    /// For a window that is hidden for a capture.
+    fn of(window: &egui::ViewportInfo) -> Self {
+        if window.focused == Some(false) {
+            Self::Behind
+        } else {
+            Self::Front
+        }
+    }
 }
 
 /// Whether the main window at the start, or a capture's overlay, may still be
@@ -936,7 +968,12 @@ impl PixelPouchApp {
     /// Sets up the app and its tray icon, hotkeys and single-instance
     /// listener. Runs on the main thread with the event loop running, as
     /// the tray and hotkeys require on macOS and Windows.
-    pub fn new(ctx: &egui::Context, store: Option<SettingsStore>, startup: Startup) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: Option<SettingsStore>,
+        startup: Startup,
+    ) -> Self {
+        let ctx = &cc.egui_ctx;
         icons::install(ctx);
         theme::install(ctx);
         let mut settings = store
@@ -1005,6 +1042,7 @@ impl PixelPouchApp {
             window: MainWindow {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
+                handle: MainWindowHandle::new(cc),
                 ..MainWindow::default()
             },
             library,
@@ -1536,9 +1574,10 @@ impl PixelPouchApp {
     fn show_main_window(&mut self, ctx: &egui::Context) {
         if !matches!(self.region, RegionCapture::Idle) {
             // The window comes back by itself when the capture ends.
-            self.window.restore_after_capture = true;
+            self.window.after_capture = Return::Front;
             return;
         }
+        self.window.after_capture = Return::No;
         // Also when it is asked for before the first frame.
         self.window.hide_after_first_frame = false;
         if self.wayland {
@@ -1551,6 +1590,15 @@ impl PixelPouchApp {
             self.window.visible = true;
             return;
         }
+        #[cfg(windows)]
+        self.show_in_place();
+        #[cfg(target_os = "linux")]
+        {
+            self.window.lower = false;
+            if let Some(handle) = self.window.handle.filter(|_| !self.window.visible) {
+                handle.focus_when_shown(true);
+            }
+        }
         if !self.window.visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             if let Some(pos) = self.window.pos.take() {
@@ -1560,6 +1608,87 @@ impl PixelPouchApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Shows the main window again after a capture if it is to come back
+    /// without the focus and behind the windows that were in front of it, once
+    /// the overlay is gone.
+    fn show_main_window_behind(&mut self, ctx: &egui::Context) {
+        if self.window.after_capture != Return::Behind
+            || !matches!(self.region, RegionCapture::Idle)
+        {
+            return;
+        }
+        if let Leaving::Since(at) = self.window.leaving {
+            let remaining = self.hide_delay().saturating_sub(at.elapsed());
+            if !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
+                return;
+            }
+        } else {
+            return;
+        }
+        self.window.after_capture = Return::No;
+        self.window.visible = true;
+        if self.wayland {
+            // It stays minimized, see `show_main_window`.
+            return;
+        }
+        #[cfg(windows)]
+        self.show_in_place();
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = self.window.handle {
+            handle.show_at_back();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(handle) = self.window.handle {
+                handle.focus_when_shown(false);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if let Some(pos) = self.window.pos.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            self.window.lower = true;
+        }
+        ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn show_in_place(&mut self) {
+        if std::mem::take(&mut self.window.hidden_in_place)
+            && let Some(handle) = self.window.handle
+        {
+            handle.show_in_place();
+        }
+    }
+
+    /// Hides the main window for a capture, after which it comes back the way
+    /// it was. Returns whether it had to: a minimized window isn't in the
+    /// picture, and stays minimized.
+    fn hide_for_capture(&mut self, ctx: &egui::Context) -> bool {
+        let (minimized, after) = ctx.input(|i| {
+            let window = i.viewport();
+            (window.minimized == Some(true), Return::of(window))
+        });
+        // egui doesn't tell on macOS.
+        #[cfg(target_os = "macos")]
+        let minimized = minimized || crate::macos::is_minimized(pixelpouch_core::APP_NAME);
+        if minimized {
+            return false;
+        }
+        self.window.after_capture = after;
+        #[cfg(windows)]
+        if self.window.after_capture == Return::Behind
+            && let Some(handle) = self.window.handle
+        {
+            handle.hide_in_place();
+            self.window.hidden_in_place = true;
+            self.window.visible = false;
+            return true;
+        }
+        self.hide_main_window(ctx);
+        true
     }
 
     fn hide_main_window(&mut self, ctx: &egui::Context) {
@@ -1589,7 +1718,8 @@ impl PixelPouchApp {
     }
 
     /// Starts a region or window capture. With `hide_main_window` the main
-    /// window is hidden first and shown again afterwards; without it (e.g.
+    /// window is hidden first and comes back afterwards the way it was, unless
+    /// it is minimized; without it (e.g.
     /// from a global hotkey while the app is in the tray) the screen is
     /// frozen straight away. Returns whether it started.
     pub fn start_capture(
@@ -1627,20 +1757,16 @@ impl PixelPouchApp {
             ctx.request_repaint();
             return false;
         }
-        // A window still waiting for the flash to end comes back after this
-        // capture instead.
-        self.window.restore_after_capture =
-            hide_main_window || (flashing && self.window.restore_after_capture);
-        if hide_main_window {
-            self.hide_main_window(ctx);
-        }
+        // A window that still had to come back after the last capture does so
+        // after this one.
+        let hiding = hide_main_window && self.hide_for_capture(ctx);
         // Started in the tray just now, or right after another capture.
         let settling = match self.window.leaving {
             Leaving::Gone => false,
             Leaving::NextFrame => true,
             Leaving::Since(at) => at.elapsed() < self.hide_delay(),
         };
-        if hide_main_window || flashing || settling {
+        if hiding || flashing || settling {
             self.region = RegionCapture::Hiding { since: None, kind };
         } else {
             self.freeze_desktop(kind);
@@ -1808,9 +1934,7 @@ impl PixelPouchApp {
                 if !overlay.show_flash(ctx) {
                     self.region = RegionCapture::Idle;
                     self.window.leaving = Leaving::NextFrame;
-                    if std::mem::take(&mut self.window.restore_after_capture) {
-                        self.show_main_window(ctx);
-                    }
+                    self.bring_back(ctx);
                     // The text reader is let go on in the next frame.
                     ctx.request_repaint();
                 }
@@ -1834,7 +1958,7 @@ impl PixelPouchApp {
         capture: Option<Capture>,
         flash: Option<Box<RegionOverlay>>,
     ) {
-        let mut show_window = std::mem::take(&mut self.window.restore_after_capture);
+        let mut to_front = false;
         if flash.is_none() {
             self.window.leaving = Leaving::NextFrame;
         }
@@ -1877,16 +2001,33 @@ impl PixelPouchApp {
             // The capture is safe in the library, so the window only comes
             // up for the editor or to explain a problem; a failed save
             // brings it up when the writer reports back.
-            show_window |= options.open_editor || copy_failed;
+            to_front = options.open_editor || copy_failed;
             self.save_capture(ctx, capture);
         } else {
             tracing::debug!("capture cancelled");
-            show_window |= self.capture_error.is_some();
+            to_front = self.capture_error.is_some();
         }
-        if show_window {
-            self.show_main_window(ctx);
+        if to_front {
+            self.window.after_capture = Return::Front;
+        }
+        if matches!(self.region, RegionCapture::Idle) {
+            self.bring_back(ctx);
         }
         ctx.request_repaint();
+    }
+
+    /// Has the main window come back after a capture, if it is to.
+    fn bring_back(&mut self, ctx: &egui::Context) {
+        match std::mem::take(&mut self.window.after_capture) {
+            Return::No => {}
+            Return::Behind => {
+                // Not before the overlay is gone: the focus would go to this
+                // window then, rather than to the one that had it.
+                self.window.after_capture = Return::Behind;
+                ctx.request_repaint();
+            }
+            Return::Front => self.show_main_window(ctx),
+        }
     }
 
     /// A capture as other programs get it.
@@ -2898,7 +3039,14 @@ impl PixelPouchApp {
 
 impl eframe::App for PixelPouchApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.window.lower)
+            && let Some(handle) = self.window.handle
+        {
+            handle.lower();
+        }
         self.handle_events(ctx);
+        self.show_main_window_behind(ctx);
         theme::keep_title_bar(ctx);
         let editing = self.section == Section::Editor && self.window.visible;
         self.save_edited(ctx, !editing);
@@ -3122,6 +3270,80 @@ mod tests {
             matches!(app.region, RegionCapture::Selecting(_)),
             "its monitor is gone"
         );
+    }
+
+    /// Runs `f` with the main window in this state, and returns what it asks
+    /// of the window.
+    fn asked_of_window(
+        ctx: &egui::Context,
+        window: egui::ViewportInfo,
+        f: impl FnOnce(&egui::Context),
+    ) -> Vec<egui::ViewportCommand> {
+        let input = egui::RawInput {
+            viewports: std::iter::once((egui::ViewportId::ROOT, window)).collect(),
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_logic(&input, f);
+        output
+            .viewport_commands
+            .remove(&egui::ViewportId::ROOT)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_cancelled_capture_leaves_the_window_as_it_was() {
+        use egui::ViewportCommand::{Focus, Minimized};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        let mut cancel_in = |visible, focused, minimized| {
+            let window = egui::ViewportInfo {
+                focused: Some(focused),
+                minimized: Some(minimized),
+                ..egui::ViewportInfo::default()
+            };
+            app.window.visible = visible;
+            let mut hidden = false;
+            let asked = asked_of_window(&ctx, window, |ctx| {
+                hidden = visible && app.hide_for_capture(ctx);
+                app.finish_region_capture(ctx, None, None);
+                app.show_main_window_behind(ctx);
+                assert!(!app.window.visible || focused || minimized, "too early");
+                app.window.leaving = Leaving::Since(Instant::now());
+                std::thread::sleep(app.hide_delay());
+                app.show_main_window_behind(ctx);
+            });
+            assert_eq!(app.window.visible, visible);
+            let raised = asked.contains(&Focus) || asked.contains(&Minimized(false));
+            (hidden, raised)
+        };
+        assert_eq!(cancel_in(true, true, false), (true, true), "in use");
+        assert_eq!(cancel_in(true, false, false), (true, false), "behind");
+        assert_eq!(cancel_in(true, false, true), (false, false), "minimized");
+        assert_eq!(
+            cancel_in(false, false, false),
+            (false, false),
+            "in the tray"
+        );
+    }
+
+    #[test]
+    fn a_capture_for_the_editor_brings_the_window_to_the_front() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        app.window.visible = true;
+        let window = egui::ViewportInfo {
+            focused: Some(false),
+            ..egui::ViewportInfo::default()
+        };
+        let asked = asked_of_window(&ctx, window, |ctx| {
+            assert!(app.hide_for_capture(ctx));
+            capture(&mut app, ctx, 0);
+        });
+        assert!(asked.contains(&egui::ViewportCommand::Focus));
+        wait_for_saves(&mut app, &ctx, 1);
     }
 
     /// Handles events until the writer has reported `count` more saves.
