@@ -239,12 +239,13 @@ impl ThumbCache {
     }
 }
 
-/// A screenshot as it looks: the file with its annotations drawn in. This is
+/// A screenshot as it looks: the file with its annotations drawn in,
+/// and cropped. This is
 /// what thumbnails and copies are made from.
 pub fn render_source(path: &Path) -> Result<RgbaImage> {
     let mut image = read_image(path)?;
     match crate::annotations::read(path) {
-        Ok(document) => pixelpouch_editor::render::flatten(&mut image, &document.objects),
+        Ok(document) => pixelpouch_editor::render::flatten(&mut image, &document),
         Err(e) => {
             tracing::warn!(error = %e, "showing a screenshot without annotations");
             tracing::debug!(path = %path.display(), "shown without annotations");
@@ -253,7 +254,7 @@ pub fn render_source(path: &Path) -> Result<RgbaImage> {
     Ok(image)
 }
 
-/// The image in a screenshot's file, without its annotations.
+/// The image in a screenshot's file, without its annotations and not cropped.
 pub fn read_image(path: &Path) -> Result<RgbaImage> {
     let image = image::ImageReader::open(path)?
         .with_guessed_format()?

@@ -131,7 +131,7 @@ Filters can be typed, or picked from the **Filter** and **Dates** menus, and com
 
 Double-click a screenshot in the library, or press `Enter`, to open it in the editor. `Page Up` and `Page Down` step to the ones before and after it, in the order of the library.
 
-The panel at the right shows its details. Its category and tags can be changed there, a note can be written about it (which saves by itself, and isn't on the image or in copies of it), and **Copy text** copies the text in the screenshot. **Details** in the toolbar hides the panel.
+The panel at the right shows its details. Its category and tags can be changed there, a note can be written about it (which saves by itself, and isn't on the image or in copies of it), and **Copy text** copies the text in the screenshot, without what was cropped away. **Details** in the toolbar hides the panel.
 
 The strip at the bottom has the 100 newest screenshots, whatever the library is filtered by. Click one to open it, and scroll with the mouse wheel for older ones. **Recent** in the toolbar hides the strip.
 
@@ -139,13 +139,17 @@ Annotations are objects on top of it: they can be selected, moved, resized, reor
 
 A tool stays until another one is chosen, also in the next screenshot, so several things can be drawn in a row. What was drawn last is selected: drag its handles to change it, or press `Esc` or `V` for the select tool to move it. Lines drawn by hand aren't selected, so that the next one can start anywhere. Pasting, duplicating and `Ctrl+A` go to the select tool too.
 
-Every change can be undone (`Ctrl+Z`) and made again (`Ctrl+Y` or `Ctrl+Shift+Z`), up to 500 steps back, until another screenshot is opened or PixelPouch quits. The tools have keys: `V` select, `A` arrow, `B` box, `E` ellipse, `D` draw by hand, `H` highlight, `T` text and `P` pixelate.
+Every change can be undone (`Ctrl+Z`) and made again (`Ctrl+Y` or `Ctrl+Shift+Z`), up to 500 steps back, until another screenshot is opened or PixelPouch quits. The tools have keys: `V` select, `A` arrow, `B` box, `E` ellipse, `D` draw by hand, `H` highlight, `T` text, `P` pixelate and `C` crop.
 
 Pixelating hides what is under it in thumbnails and copies, but the original file still shows it. For passwords and the like use a filled box: large or simple text can sometimes be guessed from the squares.
 
 With **Text**, click where to write and type; `Enter` starts a new line, and `Esc` or a click elsewhere ends typing. Drag a corner to change the font size, or a side to break lines there. An outline or background keeps text readable on a busy screenshot. Latin, Greek and Cyrillic use a bundled font and look the same on every computer; other scripts and emoji use the fonts of the system. Searching the library finds screenshots by the text written on them.
 
-Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails and everything that is copied or exported show the annotations.
+**Crop** shows only a part of the screenshot. Drag the sides or corners of the frame, drag in it to move it, or drag outside it to draw another one; `Enter` crops, and `Esc` leaves it as it was. Choosing another tool or screenshot crops too. Choose **Crop** again to see all of the screenshot and change the frame, or to go back to the whole screenshot. Annotations stay where they are, also those outside the frame.
+
+Cropping doesn't change the image file, which **still has what was cropped away**: share a copy of the screenshot, not that file or the library folder, if that part is private. Searching the library doesn't find text that was cropped away. Older versions of PixelPouch can't open the annotations of a cropped screenshot, and show all of it.
+
+Changes save by themselves, next to the screenshot; the image file itself is never changed. Thumbnails and everything that is copied or exported show the annotations and are cropped.
 
 | | |
 | --- | --- |
@@ -153,12 +157,13 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | Drag; drag a handle | Move; resize |
 | `Shift` while drawing or resizing | Keep an arrow to steps of 45°, make a box square or an ellipse round; keep the proportions of a line drawn by hand |
 | Double-click or `Enter` on text | Change what it says |
-| Arrow keys, with `Shift` | Move by 1 or 10 pixels |
+| Arrow keys, with `Shift` | Move by 1 or 10 pixels, also the frame while cropping |
 | `Ctrl+C`, `Ctrl+V` | Copy what is selected, and paste it here or on another screenshot |
 | `Ctrl+A`, then `Ctrl+C` | Select the whole screenshot, and copy it with everything on it; with nothing selected, `Ctrl+C` alone does too |
 | `Ctrl+D`, `Delete` | Duplicate, delete |
 | `Ctrl+S` | Save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
+| `Enter`, `Esc` while cropping | Crop to the frame; leave it as it was |
 | `Esc` | Cancel the drag, put the tool away, or deselect; with nothing left of these, go back to the library |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
 | Double-click on an empty area | Go between actual size and fitting the window |
@@ -169,14 +174,14 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 
 ### Copying and exporting
 
-`Ctrl+C` in the library, or the **Copy** button in the editor, copies the screenshot with its annotations, at its full size, to paste into any app. `Ctrl+C` in the editor does the same unless some annotations are selected: then it copies those, to paste in the editor. The other ways are in the editor's **Export** menu and the library's context menu:
+`Ctrl+C` in the library, or the **Copy** button in the editor, copies the screenshot with its annotations and as it is cropped, at its full resolution, to paste into any app. `Ctrl+C` in the editor does the same unless some annotations are selected: then it copies those, to paste in the editor. The other ways are in the editor's **Export** menu and the library's context menu:
 
 - **Save as…** (`Ctrl+S`) saves a copy as PNG, JPEG or WebP. With several screenshots selected in the library, it asks for a folder and uses the format from the settings.
 - **Copy as file** is for pasting into a folder, or into an app that takes files. Copying several screenshots at once always does this.
 - **Copy path** copies where that file is, as text.
 - **Drag out** in the editor (Windows and macOS): drag from that button into another app or a folder.
 
-As the file in the library doesn't have the annotations, an annotated screenshot is copied to a file in PixelPouch's cache folder for this. Those copies are removed when PixelPouch starts, once they are a week old. A screenshot without annotations is copied as the file in the library itself.
+As the file in the library doesn't have the annotations and isn't cropped, an annotated or cropped screenshot is copied to a file in PixelPouch's cache folder for this. Those copies are removed when PixelPouch starts, once they are a week old. Any other screenshot is copied as the file in the library itself.
 
 ### The library folder
 
@@ -186,7 +191,7 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 - **Importing:** **Import folder…** copies the images in a folder into the library and leaves out those it has already.
 - **Deleting** moves files to the trash or Recycle Bin. **Undo** (`Ctrl+Z`) brings back what was deleted last.
 - **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
-- **Backups:** each image has a `.json` file next to it with its tags, category, note, annotations and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
+- **Backups:** each image has a `.json` file next to it with its tags, category, note, annotations, crop and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
 
 ### macOS permission
 

@@ -79,7 +79,7 @@ fn main() {
     println!("{} × {}", base.width(), base.height());
     let flat = time("flatten a copy", || {
         let mut image = base.clone();
-        flatten(&mut image, &document.objects);
+        flatten(&mut image, &document);
         image
     });
     let fast = time("encode as PNG, for copying", || {

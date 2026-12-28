@@ -9,7 +9,8 @@ use image::RgbaImage;
 use rayon::prelude::*;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, PixmapPaint, Transform};
 
-use crate::document::{Color, Ends, Head, Look, Object, Shape, Style};
+use crate::crop::Crop;
+use crate::document::{Color, Document, Ends, Head, Look, Object, Shape, Style};
 use crate::frame::Frame;
 use crate::geometry::{Point, Rect};
 use crate::text::Text;
@@ -520,10 +521,31 @@ pub fn halve(pixels: &[u8], width: u32) -> Vec<u8> {
     out
 }
 
-/// Draws the objects into `image` for good.
-pub fn flatten(image: &mut RgbaImage, objects: &[Object]) {
+/// Makes `image`, a screenshot, look as `document` says: draws the objects
+/// into it for good, and cuts off what isn't in the crop.
+pub fn flatten(image: &mut RgbaImage, document: &Document) {
+    let crop = document.crop;
+    let crop = crop.and_then(|c| c.on(image.width(), image.height()));
+    draw_onto(image, &document.objects, crop);
+    if let Some(Crop {
+        x,
+        y,
+        width,
+        height,
+    }) = crop
+    {
+        *image = image::imageops::crop_imm(image, x, y, width, height).to_image();
+    }
+}
+
+/// Draws the objects into `image`, or only the part of them in `crop`.
+fn draw_onto(image: &mut RgbaImage, objects: &[Object], crop: Option<Crop>) {
     let tiles = Tiles::new(image.width(), image.height());
     let mut touched: Vec<usize> = objects.iter().flat_map(|o| tiles.of(o)).collect();
+    if let Some(crop) = crop {
+        let shown: Vec<usize> = tiles.within(&crop.rect()).collect();
+        touched.retain(|i| shown.contains(i));
+    }
     touched.sort_unstable();
     touched.dedup();
     let scene = Scene::new(objects);
@@ -607,7 +629,7 @@ mod tests {
             a: 0x80,
         };
         let mut image = RgbaImage::from_pixel(200, 200, Rgba([255; 4]));
-        flatten(&mut image, &[object.clone()]);
+        draw_onto(&mut image, &[object.clone()], None);
         // Nothing is drawn outside of what is redrawn when it changes.
         let bounds = object.bounds().expect("bounds").expand(1.0);
         for (x, y, p) in image.enumerate_pixels() {
@@ -629,6 +651,31 @@ mod tests {
                     assert!(darkest == Some(127) || to == (108.0, 100.0));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_crop_cuts_the_whole_image_with_all_on_it() {
+        let base = RgbaImage::from_fn(700, 600, |x, y| Rgba([byte(x / 3), byte(y / 3), 7, 255]));
+        let mut document = Document::default();
+        document.objects = vec![
+            boxed(50.0, 50.0, 500.0, 400.0, 5.0),
+            arrow((10.0, 10.0), (690.0, 590.0)),
+        ];
+        let mut whole = base.clone();
+        flatten(&mut whole, &document);
+        assert_eq!(whole.dimensions(), (700, 600));
+        for (x, y, width, height) in [(40, 30, 300, 280), (300, 290, 400, 310), (600, 0, 9, 9)] {
+            document.crop = Some(Crop {
+                x,
+                y,
+                width,
+                height,
+            });
+            let mut image = base.clone();
+            flatten(&mut image, &document);
+            let expected = image::imageops::crop_imm(&whole, x, y, width, height).to_image();
+            assert!(image == expected, "{x} {y}");
         }
     }
 
@@ -702,7 +749,7 @@ mod tests {
             let base = noise(300, 300);
             let mut image = base.clone();
             // Across the edge between tiles.
-            flatten(&mut image, &[boxed(200.0, 200.0, 80.0, 70.0, width)]);
+            draw_onto(&mut image, &[boxed(200.0, 200.0, 80.0, 70.0, width)], None);
             let mut red = 0;
             for (x, y, p) in image.enumerate_pixels() {
                 if *p == RED {
@@ -774,7 +821,7 @@ mod tests {
                 image::imageops::replace(&mut shown, &out, tile.x.into(), tile.y.into());
             }
             let mut flat = base.clone();
-            flatten(&mut flat, &after);
+            draw_onto(&mut flat, &after, None);
             assert!(shown == flat, "step {n}");
             before = after;
         }
@@ -795,7 +842,7 @@ mod tests {
             }),
             ..Look::default()
         };
-        flatten(&mut image, &[b]);
+        draw_onto(&mut image, &[b], None);
         let changed = image.pixels().filter(|p| p.0[0] != 100).count();
         assert_eq!(changed, 40 * 30);
         assert_eq!(*image.get_pixel(20, 49), Rgba([178, 178, 50, 255]));
@@ -807,7 +854,7 @@ mod tests {
         let mut b = boxed(20.0, 20.0, 160.0, 100.0, 4.0);
         let drawn = |b: &Object| {
             let mut image = base.clone();
-            flatten(&mut image, std::slice::from_ref(b));
+            draw_onto(&mut image, std::slice::from_ref(b), None);
             move |x, y| *image.get_pixel(x, y) == RED
         };
         look(&mut b).corner = 30.0;
@@ -827,9 +874,9 @@ mod tests {
         let hide = Object::new(Shape::Pixelate { rect, block: 20.0 }, style(4.0));
         let mut image = base.clone();
         let below = boxed(240.0, 150.0, 100.0, 10.0, 6.0);
-        flatten(&mut image, &[below.clone(), hide.clone()]);
+        draw_onto(&mut image, &[below.clone(), hide.clone()], None);
         let mut without = base.clone();
-        flatten(&mut without, &[hide]);
+        draw_onto(&mut without, &[hide], None);
         for y in 101..200 {
             for x in 250..300 {
                 let p = image.get_pixel(x, y);
@@ -848,7 +895,7 @@ mod tests {
     fn see_through_images_stay_as_they_are_elsewhere() {
         let base = RgbaImage::from_fn(64, 64, |x, y| Rgba([200, 3, byte(y * 4), byte(x * 4)]));
         let mut image = base.clone();
-        flatten(&mut image, &[boxed(20.0, 20.0, 20.0, 20.0, 2.0)]);
+        draw_onto(&mut image, &[boxed(20.0, 20.0, 20.0, 20.0, 2.0)], None);
         assert_eq!(*image.get_pixel(20, 30), RED);
         assert_eq!(image.get_pixel(5, 5), base.get_pixel(5, 5));
         assert_eq!(image.get_pixel(30, 30), base.get_pixel(30, 30));
@@ -930,7 +977,7 @@ mod tests {
             }),
         ] {
             let mut image = base.clone();
-            flatten(&mut image, std::slice::from_ref(&object));
+            draw_onto(&mut image, std::slice::from_ref(&object), None);
             let bounds = object.bounds().expect("bounds").expand(1.0);
             let mut drawn = 0;
             for (x, y, p) in image.enumerate_pixels() {
@@ -950,7 +997,7 @@ mod tests {
         let draw = |x: f32, y: f32| {
             let mut image = RgbaImage::from_pixel(600, 600, Rgba([255; 4]));
             let object = text((x, y), "Same", |l| l.outline = Some(RED_LINE));
-            flatten(&mut image, &[object]);
+            draw_onto(&mut image, &[object], None);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             image::imageops::crop_imm(&image, x as u32 - 5, y as u32 - 5, 120, 60).to_image()
         };
@@ -994,7 +1041,7 @@ mod tests {
                 image::imageops::replace(&mut shown, &out, tile.x.into(), tile.y.into());
             }
             let mut flat = base.clone();
-            flatten(&mut flat, &after);
+            draw_onto(&mut flat, &after, None);
             assert!(shown == flat, "{words:?}");
             before = after;
         }

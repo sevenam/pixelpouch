@@ -1,8 +1,8 @@
 //! Getting screenshots out of PixelPouch as files (#24): copied, saved
 //! elsewhere, or dragged into another app.
 //!
-//! Such a file shows the annotations. The one in the library doesn't have
-//! them, so an annotated screenshot gets a copy with them drawn in, in a
+//! Such a file shows the annotations, and is cropped. The one in the library
+//! isn't, so an annotated or cropped screenshot gets a copy that is, in a
 //! cache folder outside the library. Whatever was pasted may still refer to
 //! it, so it is kept for some days.
 
@@ -60,7 +60,7 @@ impl Share {
 pub struct Item {
     /// Its file in the library.
     file: PathBuf,
-    /// When it was annotated; `None` if the file shows all there is.
+    /// When it was annotated or cropped; `None` if the file shows all there is.
     edited_at: Option<SystemTime>,
     /// What it looks like, if that is known already.
     image: Option<RgbaImage>,
@@ -76,7 +76,7 @@ impl Item {
     }
 
     /// The screenshot at `file` as it is in the editor, which may not be
-    /// saved yet: it looks like `image`, and may be `annotated`.
+    /// saved yet: it looks like `image`, and may be `annotated` or cropped.
     pub fn edited(file: PathBuf, annotated: bool, image: RgbaImage) -> Self {
         Self {
             file,

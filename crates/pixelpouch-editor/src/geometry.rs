@@ -120,6 +120,15 @@ impl Rect {
         }
     }
 
+    /// What is in both; `None` if they don't even touch.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        self.meets(other).then(|| Self {
+            min: Point::new(self.min.x.max(other.min.x), self.min.y.max(other.min.y)),
+            max: Point::new(self.max.x.min(other.max.x), self.max.y.min(other.max.y)),
+        })
+    }
+
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
         Self {

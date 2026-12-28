@@ -24,6 +24,10 @@
 //! A `freehand` line has a `"color"`, a `"width"` and `"points"`, the places
 //! it was drawn through, as in `"40,60 43.5,62"`.
 //!
+//! A cropped screenshot has `"crop"`, the part that is shown, as `[x, y, width,
+//! height]` in whole pixels, and version 2: a build that ignored it would show
+//! what was cut off. Without a crop it is still version 1.
+//!
 //! Objects are listed from the back to the front. What this build doesn't
 //! know, such as a type or a key from a newer one, is kept as it is. A
 //! change that older builds must not touch gets a new [`VERSION`]; they then
@@ -31,14 +35,17 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::crop::Crop;
 use crate::frame::Frame;
 use crate::freehand::Freehand;
 use crate::geometry::{Point, Rect};
 use crate::render;
 use crate::text::{Lettering, Text};
 
-/// The format this build writes, and the newest it can read.
-pub const VERSION: u64 = 1;
+/// The newest format this build can read, which cropped screenshots have.
+pub const VERSION: u64 = 2;
+/// The format of those that aren't cropped, for older builds to read.
+const VERSION_UNCROPPED: u64 = 1;
 
 /// Coordinates beyond this are taken for nonsense.
 const MAX_COORDINATE: f32 = 1e6;
@@ -527,19 +534,34 @@ fn read_numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
     all?.try_into().ok()
 }
 
-/// The annotations on a screenshot.
+fn read_crop(value: &Value) -> Option<Crop> {
+    let all = value.as_array()?.iter();
+    let all: Option<Vec<u32>> = all.map(|n| n.as_u64()?.try_into().ok()).collect();
+    let [x, y, width, height] = all?.try_into().ok()?;
+    (width > 0 && height > 0).then_some(Crop {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// The annotations on a screenshot, and how it is cropped.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
     /// From the back to the front.
     pub objects: Vec<Object>,
+    /// The part that is shown, if not all. Objects may be outside of it.
+    pub crop: Option<Crop>,
     /// What else is saved with them.
     other: Map<String, Value>,
 }
 
 impl Document {
+    /// Whether the screenshot looks as it was taken.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.objects.is_empty() && self.crop.is_none()
     }
 
     /// Whether some of it can't be shown, being from a newer build.
@@ -548,14 +570,17 @@ impl Document {
         self.objects.iter().any(|o| o.shape == Shape::Unknown)
     }
 
-    /// The text in it, for searching; `None` if there is none.
+    /// The text in it, for searching; `None` if there is none. What was cut
+    /// off isn't found.
     #[must_use]
     pub fn text(&self) -> Option<String> {
         let texts: Vec<&str> = self
             .objects
             .iter()
             .filter_map(|o| match &o.shape {
-                Shape::Text(text) => Some(text.as_str()),
+                Shape::Text(text) if self.crop.is_none_or(|c| o.meets(&c.rect())) => {
+                    Some(text.as_str())
+                }
                 _ => None,
             })
             .filter(|text| !text.trim().is_empty())
@@ -566,7 +591,19 @@ impl Document {
     #[must_use]
     pub fn to_json(&self) -> Value {
         let mut map = self.other.clone();
-        map.insert("version".into(), json!(VERSION));
+        let version = if let Some(crop) = self.crop {
+            let Crop {
+                x,
+                y,
+                width,
+                height,
+            } = crop;
+            map.insert("crop".into(), json!([x, y, width, height]));
+            VERSION
+        } else {
+            VERSION_UNCROPPED
+        };
+        map.insert("version".into(), json!(version));
         map.insert(
             "objects".into(),
             self.objects.iter().map(Object::to_json).collect(),
@@ -586,6 +623,12 @@ impl Document {
         if version > VERSION {
             return Err(ReadError::Newer(version));
         }
+        // Before version 2, it was nothing this build knows.
+        let crop = (version > VERSION_UNCROPPED)
+            .then(|| map.remove("crop"))
+            .flatten()
+            .map(|crop| read_crop(&crop).ok_or(ReadError::Invalid("the crop is broken")))
+            .transpose()?;
         let Some(Value::Array(objects)) = map.remove("objects") else {
             return Err(ReadError::Invalid("the list of objects is missing"));
         };
@@ -598,6 +641,7 @@ impl Document {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             objects,
+            crop,
             other: map,
         })
     }
@@ -761,9 +805,38 @@ mod tests {
     }
 
     #[test]
+    fn a_crop_is_saved_in_a_format_older_builds_refuse() {
+        let json = json!({"version": 2, "crop": [10, 20, 300, 200], "objects": [
+            {"type": "text", "at": [5, 400], "text": "cut off", "size": 24, "color": "#e5343d"},
+            {"type": "text", "at": [50, 60], "text": "shown", "size": 24, "color": "#e5343d"},
+        ]});
+        let mut doc = Document::from_json(json.clone()).expect("read");
+        assert_eq!(doc.crop.map(|c| (c.x, c.height)), Some((10, 200)));
+        assert_eq!(doc.to_json(), json);
+        assert_eq!(doc.text().as_deref(), Some("shown"));
+        doc.crop = None;
+        assert_eq!(doc.to_json()["version"], 1);
+        assert_eq!(doc.to_json().get("crop"), None);
+        assert_eq!(doc.text().as_deref(), Some("cut off\nshown"));
+
+        for broken in [
+            json!([0, 0, 0, 5]),
+            json!([1, 2, 3]),
+            json!([-1, 0, 5, 5]),
+            json!("all"),
+        ] {
+            let json = json!({"version": 2, "crop": broken, "objects": []});
+            assert_eq!(
+                Document::from_json(json),
+                Err(ReadError::Invalid("the crop is broken"))
+            );
+        }
+    }
+
+    #[test]
     fn a_newer_format_is_refused() {
-        let newer = json!({"version": 2, "objects": []});
-        assert_eq!(Document::from_json(newer), Err(ReadError::Newer(2)));
+        let newer = json!({"version": 3, "objects": []});
+        assert_eq!(Document::from_json(newer), Err(ReadError::Newer(3)));
         for broken in [json!([]), json!({"version": 1}), json!({"objects": []})] {
             assert!(matches!(
                 Document::from_json(broken),

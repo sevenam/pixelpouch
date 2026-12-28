@@ -35,7 +35,7 @@ impl State {
 
     /// Whether there is nothing to undo between them.
     fn is_same(&self, other: &Self) -> bool {
-        self.objects().eq(other.objects())
+        self.document.crop == other.document.crop && self.objects().eq(other.objects())
     }
 }
 
