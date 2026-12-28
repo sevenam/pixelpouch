@@ -4057,6 +4057,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [package]
 name = "pixelpouch-cloak"
-description = "Keeps new windows out of sight on Windows until they are painted."
+description = "Keeps new windows out of sight on Windows until they are painted, and hides windows in place."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

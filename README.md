@@ -55,7 +55,7 @@ cargo run -p pixelpouch-app --release
 
 ### Running
 
-PixelPouch opens in the editor, on the screenshot you viewed last, or else on the newest one. It lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Only one PixelPouch runs at a time; launching it again brings the running one to the front.
+PixelPouch opens in the editor, on the screenshot you viewed last, or else on the newest one. It lives in the system tray (menu bar on macOS): closing the window keeps it running, and **Quit** is in the tray menu. Captures are started from the tray, the window, or global hotkeys (`Ctrl+Shift+4` region, `Ctrl+Shift+5` window, `Ctrl+Shift+3` full screen by default; change them under Settings). Its window hides while you take a capture and comes back the way it was: `Esc` doesn't bring it to the front if it was minimized or behind other windows. Only one PixelPouch runs at a time; launching it again brings the running one to the front.
 
 **Capture last region** in the tray menu captures the same area as the last region again, without selecting it, for several screenshots of the same part of the screen. It can have a hotkey too, which you choose under **Settings › Hotkeys**. PixelPouch remembers the area until you select another one, also after a restart. If there is none yet, or it isn't on the same part of the same monitors any more, you select an area as usual.
 

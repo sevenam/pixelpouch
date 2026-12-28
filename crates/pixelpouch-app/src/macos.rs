@@ -1,6 +1,7 @@
 //! Window behaviour on macOS that egui has no settings for.
 
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSScreen, NSScreenSaverWindowLevel, NSWindow,
     NSWindowCollectionBehavior,
@@ -52,10 +53,11 @@ pub fn cover_monitor(title: &str, bounds: Rect) -> bool {
     let Some(main_thread) = MainThreadMarker::new() else {
         return false;
     };
-    let windows = NSApplication::sharedApplication(main_thread).windows();
-    let window = windows.iter().find(|w| w.title().to_string() == title);
     // The first screen has the origin, which is at its bottom left here.
-    let (Some(window), Some(first)) = (window, NSScreen::screens(main_thread).firstObject()) else {
+    let (Some(window), Some(first)) = (
+        find_window(title),
+        NSScreen::screens(main_thread).firstObject(),
+    ) else {
         return false;
     };
     let bottom = first.frame().size.height - f64::from(bounds.y) - f64::from(bounds.height);
@@ -72,4 +74,22 @@ pub fn cover_monitor(title: &str, bounds: Rect) -> bool {
     window.setFrame_display(frame, true);
     window.orderFrontRegardless();
     true
+}
+
+/// Shows the hidden window with this title behind all others, without giving
+/// it the focus.
+pub fn show_at_back(title: &str) {
+    if let Some(window) = find_window(title) {
+        window.orderBack(None);
+    }
+}
+
+/// Whether the window with this title is in the Dock.
+pub fn is_minimized(title: &str) -> bool {
+    find_window(title).is_some_and(|w| w.isMiniaturized())
+}
+
+fn find_window(title: &str) -> Option<Retained<NSWindow>> {
+    let windows = NSApplication::sharedApplication(MainThreadMarker::new()?).windows();
+    windows.iter().find(|w| w.title().to_string() == title)
 }

@@ -34,6 +34,7 @@ mod theme;
 mod thumbnails;
 mod tray;
 mod updates;
+mod window_order;
 mod zoom;
 
 use anyhow::Context as _;
@@ -211,7 +212,7 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::PixelPouchApp::new(
-                &cc.egui_ctx,
+                cc,
                 store,
                 Startup {
                     instance: primary,
