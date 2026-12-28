@@ -35,10 +35,12 @@ mod thumbnails;
 mod tray;
 mod updates;
 mod window_order;
+mod window_size;
 mod zoom;
 
 use anyhow::Context as _;
 use pixelpouch_core::selection::START_FLAG;
+use pixelpouch_core::settings::{Settings, SettingsStore};
 
 use crate::app::{CaptureKind, Startup};
 use crate::events::Request;
@@ -182,13 +184,16 @@ fn main() -> anyhow::Result<()> {
         "starting"
     );
 
-    let store = match pixelpouch_core::settings::SettingsStore::platform() {
+    let store = match SettingsStore::platform() {
         Ok(store) => Some(store),
         Err(e) => {
             tracing::warn!(error = %e, "settings will not be persisted");
             None
         }
     };
+    let settings = store
+        .as_ref()
+        .map_or_else(Settings::default, SettingsStore::load_or_default);
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -196,8 +201,9 @@ fn main() -> anyhow::Result<()> {
             .with_title(pixelpouch_core::APP_NAME)
             .with_app_id(pixelpouch_core::APP_ID)
             .with_icon(window_icon())
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([480.0, 320.0])
+            .with_inner_size(window_size::inner_size(settings.window))
+            .with_min_inner_size(window_size::MIN)
+            .with_maximized(settings.window.maximized)
             // Login launches and captures start in the tray.
             .with_visible(!hidden && capture.is_none()),
         wgpu_options: wgpu_options(),
@@ -214,6 +220,7 @@ fn main() -> anyhow::Result<()> {
             Ok(Box::new(app::PixelPouchApp::new(
                 cc,
                 store,
+                settings,
                 Startup {
                     instance: primary,
                     hidden: hidden || capture.is_some(),

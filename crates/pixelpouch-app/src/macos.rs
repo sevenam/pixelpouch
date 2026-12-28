@@ -89,6 +89,11 @@ pub fn is_minimized(title: &str) -> bool {
     find_window(title).is_some_and(|w| w.isMiniaturized())
 }
 
+/// Whether the window with this title is as large as the screen lets it be.
+pub fn is_zoomed(title: &str) -> bool {
+    find_window(title).is_some_and(|w| w.isZoomed())
+}
+
 fn find_window(title: &str) -> Option<Retained<NSWindow>> {
     let windows = NSApplication::sharedApplication(MainThreadMarker::new()?).windows();
     windows.iter().find(|w| w.title().to_string() == title)
