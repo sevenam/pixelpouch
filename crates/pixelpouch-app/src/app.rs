@@ -32,6 +32,7 @@ use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
 use crate::library_upkeep::{Activity, News, Upkeep};
+use crate::logo;
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::screen_access::{self, ScreenAccess};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
@@ -2233,11 +2234,11 @@ impl PixelPouchApp {
     /// The bar along the top that switches between sections.
     fn nav_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        // The row starts as tall as its buttons, so the name is centred too.
+        // The row starts as tall as its buttons, so the logo is centred too.
         ui.spacing_mut().interact_size.y = 32.0;
         ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
         ui.horizontal(|ui| {
-            ui.heading(pixelpouch_core::APP_NAME);
+            logo::small(ui);
             ui.separator();
             let problems = self.hotkeys.has_problems();
             for section in Section::ALL {

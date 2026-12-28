@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the PNG, ICO and ICNS icons, and the PNG of the logo, from the SVGs. Run it after changing those.
+# Makes the PNG, ICO and ICNS icons, and the PNGs of the logo, from the SVGs. Run it after changing those.
 # Needs rsvg-convert (librsvg2-bin) and Python with Pillow.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -11,6 +11,9 @@ for size in 48 64 128 256 512; do
   rsvg-convert -w "$size" -h "$size" icon.svg -o "icon-$size.png"
 done
 rsvg-convert -w 600 ../logo.svg -o ../logo.png
+# The logo for the top bar of the app: without its background, and white so the app can give it any colour.
+sed -e 's/viewBox="[^"]*"/viewBox="108 127 1000 225.8"/' -e '/<rect width="1200"/d' -e 's/<g fill="[^"]*"/<g fill="#fff"/' \
+  ../logo.svg | rsvg-convert -w 248 -h 56 -o ../logo-small.png
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

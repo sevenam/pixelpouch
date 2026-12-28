@@ -22,6 +22,7 @@ mod library_location;
 mod library_search;
 mod library_upkeep;
 mod logging;
+mod logo;
 #[cfg(target_os = "macos")]
 mod macos;
 mod portal_shortcuts;
