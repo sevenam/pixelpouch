@@ -5,8 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use pixelpouch_capture::{
-    Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, geometry,
-    portal,
+    Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, portal,
 };
 use pixelpouch_clipboard::Clipboard;
 use pixelpouch_core::selection::{self, Select, Selected};
@@ -26,6 +25,7 @@ use crate::hotkeys::HotkeyService;
 use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
 use crate::instance;
+use crate::last_region;
 use crate::library_actions::{self, Command, LabelAction};
 use crate::library_grid::Grid;
 use crate::library_labels::{Filter, LabelUi, Labels};
@@ -61,6 +61,9 @@ pub enum CaptureKind {
     Window,
     /// Every monitor at once, without an overlay.
     FullScreen,
+    /// The area that was selected last, without an overlay. Where that isn't
+    /// possible, the same as [`Self::Region`].
+    LastRegion,
 }
 
 impl CaptureKind {
@@ -71,6 +74,7 @@ impl CaptureKind {
             "region" | "area" => Some(Self::Region),
             "window" => Some(Self::Window),
             "fullscreen" | "full-screen" | "screen" => Some(Self::FullScreen),
+            "last-region" => Some(Self::LastRegion),
             _ => None,
         }
     }
@@ -106,7 +110,7 @@ enum RegionCapture {
     Portal(mpsc::Receiver<pixelpouch_core::Result<PortalOutcome>>),
     /// The overlay is up.
     Selecting(Box<RegionOverlay>),
-    /// A full-screen capture is ready to be handed over, with the overlay
+    /// A capture without selecting is ready to be handed over, with the overlay
     /// to flash it on.
     Done(Option<Capture>, Option<Box<RegionOverlay>>),
     /// The capture is taken and handed over; the overlay is flashing it.
@@ -139,7 +143,7 @@ fn portal_capture(kind: CaptureKind) -> pixelpouch_core::Result<PortalOutcome> {
             portal::Mode::Screen,
         )?))),
         CaptureKind::Window => interactive(portal::Mode::InteractiveWindow),
-        CaptureKind::Region => {
+        CaptureKind::Region | CaptureKind::LastRegion => {
             let monitors = portal::monitors();
             if portal::overlay_fits(&monitors) {
                 Ok(PortalOutcome::Frozen(portal::freeze(&monitors)?))
@@ -1676,31 +1680,10 @@ impl PixelPouchApp {
         let start = Instant::now();
         let backend = pixelpouch_capture::default_backend();
         match FrozenDesktop::capture(&backend, &self.capture_options) {
-            Ok(frozen) if kind == CaptureKind::FullScreen => {
-                let monitors: Vec<_> = frozen.monitors().iter().map(|m| m.info.clone()).collect();
-                match frozen.crop(geometry::virtual_desktop(&monitors)) {
-                    Ok(capture) => {
-                        let flash =
-                            self.settings.capture.flash.then(|| {
-                                Box::new(RegionOverlay::flash_only(frozen, capture.bounds))
-                            });
-                        self.region = RegionCapture::Done(Some(capture), flash);
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not capture the screen");
-                        self.capture_error = Some(e.to_string());
-                        self.region = RegionCapture::Done(None, None);
-                    }
-                }
-            }
             Ok(frozen) => {
                 tracing::debug!(elapsed = ?start.elapsed(), "desktop frozen");
                 let picker = (kind == CaptureKind::Window).then(|| list_windows(&backend, &frozen));
-                self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
-                    frozen,
-                    picker,
-                    self.settings.capture.confirm_on_release,
-                )));
+                self.capture_or_select(frozen, picker);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not freeze the desktop");
@@ -1708,6 +1691,47 @@ impl PixelPouchApp {
                 self.region = RegionCapture::Done(None, None);
             }
         }
+    }
+
+    /// Captures what the current kind of capture asks for, or shows the
+    /// overlay if that has to be selected first.
+    fn capture_or_select(&mut self, frozen: FrozenDesktop, picker: Option<WindowPicker>) {
+        let area = match self.capture_kind {
+            CaptureKind::FullScreen => Some(frozen.bounds()),
+            CaptureKind::LastRegion => {
+                let monitors = frozen.monitors().iter().map(|m| &m.info);
+                let last = self.settings.last_region.as_ref();
+                let area = last.and_then(|last| last_region::find(last, monitors));
+                if area.is_none() {
+                    tracing::info!(?last, "no last region to capture again; selecting one");
+                }
+                area
+            }
+            CaptureKind::Region | CaptureKind::Window => None,
+        };
+        let Some(area) = area else {
+            self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
+                frozen,
+                picker,
+                self.settings.capture.confirm_on_release,
+            )));
+            return;
+        };
+        self.region = match frozen.crop(area) {
+            Ok(capture) => {
+                let flash = self
+                    .settings
+                    .capture
+                    .flash
+                    .then(|| Box::new(RegionOverlay::flash_only(frozen, capture.bounds)));
+                RegionCapture::Done(Some(capture), flash)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not capture the screen");
+                self.capture_error = Some(e.to_string());
+                RegionCapture::Done(None, None)
+            }
+        };
     }
 
     /// Advances the region capture; runs every frame, also while the main
@@ -1739,11 +1763,7 @@ impl PixelPouchApp {
                     self.finish_region_capture(ctx, Some(capture), None);
                 }
                 Ok(Ok(PortalOutcome::Frozen(frozen))) => {
-                    self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
-                        frozen,
-                        None,
-                        self.settings.capture.confirm_on_release,
-                    )));
+                    self.capture_or_select(frozen, None);
                 }
                 Ok(Err(pixelpouch_core::Error::Cancelled)) => {
                     self.finish_region_capture(ctx, None, None);
@@ -1758,7 +1778,12 @@ impl PixelPouchApp {
                 let result = match overlay.show(ctx) {
                     Outcome::Pending => None,
                     Outcome::Cancelled => Some(None),
-                    Outcome::Captured(c) => Some(Some(c)),
+                    Outcome::Captured(c, area) => {
+                        if area.is_some() {
+                            self.settings.last_region = area;
+                        }
+                        Some(Some(c))
+                    }
                 };
                 if let Some(capture) = result {
                     let region = std::mem::take(&mut self.region);
@@ -2910,6 +2935,8 @@ impl eframe::App for PixelPouchApp {
 
 #[cfg(test)]
 mod tests {
+    use pixelpouch_capture::{FrozenMonitor, MonitorId, MonitorInfo, Rect};
+
     use super::*;
 
     #[test]
@@ -2992,13 +3019,70 @@ mod tests {
     fn capture(app: &mut PixelPouchApp, ctx: &egui::Context, secs: u64) {
         app.captured_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
         let image = pixelpouch_library::image::RgbaImage::new(2, 2);
-        let bounds = geometry::Rect::new(0, 0, 2, 2);
+        let bounds = Rect::new(0, 0, 2, 2);
         let capture = Capture {
             image,
             bounds,
             window: None,
         };
         app.finish_region_capture(ctx, Some(capture), None);
+    }
+
+    /// Two monitors next to each other, on which every pixel is different.
+    fn frozen() -> FrozenDesktop {
+        let monitor = |id: u8, x| {
+            let bounds = Rect::new(x, 0, 100, 80);
+            FrozenMonitor {
+                info: MonitorInfo {
+                    id: MonitorId(id.into()),
+                    name: format!("monitor {id}"),
+                    bounds,
+                    pixel_size: bounds.size(),
+                    scale_factor: 1.0,
+                    is_primary: x == 0,
+                },
+                image: pixelpouch_library::image::RgbaImage::from_fn(100, 80, |x, y| {
+                    let [x, y] = [x, y].map(|v| u8::try_from(v).expect("small"));
+                    pixelpouch_library::image::Rgba([x, y, id, 255])
+                }),
+            }
+        };
+        FrozenDesktop::from_monitors(vec![monitor(1, 0), monitor(2, -100)])
+    }
+
+    #[test]
+    fn the_last_region_is_captured_without_selecting() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        app.capture_kind = CaptureKind::LastRegion;
+
+        app.capture_or_select(frozen(), None);
+        assert!(
+            matches!(app.region, RegionCapture::Selecting(_)),
+            "there is none yet"
+        );
+
+        let area = Rect::new(-70, 20, 30, 40);
+        let frozen = frozen();
+        let monitors = || frozen.monitors().iter().map(|m| &m.info);
+        app.settings.last_region = Some(last_region::remember(area, monitors()));
+        app.capture_or_select(frozen.clone(), None);
+        let RegionCapture::Done(Some(capture), flash) = &app.region else {
+            panic!("not captured: {:?}", app.region);
+        };
+        assert_eq!(capture.bounds, area);
+        assert_eq!(capture.image, frozen.crop(area).expect("crop").image);
+        assert_eq!(capture.image.get_pixel(0, 0).0, [30, 20, 2, 255]);
+        assert!(flash.is_some());
+        assert_eq!(capture_mode(app.capture_kind, capture), CaptureMode::Region);
+
+        let one_only = FrozenDesktop::from_monitors(vec![frozen.monitors()[0].clone()]);
+        app.capture_or_select(one_only, None);
+        assert!(
+            matches!(app.region, RegionCapture::Selecting(_)),
+            "its monitor is gone"
+        );
     }
 
     /// Handles events until the writer has reported `count` more saves.

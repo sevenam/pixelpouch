@@ -25,12 +25,16 @@ impl Tray {
         let menu = Menu::new();
         let mut items = Vec::new();
         // `None` is a separator.
-        let entries: [Option<(&str, Request)>; 8] = [
+        let entries: [Option<(&str, Request)>; 9] = [
             Some(("Capture region", Request::Capture(CaptureKind::Region))),
             Some(("Capture window", Request::Capture(CaptureKind::Window))),
             Some((
                 "Capture full screen",
                 Request::Capture(CaptureKind::FullScreen),
+            )),
+            Some((
+                "Capture last region",
+                Request::Capture(CaptureKind::LastRegion),
             )),
             None,
             Some(("Open library", Request::Open(Section::Library))),

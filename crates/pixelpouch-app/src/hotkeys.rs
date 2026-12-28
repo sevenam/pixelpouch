@@ -22,15 +22,17 @@ pub enum Slot {
     Region,
     Window,
     FullScreen,
+    LastRegion,
     /// The Print Screen key on Windows, for a region capture.
     PrintScreen,
 }
 
 impl Slot {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Region,
         Self::Window,
         Self::FullScreen,
+        Self::LastRegion,
         Self::PrintScreen,
     ];
 
@@ -39,6 +41,7 @@ impl Slot {
             Self::Region => "Capture region",
             Self::Window => "Capture window",
             Self::FullScreen => "Capture full screen",
+            Self::LastRegion => "Capture last region",
             Self::PrintScreen => "Print Screen",
         }
     }
@@ -48,6 +51,7 @@ impl Slot {
             Self::Region | Self::PrintScreen => CaptureKind::Region,
             Self::Window => CaptureKind::Window,
             Self::FullScreen => CaptureKind::FullScreen,
+            Self::LastRegion => CaptureKind::LastRegion,
         }
     }
 
@@ -61,6 +65,7 @@ impl Slot {
             Self::Region => &keys.capture_region,
             Self::Window => &keys.capture_window,
             Self::FullScreen => &keys.capture_fullscreen,
+            Self::LastRegion => &keys.capture_last_region,
             Self::PrintScreen if cfg!(windows) && keys.print_screen => "PrintScreen",
             Self::PrintScreen => "",
         }
@@ -99,7 +104,7 @@ impl Status {
 
 /// Parses every slot's binding. Duplicates of an earlier slot are reported
 /// rather than registered twice.
-pub fn plan(keys: &Hotkeys) -> [(Slot, Result<HotKey, Status>); 4] {
+pub fn plan(keys: &Hotkeys) -> [(Slot, Result<HotKey, Status>); 5] {
     let mut parsed: Vec<(Slot, HotKey)> = Vec::new();
     Slot::ALL.map(|slot| {
         let text = slot.binding(keys).trim();
@@ -180,7 +185,7 @@ pub struct HotkeyService {
     note: Option<Note>,
     registered: Vec<(Slot, HotKey)>,
     applied: Option<Hotkeys>,
-    status: [Status; 4],
+    status: [Status; 5],
 }
 
 /// A remark about hotkeys as a whole.
@@ -218,8 +223,8 @@ impl HotkeyService {
                 .filter_map(|(slot, planned)| match planned {
                     Ok(key) => Some((slot, Some(key))),
                     // Still registered, so it can be bound in the desktop's
-                    // settings; only an explicitly empty slot is left out.
-                    Err(Status::Unbound) => None,
+                    // settings; only a slot the user emptied is left out.
+                    Err(Status::Unbound) if slot != Slot::LastRegion => None,
                     Err(_) => Some((slot, None)),
                 })
                 .collect();
@@ -277,7 +282,13 @@ impl HotkeyService {
         }
         self.note = Some(Note::Info(DESKTOP_NOTE.to_owned()));
         for slot in Slot::ALL {
-            let wanted = !slot.binding(&keys).trim().is_empty() && slot != Slot::PrintScreen;
+            let suggested = !slot.binding(&keys).trim().is_empty();
+            let wanted = match slot {
+                Slot::PrintScreen => false,
+                // Registered without a key; see `new`.
+                Slot::LastRegion => true,
+                _ => suggested,
+            };
             self.status[slot.index()] = match &state {
                 _ if !wanted => Status::Unbound,
                 portal_shortcuts::State::Connecting => Status::Pending,
@@ -286,6 +297,7 @@ impl HotkeyService {
                         Some((_, trigger)) if !trigger.is_empty() => {
                             Status::Desktop(trigger.clone())
                         }
+                        _ if !suggested => Status::Unbound,
                         _ => Status::Refused(
                             "No key assigned; set one in your desktop's keyboard settings"
                                 .to_owned(),
@@ -372,7 +384,7 @@ fn wayland_note() -> Option<String> {
         "Your desktop has no global shortcuts portal, so these hotkeys only work while an X11 \
          app has focus. To capture from anywhere, add a keyboard shortcut in your desktop \
          settings that runs `pixelpouch --capture-region` (or `--capture-window`, \
-         `--capture-fullscreen`)."
+         `--capture-fullscreen`, `--capture-last-region`)."
             .to_owned()
     })
 }
@@ -388,6 +400,7 @@ mod tests {
             capture_region: region.to_owned(),
             capture_window: window.to_owned(),
             capture_fullscreen: fullscreen.to_owned(),
+            capture_last_region: String::new(),
             print_screen: false,
         }
     }
@@ -395,7 +408,7 @@ mod tests {
     #[test]
     fn defaults_parse_and_do_not_clash() {
         for (slot, result) in plan(&Hotkeys::default()) {
-            if slot == Slot::PrintScreen {
+            if matches!(slot, Slot::LastRegion | Slot::PrintScreen) {
                 assert_eq!(result, Err(Status::Unbound));
             } else {
                 assert!(result.is_ok(), "{slot:?}: {result:?}");
@@ -421,7 +434,7 @@ mod tests {
 
     #[test]
     fn invalid_bindings_are_reported() {
-        let [region, window, fullscreen, _] = plan(&keys("Ctrl+Shift+", "Hyper+Q", "A"));
+        let [region, window, fullscreen, ..] = plan(&keys("Ctrl+Shift+", "Hyper+Q", "A"));
         assert!(matches!(region.1, Err(Status::Invalid(_))));
         assert!(matches!(window.1, Err(Status::Invalid(_))));
         // A bare letter would swallow typing everywhere.
@@ -436,7 +449,7 @@ mod tests {
 
     #[test]
     fn duplicates_point_at_the_first_use() {
-        let [region, window, fullscreen, _] =
+        let [region, window, fullscreen, ..] =
             plan(&keys("Ctrl+Shift+4", "ctrl+shift+4", "Shift+Ctrl+4"));
         assert!(region.1.is_ok());
         assert_eq!(window.1, Err(Status::Duplicate(Slot::Region)));
@@ -454,6 +467,27 @@ mod tests {
             assert_eq!(print_screen, Ok(HotKey::new(None, Code::PrintScreen)));
         } else {
             assert_eq!(print_screen, Err(Status::Unbound));
+        }
+    }
+
+    #[test]
+    fn the_last_region_can_be_bound() {
+        let mut keys = Hotkeys {
+            capture_last_region: "Ctrl+Shift+6".to_owned(),
+            ..Hotkeys::default()
+        };
+        let (slot, planned) = plan(&keys)[Slot::LastRegion.index()].clone();
+        assert_eq!(slot.capture_kind(), CaptureKind::LastRegion);
+        assert!(planned.is_ok());
+        keys.capture_last_region = keys.capture_region.clone();
+        let (_, planned) = plan(&keys)[Slot::LastRegion.index()].clone();
+        assert_eq!(planned, Err(Status::Duplicate(Slot::Region)));
+    }
+
+    #[test]
+    fn slots_are_in_the_order_of_their_index() {
+        for (i, slot) in Slot::ALL.into_iter().enumerate() {
+            assert_eq!(slot.index(), i);
         }
     }
 

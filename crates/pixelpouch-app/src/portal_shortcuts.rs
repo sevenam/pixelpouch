@@ -63,6 +63,7 @@ fn shortcut_id(slot: Slot) -> Option<&'static str> {
         Slot::Region => Some("capture-region"),
         Slot::Window => Some("capture-window"),
         Slot::FullScreen => Some("capture-fullscreen"),
+        Slot::LastRegion => Some("capture-last-region"),
         Slot::PrintScreen => None,
     }
 }
@@ -297,7 +298,12 @@ mod tests {
 
     #[test]
     fn ids_round_trip() {
-        for slot in [Slot::Region, Slot::Window, Slot::FullScreen] {
+        for slot in [
+            Slot::Region,
+            Slot::Window,
+            Slot::FullScreen,
+            Slot::LastRegion,
+        ] {
             assert_eq!(slot_for(shortcut_id(slot).expect("id")), Some(slot));
         }
         assert_eq!(shortcut_id(Slot::PrintScreen), None);

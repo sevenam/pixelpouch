@@ -14,6 +14,7 @@ mod hotkeys;
 mod icons;
 mod image_loader;
 mod instance;
+mod last_region;
 mod library_actions;
 mod library_grid;
 mod library_labels;
@@ -42,13 +43,16 @@ use crate::app::{CaptureKind, Startup};
 use crate::events::Request;
 
 const USAGE: &str = "\
-Usage: pixelpouch [--hidden | --capture region|window|fullscreen | --quit | --version]
+Usage: pixelpouch [--hidden | --capture KIND | --quit | --version]
 
   --hidden     start in the tray without opening the window
-  --capture    take a capture; if PixelPouch is already running, it takes it
-  --capture-region, --capture-window, --capture-fullscreen
-               the same as --capture region, window or fullscreen, for
-               binding to a desktop keyboard shortcut (e.g. on Wayland)
+  --capture    take a capture of this kind: region, window, fullscreen or
+               last-region (the same area as the last region again); if
+               PixelPouch is already running, it takes it
+  --capture-region, --capture-window, --capture-fullscreen,
+  --capture-last-region
+               the same, as one flag, for binding to a desktop keyboard
+               shortcut (e.g. on Wayland)
   --quit       quit the running PixelPouch, and wait until it has
   --version    print the version
 
@@ -312,6 +316,7 @@ mod tests {
             ("--capture-region", CaptureKind::Region),
             ("--capture-window", CaptureKind::Window),
             ("--capture-fullscreen", CaptureKind::FullScreen),
+            ("--capture-last-region", CaptureKind::LastRegion),
         ] {
             assert_eq!(
                 parse(&[flag]),
