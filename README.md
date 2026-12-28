@@ -4,6 +4,11 @@
 
 A desktop screenshot capture, library and editor app written in Rust ([egui](https://github.com/emilk/egui) on wgpu).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
+  <img src="assets/screenshot-light.png" alt="The editor, with a screenshot that has an arrow, text, boxes and a pixelated area on it, its details at the right and the newest screenshots at the bottom">
+</picture>
+
 ## Installing
 
 Download the installer for your system from the [latest release](https://github.com/sevenam/pixelpouch/releases/latest):
