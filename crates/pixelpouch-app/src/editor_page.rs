@@ -817,7 +817,7 @@ impl EditorPage {
         asked
     }
 
-    /// The buttons to go back to the library or to others in it, and for the
+    /// The buttons to go to other screenshots in the library, and for the
     /// screenshot as a whole.
     fn library_bar(
         &self,
@@ -827,15 +827,6 @@ impl EditorPage {
         actions: &mut Vec<Action>,
     ) {
         let mut button = tool_button(actions);
-        button(
-            ui,
-            true,
-            false,
-            Face::Both(Icon::ChevronLeft, "Library"),
-            "Back to the library (Esc, when nothing is selected)",
-            Action::Ask(Asked::Close),
-        );
-        ui.separator();
         let position = match place.index {
             Some(index) => format!("{} of {}", index + 1, place.count),
             None => format!("– of {}", place.count),
