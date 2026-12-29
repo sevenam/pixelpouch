@@ -241,8 +241,12 @@ impl ThumbCache {
 
 /// A screenshot as it looks: the file with its annotations drawn in,
 /// and cropped. This is
-/// what thumbnails and copies are made from.
+/// what thumbnails and copies are made from. For a video, a picture from it.
 pub fn render_source(path: &Path) -> Result<RgbaImage> {
+    let name = path.file_name().unwrap_or_default();
+    if pixelpouch_video::is_video_name(&name.to_string_lossy()) {
+        return pixelpouch_video::frame(path);
+    }
     let mut image = read_image(path)?;
     match crate::annotations::read(path) {
         Ok(document) => pixelpouch_editor::render::flatten(&mut image, &document),
@@ -522,6 +526,7 @@ mod tests {
             favourite: false,
             edited_at: None,
             category: None,
+            duration: None,
         }
     }
 

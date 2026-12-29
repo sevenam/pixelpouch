@@ -75,7 +75,7 @@ impl Prompt {
                     if ui
                         .button("Switch without moving")
                         .on_hover_text(format!(
-                            "Use {} as the library from now on, with any images in it. Your \
+                            "Use {} as the library from now on, with any images and videos in it. Your \
                              current screenshots stay where they are.",
                             self.picked.display()
                         ))

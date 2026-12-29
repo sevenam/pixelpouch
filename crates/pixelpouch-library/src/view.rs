@@ -307,6 +307,7 @@ mod tests {
             favourite: false,
             edited_at: None,
             category: None,
+            duration: None,
         }
     }
 

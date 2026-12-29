@@ -44,6 +44,7 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-cursor` | What the mouse cursor looks like, to draw it into captures |
 | `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
+| `pixelpouch-video` | Size, length and a picture of videos in the library |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
@@ -196,13 +197,19 @@ As the file in the library doesn't have the annotations and isn't cropped, an an
 
 ### The library folder
 
-Screenshots are ordinary image files in the library folder (**Settings › Library**), so you can work with them outside PixelPouch too. PNG, JPEG and WebP images that are added, renamed, changed or removed there show up in the library by themselves; on network drives that don't report changes, use **Rescan**.
+Screenshots are ordinary image files in the library folder (**Settings › Library**), so you can work with them outside PixelPouch too. PNG, JPEG and WebP images that are added, renamed, changed or removed there show up in the library by themselves; on network drives that don't report changes, use **Rescan**. So do MP4 and WebM videos; see [below](#videos).
 
 - **Moving:** pick another folder under **Change folder…** to move the library there, or to switch to one without moving anything. The originals are removed only after everything was copied and checked, so a move that fails or is cancelled leaves the library as it was.
-- **Importing:** **Import folder…** copies the images in a folder into the library and leaves out those it has already.
+- **Importing:** **Import folder…** copies the images and videos in a folder into the library and leaves out those it has already.
 - **Deleting** moves files to the trash or Recycle Bin. **Undo** (`Ctrl+Z`) brings back what was deleted last.
 - **Unplugged drives:** if the folder is gone, PixelPouch waits for it to come back instead of starting an empty library. Captures taken meanwhile are saved then, as long as you don't quit.
 - **Backups:** each image has a `.json` file next to it with its tags, category, note, annotations, crop and how it was captured. Keep them together: with these files and `.pixelpouch/labels.json`, the index can be made again (**Rebuild index…**, or automatically if it is missing).
+
+### Videos
+
+MP4 and WebM videos in the library folder are in the library too, marked with their length. They can have a category, tags and a star, are searched like screenshots, and are copied, saved and deleted the same way. `Enter` or a double-click plays one in your system's video player. They can't be edited, so the editor and its strip of newest screenshots pass over them, and text in them isn't read.
+
+Their thumbnails are made by the system. Where it can't decode a video, there is a film icon instead: on macOS that is so for WebM, on Windows for formats without an installed codec, and on Linux without the program `ffmpeg` (package `ffmpeg`), which the `.deb` recommends.
 
 ### macOS permission
 

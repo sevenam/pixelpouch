@@ -58,11 +58,11 @@ impl Library {
     }
 
     /// The ids of the screenshots whose text wasn't recognised yet, newest
-    /// first.
+    /// first. Videos aren't among them.
     pub fn without_recognized_text(&self) -> Result<Vec<i64>> {
         self.conn
             .prepare(
-                "SELECT id FROM screenshots s WHERE NOT EXISTS \
+                "SELECT id FROM screenshots s WHERE duration_ms IS NULL AND NOT EXISTS \
                  (SELECT 1 FROM screenshot_ocr o WHERE o.screenshot_id = s.id) \
                  ORDER BY captured_at DESC, id DESC",
             )

@@ -92,6 +92,10 @@ pub enum Error {
     #[error("image error: {0}")]
     Image(String),
 
+    /// A video could not be read.
+    #[error("video error: {0}")]
+    Video(String),
+
     /// The annotations on a screenshot could not be read or saved.
     #[error("{0}")]
     Annotations(String),

@@ -10,14 +10,14 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, params};
 
 use crate::sidecar::{self, Sidecar};
 use crate::{
-    CaptureMode, Error, Library, OnConflict, Record, Result, db_err, from_millis, labels, layout,
-    to_millis,
+    CaptureMode, Error, Library, OnConflict, Record, Result, db_err, duration_millis, from_millis,
+    labels, layout, to_millis,
 };
 
 /// How many files are read between two transactions.
@@ -74,7 +74,7 @@ pub struct ScanReport {
     pub renamed: Vec<i64>,
     /// Those whose file has other contents now.
     pub changed: Vec<i64>,
-    /// Image files that could not be read, by path in the library.
+    /// Files that could not be read, by path in the library.
     pub unreadable: Vec<String>,
 }
 
@@ -93,7 +93,7 @@ impl ScanReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebuildReport {
     pub screenshots: usize,
-    /// Image files that could not be read, by path in the library.
+    /// Files that could not be read, by path in the library.
     pub unreadable: Vec<String>,
 }
 
@@ -135,7 +135,7 @@ pub(crate) fn modified_at(file: &Path) -> Option<i64> {
     std::fs::metadata(file).ok().as_ref().and_then(millis)
 }
 
-/// Finds the image files under `root`, leaving out hidden files and
+/// Finds the images and videos under `root`, leaving out hidden files and
 /// folders (the index among them), links, the system's own folders, and
 /// `skip`.
 pub(crate) fn walk(root: &Path, skip: Option<&Path>, task: &Task<'_>) -> Result<Walk> {
@@ -177,7 +177,7 @@ pub(crate) fn walk(root: &Path, skip: Option<&Path>, task: &Task<'_>) -> Result<
                     folders.push(format!("{path}/"));
                 }
             } else if kind.is_file()
-                && layout::is_image_name(name)
+                && layout::is_library_name(name)
                 && let Ok(meta) = entry.metadata()
             {
                 out.files.push(Found {
@@ -192,28 +192,49 @@ pub(crate) fn walk(root: &Path, skip: Option<&Path>, task: &Task<'_>) -> Result<
     Ok(out)
 }
 
-/// What is read from an image file for the index.
+/// What is read from an image or video file for the index.
 struct Probe {
-    size: usize,
+    size: u64,
     hash: String,
     width: u32,
     height: u32,
+    /// [`Record::duration`].
+    duration: Option<Duration>,
 }
 
-/// Reads an image file; also returns its bytes.
-fn probe(file: &Path) -> Result<(Probe, Vec<u8>)> {
+/// Reads an image or video file.
+fn probe(file: &Path) -> Result<Probe> {
+    let name = file.file_name().unwrap_or_default();
+    if pixelpouch_video::is_video_name(&name.to_string_lossy()) {
+        return probe_video(file);
+    }
     let bytes = std::fs::read(file)?;
     let (width, height) = image::ImageReader::new(io::Cursor::new(&bytes))
         .with_guessed_format()?
         .into_dimensions()
         .map_err(|e| Error::Image(e.to_string()))?;
-    let probe = Probe {
+    Ok(Probe {
         hash: blake3::hash(&bytes).to_hex().to_string(),
-        size: bytes.len(),
+        size: bytes.len() as u64,
         width,
         height,
-    };
-    Ok((probe, bytes))
+        duration: None,
+    })
+}
+
+/// Reads a video file, which may be too large to have all of it in memory.
+fn probe_video(file: &Path) -> Result<Probe> {
+    // First, as it fails at once for one that is still being written.
+    let info = pixelpouch_video::info(file)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(file)?)?;
+    Ok(Probe {
+        hash: hasher.finalize().to_hex().to_string(),
+        size: hasher.count(),
+        width: info.width,
+        height: info.height,
+        duration: Some(info.duration.unwrap_or_default()),
+    })
 }
 
 /// The index entry for a file: from its sidecar, else what its name says,
@@ -225,7 +246,7 @@ fn describe(path: &str, modified: Option<i64>, probe: &Probe, sidecar: Option<&S
         captured_at: modified.map_or_else(SystemTime::now, from_millis),
         width: probe.width,
         height: probe.height,
-        file_size: probe.size as u64,
+        file_size: probe.size,
         source_app: None,
         window_title: None,
         mode: CaptureMode::Imported,
@@ -235,6 +256,7 @@ fn describe(path: &str, modified: Option<i64>, probe: &Probe, sidecar: Option<&S
             .and_then(|s| s.edited_at.as_deref())
             .and_then(sidecar::parse_time),
         category: None,
+        duration: probe.duration,
     };
     if let Some(capture) = sidecar.and_then(|s| s.capture.as_ref())
         && let Some(at) = sidecar::parse_time(&capture.at)
@@ -409,7 +431,7 @@ impl Library {
             task.step(done + i, total)?;
             let path = layout::absolute(&self.root, &file.path);
             match probe(&path) {
-                Ok((p, _)) => {
+                Ok(p) => {
                     let old = missing.get_mut(&p.hash).and_then(Vec::pop);
                     entries.push(if let Some(old) = old {
                         Entry::Renamed(old, file)
@@ -421,8 +443,8 @@ impl Library {
                 }
                 Err(e) => {
                     // Perhaps still being copied; the next rescan tries again.
-                    tracing::info!(error = %e, "could not read an image");
-                    tracing::debug!(path = file.path, "could not read an image");
+                    tracing::info!(error = %e, "could not read a file");
+                    tracing::debug!(path = file.path, "could not read a file");
                     report.unreadable.push(file.path.clone());
                 }
             }
@@ -452,10 +474,10 @@ impl Library {
     /// Reads a file again whose size or modification time is different.
     fn scan_changed(&mut self, old: &Known, file: &Found, report: &mut ScanReport) -> Result<()> {
         let probe = match probe(&layout::absolute(&self.root, &file.path)) {
-            Ok((p, _)) => p,
+            Ok(p) => p,
             Err(e) => {
-                tracing::info!(error = %e, "could not read an image");
-                tracing::debug!(path = file.path, "could not read an image");
+                tracing::info!(error = %e, "could not read a file");
+                tracing::debug!(path = file.path, "could not read a file");
                 report.unreadable.push(file.path.clone());
                 return Ok(());
             }
@@ -463,7 +485,7 @@ impl Library {
         let tx = self.conn.transaction().map_err(db_err)?;
         tx.prepare_cached(
             "UPDATE screenshots SET modified_at = ?2, file_size = ?3, content_hash = ?4, \
-             width = ?5, height = ?6 WHERE id = ?1",
+             width = ?5, height = ?6, duration_ms = ?7 WHERE id = ?1",
         )
         .map_err(db_err)?
         .execute(params![
@@ -472,7 +494,8 @@ impl Library {
             i64::try_from(probe.size).unwrap_or(i64::MAX),
             probe.hash,
             probe.width,
-            probe.height
+            probe.height,
+            probe.duration.map(duration_millis)
         ])
         .map_err(db_err)?;
         if probe.hash != old.hash {
@@ -572,10 +595,10 @@ impl Library {
         for (i, file) in walk.files.into_iter().enumerate() {
             task.step(i, total)?;
             match probe(&layout::absolute(&self.root, &file.path)) {
-                Ok((p, _)) => found.push((file, p)),
+                Ok(p) => found.push((file, p)),
                 Err(e) => {
-                    tracing::warn!(error = %e, "could not read an image");
-                    tracing::debug!(path = file.path, "could not read an image");
+                    tracing::warn!(error = %e, "could not read a file");
+                    tracing::debug!(path = file.path, "could not read a file");
                     report.unreadable.push(file.path);
                 }
             }
@@ -620,7 +643,7 @@ impl Library {
             .count())
     }
 
-    /// Copies the images in `from`, and in the folders in it, into the
+    /// Copies the images and videos in `from`, and in the folders in it, into the
     /// library, leaving the originals alone. Those the library has already
     /// are left out. Details in a sidecar next to an image come along.
     pub fn import(&mut self, from: &Path, task: &Task<'_>) -> Result<ImportReport> {
@@ -656,8 +679,8 @@ impl Library {
                     return Err(e.into());
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e.without_names(), "could not import an image");
-                    tracing::debug!(path = file.path, "could not import an image");
+                    tracing::warn!(error = %e.without_names(), "could not import a file");
+                    tracing::debug!(path = file.path, "could not import a file");
                     report.failed.push(file.path.clone());
                 }
             }
@@ -668,7 +691,7 @@ impl Library {
     /// Imports one file; `None` if the library has it already.
     fn import_one(&mut self, from: &Path, file: &Found) -> Result<Option<i64>> {
         let source = layout::absolute(from, &file.path);
-        let (probe, bytes) = probe(&source)?;
+        let probe = probe(&source)?;
         let known: bool = self
             .conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM screenshots WHERE content_hash = ?1)")
@@ -683,13 +706,16 @@ impl Library {
         let name = file.path.rsplit('/').next().unwrap_or_default();
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, "png"));
         let folder = layout::month_folder(record.captured_at);
-        record.path = self.write_free_name(&bytes, |n| {
-            if n == 1 {
-                format!("{folder}/{name}")
-            } else {
-                format!("{folder}/{stem}-{n}.{ext}")
-            }
-        })?;
+        record.path = self.write_free_name(
+            |path| layout::copy_new(path, &source),
+            |n| {
+                if n == 1 {
+                    format!("{folder}/{name}")
+                } else {
+                    format!("{folder}/{stem}-{n}.{ext}")
+                }
+            },
+        )?;
         let target = self.file_path(&record);
         if let Some(modified) = file.modified {
             keep_time(&target, from_millis(modified));
@@ -699,7 +725,7 @@ impl Library {
         }
         let tx = self.conn.transaction().map_err(db_err)?;
         let id = Self::insert_with(&tx, &record, modified_at(&target), OnConflict::Replace)?
-            .ok_or_else(|| Error::Database("the image was not indexed".into()))?;
+            .ok_or_else(|| Error::Database("the file was not indexed".into()))?;
         restore_texts(&tx, &self.root, id, &record.path)?;
         labels::restore_some(&tx, &self.root, &[id])?;
         tx.commit().map_err(db_err)?;

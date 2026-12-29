@@ -71,7 +71,7 @@ impl std::fmt::Debug for Recent {
 }
 
 impl Recent {
-    /// Reads the newest screenshots again if the library changed since.
+    /// Reads the newest screenshots, without videos, again if the library changed since.
     fn read(&mut self, library: &Library, revision: u64) {
         if self.read_at == Some(revision) {
             return;
@@ -80,6 +80,7 @@ impl Recent {
         let query = PageQuery {
             after: None,
             limit: COUNT,
+            images_only: true,
         };
         match library.page(&query) {
             Ok(page) => {
@@ -351,6 +352,7 @@ mod tests {
             favourite: false,
             edited_at: None,
             category: None,
+            duration: None,
         }
     }
 

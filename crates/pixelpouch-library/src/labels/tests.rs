@@ -21,6 +21,7 @@ fn record(name: &str, secs: u64, app: Option<&str>) -> Record {
         favourite: false,
         edited_at: None,
         category: None,
+        duration: None,
     }
 }
 

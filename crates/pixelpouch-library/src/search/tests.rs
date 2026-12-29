@@ -19,6 +19,7 @@ fn record(name: &str, day: u64, app: Option<&str>, title: Option<&str>) -> Recor
         favourite: false,
         edited_at: None,
         category: None,
+        duration: None,
     }
 }
 

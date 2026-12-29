@@ -97,6 +97,7 @@ fn main() -> pixelpouch_library::Result<()> {
                 favourite: i % 13 == 0,
                 edited_at: (i % 5 == 0).then(|| captured_at + Duration::from_secs(i % 100_000)),
                 category: None,
+                duration: None,
             }
         })
         .collect();
@@ -107,6 +108,7 @@ fn main() -> pixelpouch_library::Result<()> {
     let mut query = PageQuery {
         after: None,
         limit: 100,
+        images_only: false,
     };
     let mut worst = Duration::ZERO;
     let mut pages = 0;

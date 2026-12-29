@@ -220,6 +220,11 @@ const MIGRATIONS: &[&str] = &[
                coalesce(x.annotations || ' | ' || x.note, x.annotations, x.note), x.ocr
         FROM screenshots s LEFT JOIN screenshot_texts x ON x.screenshot_id = s.id;
     ",
+    // 8: videos (#149), which are in the same table. `duration_ms` is how long
+    // one is, or 0 if its file doesn't say; NULL for a screenshot.
+    "
+    ALTER TABLE screenshots ADD COLUMN duration_ms INTEGER;
+    ",
 ];
 
 /// The schema version this build creates and understands.

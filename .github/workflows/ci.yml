@@ -41,7 +41,7 @@ jobs:
             libgtk-3-dev \
             libxcb1-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev \
             libgbm-dev libegl1-mesa-dev libdrm-dev \
-            tesseract-ocr
+            tesseract-ocr ffmpeg
 
       # The toolchain (version + rustfmt/clippy) comes from rust-toolchain.toml.
       - name: Install Rust toolchain
@@ -62,6 +62,8 @@ jobs:
         env:
           # Every runner has a text recognition engine; fail if it isn't found.
           PIXELPOUCH_TEST_OCR: 1
+          # The same for decoding videos.
+          PIXELPOUCH_TEST_VIDEO: 1
         run: cargo test --workspace --locked
 
       - name: Release build

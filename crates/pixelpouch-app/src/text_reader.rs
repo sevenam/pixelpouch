@@ -238,7 +238,8 @@ fn read(library: &mut Library, engine: &dyn OcrEngine, id: i64) -> Result<()> {
         Err(Error::ScreenshotNotFound(_)) => return Ok(()),
         other => other?,
     };
-    if library.recognized_text(id)?.is_some() {
+    // The text in videos isn't read.
+    if screenshot.is_video() || library.recognized_text(id)?.is_some() {
         return Ok(());
     }
     let image = thumbs::read_image(&library.file_path(&screenshot))?;
