@@ -3117,7 +3117,6 @@ impl PixelPouchApp {
         let mut command = None;
         match asked {
             None => {}
-            Some(Asked::Close) => self.section = Section::Library,
             Some(Asked::Share(share)) => {
                 let start = Instant::now();
                 if let Some(item) = self.edited_item() {

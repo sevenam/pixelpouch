@@ -175,7 +175,7 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | `Ctrl+S` | Save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
 | `Ctrl+A`, `Esc` while cropping | Show the whole screenshot again; leave it as it was |
-| `Esc` | Cancel the drag, put the tool away, or deselect; with nothing left of these, go back to the library |
+| `Esc` | Cancel the drag, put the tool away, or deselect |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
 | Double-click on an empty area | Go between actual size and fitting the window |
 | `Space`+drag, or drag with the middle button | Pan |
