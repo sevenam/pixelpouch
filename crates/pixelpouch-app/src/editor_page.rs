@@ -271,8 +271,6 @@ impl Open {
 /// What the editor leaves to the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asked {
-    /// Go back to the library.
-    Close,
     /// Copy the screenshot as it is now, or save a copy.
     Share(Share),
     /// Copy this text, which stands for so many annotations.
@@ -605,17 +603,13 @@ impl EditorPage {
             // Left for the menu that it closes, if there is one.
             let escape = !self.keys_elsewhere
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            match &self.state {
-                State::Open(open) => {
-                    let editor = &open.editor;
-                    let movable = editor.has_selection() || editor.cropping().is_some();
-                    keyboard(ui, movable, &mut actions);
-                    if escape {
-                        actions.push(Action::Cancel);
-                    }
+            if let State::Open(open) = &self.state {
+                let editor = &open.editor;
+                let movable = editor.has_selection() || editor.cropping().is_some();
+                keyboard(ui, movable, &mut actions);
+                if escape {
+                    actions.push(Action::Cancel);
                 }
-                _ if escape => actions.push(Action::Ask(Asked::Close)),
-                _ => {}
             }
         }
         if actions.contains(&Action::ToggleDetails) {
@@ -787,9 +781,7 @@ impl EditorPage {
                 Action::Uncrop => editor.uncrop(),
                 Action::Nudge(x, y) => editor.nudge(*x, *y),
                 Action::Cancel => {
-                    if !editor.cancel() {
-                        asked = Some(Asked::Close);
-                    }
+                    editor.cancel();
                 }
                 Action::Restyle(change) => editor.restyle(*change),
             }
