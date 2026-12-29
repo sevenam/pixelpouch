@@ -78,6 +78,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["std"] }
 thread-priority = "3"

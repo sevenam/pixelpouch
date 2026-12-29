@@ -31,10 +31,15 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
     "Win32_System_Power",
+    "Win32_System_Variant",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -44,11 +49,19 @@ objc2.workspace = true
 objc2-av-foundation = { workspace = true, features = [
     "AVAssetWriter",
     "AVAssetWriterInput",
+    "AVCaptureAudioDataOutput",
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
     "AVMediaFormat",
     "AVVideoSettings",
+    "block2",
+    "dispatch2",
     "objc2-core-media",
     "objc2-core-video",
 ] }
+objc2-core-audio-types = { workspace = true, features = ["CoreAudioBaseTypes"] }
 objc2-core-foundation = { workspace = true, features = [
     "CFCGTypes",
     "CFString",
@@ -59,8 +72,13 @@ objc2-core-graphics = { workspace = true, features = [
     "CGDisplayStream",
 ] }
 objc2-core-media = { workspace = true, features = [
+    "CMBase",
+    "CMBlockBuffer",
+    "CMFormatDescription",
     "CMSampleBuffer",
+    "CMSync",
     "CMTime",
+    "objc2-core-audio-types",
     "objc2-core-video",
 ] }
 objc2-core-video = { workspace = true, features = [

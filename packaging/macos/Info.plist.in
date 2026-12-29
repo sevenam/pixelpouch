@@ -28,5 +28,7 @@
   <string>@MACOSX_DEPLOYMENT_TARGET@</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>For the sound of your screen recordings, if you turn on the microphone for them.</string>
 </dict>
 </plist>

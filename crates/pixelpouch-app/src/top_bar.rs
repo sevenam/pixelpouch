@@ -7,7 +7,7 @@ use semver::Version;
 
 use crate::app::{CaptureKind, Section};
 use crate::icons::{self, Icon, icon};
-use crate::{library_actions, logo, updates};
+use crate::{library_actions, logo, settings_ui, updates};
 
 /// What the menu beside **Capture** has.
 fn menu_name() -> &'static str {
@@ -60,12 +60,12 @@ impl Room {
     }
 }
 
-/// Shows the bar, which switches `section` and changes `delay`. Returns the
+/// Shows the bar, which switches `section` and changes `options`. Returns the
 /// capture that was asked for.
 pub fn show(
     ui: &mut egui::Ui,
     section: &mut Section,
-    delay: &mut u32,
+    options: &mut CaptureOptions,
     status: &Status<'_>,
 ) -> Option<CaptureKind> {
     let mut asked = None;
@@ -76,7 +76,7 @@ pub fn show(
     ui.spacing_mut().interact_size.y = 32.0;
     ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
     ui.horizontal(|ui| {
-        let room = room(ui, *delay, status);
+        let room = room(ui, options.delay, status);
         if room.logo {
             logo::small(ui);
             ui.separator();
@@ -85,8 +85,8 @@ pub fn show(
             section_button(ui, section, choice, room, status);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let name = capture_name(*delay, room);
-            asked = capture_buttons(ui, &name, delay, status.recording, &menu_style);
+            let name = capture_name(options.delay, room);
+            asked = capture_buttons(ui, &name, options, status.recording, &menu_style);
             if let Some(version) = status.new_version {
                 version_link(ui, version);
             }
@@ -148,19 +148,23 @@ fn capture_name(delay: u32, room: Room) -> String {
 fn capture_buttons(
     ui: &mut egui::Ui,
     name: &str,
-    delay: &mut u32,
+    options: &mut CaptureOptions,
     recording: bool,
     menu_style: &egui::Style,
 ) -> Option<CaptureKind> {
     let mut asked = None;
     let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, ARROW_GAP);
     let padding = std::mem::replace(&mut ui.spacing_mut().button_padding.x, ARROW_PADDING);
-    let (arrow, _) =
-        egui::containers::menu::MenuButton::new(icon(Icon::ChevronDown)).ui(ui, |ui| {
+    // The switches in it can be changed one after another.
+    let stays = egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (arrow, _) = egui::containers::menu::MenuButton::new(icon(Icon::ChevronDown))
+        .config(stays)
+        .ui(ui, |ui| {
             let mut style = menu_style.clone();
             egui::containers::menu::menu_style(&mut style);
             ui.set_style(style);
-            asked = capture_menu(ui, delay, recording);
+            asked = capture_menu(ui, options, recording);
         });
     icons::name(&arrow, menu_name());
     arrow.on_hover_text(menu_name());
@@ -183,7 +187,11 @@ fn capture_buttons(
     asked
 }
 
-fn capture_menu(ui: &mut egui::Ui, delay: &mut u32, recording: bool) -> Option<CaptureKind> {
+fn capture_menu(
+    ui: &mut egui::Ui,
+    options: &mut CaptureOptions,
+    recording: bool,
+) -> Option<CaptureKind> {
     let mut asked = None;
     for (image, label, kind) in [
         (Icon::AppWindow, "Capture window", CaptureKind::Window),
@@ -204,7 +212,7 @@ fn capture_menu(ui: &mut egui::Ui, delay: &mut u32, recording: bool) -> Option<C
     }
     if pixelpouch_record::is_supported() {
         ui.separator();
-        asked = asked.or(recording_entries(ui, recording));
+        asked = asked.or(recording_entries(ui, options, recording));
     }
     ui.separator();
     ui.horizontal(|ui| {
@@ -213,14 +221,24 @@ fn capture_menu(ui: &mut egui::Ui, delay: &mut u32, recording: bool) -> Option<C
             .on_hover_text("To open a menu, for example.");
     });
     for seconds in CaptureOptions::DELAYS {
-        ui.radio_value(delay, seconds, CaptureOptions::delay_label(seconds));
+        let label = CaptureOptions::delay_label(seconds);
+        if ui.radio_value(&mut options.delay, seconds, label).clicked() {
+            ui.close();
+        }
+    }
+    if asked.is_some() {
+        ui.close();
     }
     asked
 }
 
 /// What starts a recording or stops the one there is, for which it is asked
 /// once more.
-fn recording_entries(ui: &mut egui::Ui, recording: bool) -> Option<CaptureKind> {
+fn recording_entries(
+    ui: &mut egui::Ui,
+    options: &mut CaptureOptions,
+    recording: bool,
+) -> Option<CaptureKind> {
     if recording {
         return library_actions::entry(ui, Icon::CircleStop, "Stop recording", "")
             .then_some(CaptureKind::RecordRegion);
@@ -235,6 +253,7 @@ fn recording_entries(ui: &mut egui::Ui, recording: bool) -> Option<CaptureKind> 
             asked = Some(kind);
         }
     }
+    settings_ui::recorded_sound(ui, options);
     asked
 }
 
@@ -319,8 +338,12 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| {
             egui::Panel::top("nav").show(ui, |ui| {
-                let (mut section, mut delay) = (Section::Editor, delay);
-                assert_eq!(show(ui, &mut section, &mut delay, status), None);
+                let mut section = Section::Editor;
+                let mut options = CaptureOptions {
+                    delay,
+                    ..CaptureOptions::default()
+                };
+                assert_eq!(show(ui, &mut section, &mut options, status), None);
             });
         });
         output.textures_delta.clear();

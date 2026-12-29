@@ -390,6 +390,19 @@ fn captures(ui: &mut egui::Ui, settings: &mut Settings) {
         &mut capture.flash,
         "Flash the captured area when a screenshot is taken",
     );
+    if pixelpouch_record::is_supported() {
+        ui.add_space(4.0);
+        ui.label("Record with:");
+        ui.indent("recorded_sound", |ui| recorded_sound(ui, capture));
+    }
+}
+
+/// Lets the user choose which sound recordings have.
+pub fn recorded_sound(ui: &mut egui::Ui, capture: &mut CaptureOptions) {
+    ui.checkbox(&mut capture.record_sound, "Computer sound")
+        .on_hover_text("Recordings have what the computer plays.");
+    ui.checkbox(&mut capture.record_microphone, "Microphone")
+        .on_hover_text("Recordings have what the microphone hears.");
 }
 
 fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {

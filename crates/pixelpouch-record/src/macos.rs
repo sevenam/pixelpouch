@@ -6,10 +6,12 @@ use objc2_foundation::{NSActivityOptions, NSError, NSProcessInfo, NSString};
 use pixelpouch_capture::CaptureBackend as _;
 
 use crate::parts::layout;
+use crate::sound::{Sound, Sounds};
 use crate::{Error, Options, Recording, Result, Signals, run};
 use streams::Streams;
 use writer::Writer;
 
+pub mod sound;
 mod streams;
 mod writer;
 
@@ -63,8 +65,13 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
         if layout.parts.is_empty() {
             return Err(Error::RegionOutsideDesktop);
         }
-        let writer = Writer::new(&options.path, layout.video)?;
+        let writer = Writer::new(
+            &options.path,
+            layout.video,
+            options.sounds != Sounds::default(),
+        )?;
         let streams = Streams::new(&layout, options.cursor, options.leave_out.as_deref())?;
-        run::record(streams, writer, layout.video, options.path, signals)
+        let sound = Sound::start(options.sounds)?;
+        run::record(streams, sound, writer, layout.video, options.path, signals)
     })
 }

@@ -17,7 +17,7 @@ use pixelpouch_library::{
     PageQuery, RebuildReport, SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer,
     layout, move_to_trash,
 };
-use pixelpouch_record::{Shared, Target};
+use pixelpouch_record::{Shared, Sounds, Target};
 
 use crate::countdown::Countdown;
 use crate::editor_details;
@@ -2352,6 +2352,10 @@ impl PixelPouchApp {
         self.recording = Some(Recording::new(
             target,
             self.capture_options.include_cursor,
+            Sounds {
+                computer: self.settings.capture.record_sound,
+                microphone: self.settings.capture.record_microphone,
+            },
             video,
             self.tray.as_ref().is_some_and(Tray::is_shown),
         ));
@@ -2629,8 +2633,8 @@ impl PixelPouchApp {
             },
             recording: self.recording.is_some(),
         };
-        let delay = &mut self.settings.capture.delay;
-        if let Some(kind) = top_bar::show(ui, &mut self.section, delay, &status) {
+        let options = &mut self.settings.capture;
+        if let Some(kind) = top_bar::show(ui, &mut self.section, options, &status) {
             self.start_capture(ui.ctx(), kind, true);
         }
     }

@@ -168,7 +168,7 @@ impl Drop for Streams {
 }
 
 /// Lets `start` begin something, and waits until it is done.
-fn wait(what: &str, start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+pub fn wait(what: &str, start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let done = RcBlock::new(move |error: *mut NSError| {
         // SAFETY: null, or valid for as long as this runs.
@@ -184,7 +184,7 @@ fn wait(what: &str, start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>))
 }
 
 /// The monitors and windows there are.
-fn content() -> Result<Retained<SCShareableContent>> {
+pub fn content() -> Result<Retained<SCShareableContent>> {
     /// To the thread that asked.
     struct Sent(Retained<SCShareableContent>);
     // SAFETY: it never changes, and the thread it comes from is done with it.

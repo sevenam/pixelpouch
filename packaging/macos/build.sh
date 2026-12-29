@@ -39,11 +39,14 @@ plutil -lint "$app/Contents/Info.plist"
 cp "$ROOT/assets/icon/icon.icns" "$app/Contents/Resources/icon.icns"
 cp "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-LICENSES.txt" "$app/Contents/Resources/"
 
+# Signs $1; further arguments are for codesign.
 sign() {
+  local what=$1
+  shift
   if [[ -n ${MACOS_SIGN_IDENTITY:-} ]]; then
-    codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$1"
+    codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$@" "$what"
   else
-    codesign --force --sign - "$1"
+    codesign --force --sign - "$@" "$what"
   fi
 }
 
@@ -63,7 +66,7 @@ notarise() {
 
 # What is inside comes first.
 sign "$app/Contents/MacOS/$CLI_BIN"
-sign "$app"
+sign "$app" --entitlements "$ROOT/packaging/macos/app.entitlements"
 codesign --verify --strict --verbose=2 "$app"
 
 if [[ -n ${NOTARY_KEY:-} ]]; then

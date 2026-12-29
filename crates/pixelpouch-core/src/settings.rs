@@ -186,6 +186,10 @@ pub struct CaptureOptions {
     pub flash: bool,
     /// Seconds to wait before a capture, for getting the screen ready.
     pub delay: u32,
+    /// Have what the computer plays in recordings.
+    pub record_sound: bool,
+    /// Have the microphone in recordings.
+    pub record_microphone: bool,
 }
 
 impl CaptureOptions {
@@ -212,6 +216,8 @@ impl Default for CaptureOptions {
             confirm_on_release: true,
             flash: true,
             delay: 0,
+            record_sound: false,
+            record_microphone: false,
         }
     }
 }
@@ -676,6 +682,8 @@ mod tests {
                 confirm_on_release: false,
                 flash: false,
                 delay: 5,
+                record_sound: true,
+                record_microphone: true,
             },
             library: LibraryView {
                 thumbnail_size: 240,
