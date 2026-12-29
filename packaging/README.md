@@ -1,6 +1,6 @@
 # Packaging and releases
 
-[`release.yml`](../.github/workflows/release.yml) builds the installers. When a version tag is pushed it also publishes them as a [GitHub release](https://github.com/sevenam/pixelpouch/releases), with checksums and notes made from the merged pull requests. For pull requests that change the packaging, and when started by hand under **Actions**, it only keeps them with the run.
+[`release.yml`](../.github/workflows/release.yml) builds the installers. For a version tag it also publishes them as a [GitHub release](https://github.com/sevenam/pixelpouch/releases), with checksums and notes made from the merged pull requests. For pull requests that change the packaging, and when started by hand on a branch under **Actions**, it only keeps them with the run.
 
 | System | Files | |
 | --- | --- | --- |
@@ -10,16 +10,27 @@
 
 ## Making a release
 
-1. Set `version` under `[workspace.package]` in `Cargo.toml`, run `cargo update --workspace`, and merge that. A version like `1.2.0-rc.1` makes a pre-release, which the app doesn't offer as an update.
-2. Tag the merge commit and push the tag. It has to be the version with a `v` in front.
+Set `version` under `[workspace.package]` in `Cargo.toml`, run `cargo update --workspace`, and merge that into `main`. **Merging it publishes the release**, there is nothing else to do: [`tag.yml`](../.github/workflows/tag.yml) tags the merge commit with the version and a `v` in front, and starts `release.yml` on that tag. Other changes to `Cargo.toml` do nothing, as the tag for their version exists already.
 
-   ```sh
-   git switch main && git pull
-   git tag v1.2.0
-   git push origin v1.2.0
-   ```
+A version like `1.2.0-rc.1` makes a pre-release, which the app doesn't offer as an update.
 
-The release appears once every installer was built and has been installed, started and removed on a CI machine. If something fails there is no release: fix it, delete the tag (`git push --delete origin v1.2.0; git tag -d v1.2.0`) and tag again.
+The release appears once every installer was built and has been installed, started and removed on a CI machine.
+
+### If it fails
+
+There is no release then, but usually there is a tag already. Look under **Actions** for the run that failed, of **Tag** or **Release**:
+
+- If it was a passing problem, such as a download that failed or no Mac being free, choose **Re-run failed jobs** there.
+- If something has to be fixed, raise the version again (`1.2.0` to `1.2.1`) in the pull request with the fix. Merging that makes the release, and the version that failed is skipped. Its tag can stay: tags are never moved, and the app only looks at releases.
+
+### Tagging by hand
+
+Pushing a tag still works, for example to release a commit that isn't the latest on `main`. It has to be the version in that commit's `Cargo.toml` with a `v` in front:
+
+```sh
+git tag v1.2.0 <commit>
+git push origin v1.2.0
+```
 
 ## Signing
 

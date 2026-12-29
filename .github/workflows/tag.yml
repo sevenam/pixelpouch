@@ -1,0 +1,60 @@
+# Makes a release when a new version is merged: tags the commit and starts
+# release.yml on the tag. packaging/README.md has the steps.
+name: Tag
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+permissions: {}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    name: Tag a new version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      created: ${{ steps.tag.outputs.created }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create the tag, unless it exists
+        id: tag
+        run: |
+          source packaging/common.sh
+          tag=v${VERSION:?}
+          existing=$(git ls-remote origin "refs/tags/$tag")
+          if [[ -n $existing ]]; then
+            echo "$tag exists already, so this is no new version."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          echo "created=$tag" >>"$GITHUB_OUTPUT"
+          echo "Tagged as $tag." >>"$GITHUB_STEP_SUMMARY"
+
+  # A tag made with the token of a workflow starts no other workflows, but
+  # starting one by name works. This is a job of its own so that it can be run
+  # again when it fails: by then the tag exists.
+  release:
+    name: Start the release
+    needs: tag
+    if: needs.tag.outputs.created != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start release.yml on the tag
+        run: gh workflow run release.yml --ref "$TAG"
+        env:
+          TAG: ${{ needs.tag.outputs.created }}

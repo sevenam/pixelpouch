@@ -261,7 +261,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Releases
 
-Pushing a version tag builds the installers and publishes them; see [packaging/README.md](packaging/README.md).
+Merging a new version in `Cargo.toml` tags it, builds the installers and publishes them; see [packaging/README.md](packaging/README.md).
 
 ## Conventions
 
