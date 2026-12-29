@@ -34,6 +34,7 @@ mod share;
 mod text_reader;
 mod theme;
 mod thumbnails;
+mod top_bar;
 mod tray;
 mod updates;
 mod window_order;

@@ -10,7 +10,7 @@ static SMALL: &[u8] = include_bytes!("../../../assets/logo-small.png");
 /// The sizes in points, half those of the images so they are sharp on
 /// high-density screens.
 const FULL_SIZE: egui::Vec2 = egui::vec2(300.0, 120.0);
-const SMALL_SIZE: egui::Vec2 = egui::vec2(124.0, 28.0);
+pub const SMALL_SIZE: egui::Vec2 = egui::vec2(124.0, 28.0);
 
 /// Shows the logo on its background.
 pub fn full(ui: &mut egui::Ui) {

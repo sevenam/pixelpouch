@@ -33,7 +33,6 @@ use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
 use crate::library_upkeep::{Activity, News, Upkeep};
-use crate::logo;
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::screen_access::{self, ScreenAccess};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
@@ -41,6 +40,7 @@ use crate::share::{self, Done, Item, Share};
 use crate::text_reader::{self, TextReader};
 use crate::theme;
 use crate::thumbnails::{self, Thumbnails};
+use crate::top_bar;
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
 use crate::window_order::MainWindowHandle;
@@ -834,9 +834,9 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 3] = [Self::Editor, Self::Library, Self::Settings];
+    pub const ALL: [Self; 3] = [Self::Editor, Self::Library, Self::Settings];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Editor => "Editor",
             Self::Library => "Library",
@@ -844,7 +844,7 @@ impl Section {
         }
     }
 
-    fn icon(self) -> Icon {
+    pub fn icon(self) -> Icon {
         match self {
             Self::Editor => Icon::Pencil,
             Self::Library => Icon::Images,
@@ -886,6 +886,9 @@ pub struct PixelPouchApp {
     opened: Instant,
     /// When the capture was taken that opens in the editor once it is saved.
     awaited: Option<SystemTime>,
+    /// The section the last capture was started from, until it is known
+    /// whether it was saved.
+    captured_from: Option<Section>,
     last_capture: Option<LastCapture>,
     capture_error: Option<String>,
     /// Whether macOS lets PixelPouch capture the screen.
@@ -1078,6 +1081,7 @@ impl PixelPouchApp {
             tool: Tool::default(),
             opened: Instant::now(),
             awaited: None,
+            captured_from: None,
             last_capture: None,
             capture_error: None,
             screen_access,
@@ -1552,8 +1556,7 @@ impl PixelPouchApp {
             }
             Request::Show => {
                 self.stop_waiting(ctx);
-                // What went wrong with a capture is shown in the library.
-                if !self.window.visible && self.capture_error.is_none() {
+                if !self.window.visible {
                     self.section = self.library.main_section();
                 }
                 self.show_main_window(ctx);
@@ -2149,6 +2152,7 @@ impl PixelPouchApp {
             }
             // Of several captures in a row, the newest ends up open.
             self.awaited = options.open_editor.then_some(self.captured_at);
+            self.captured_from = Some(self.section);
             self.section = if options.open_editor {
                 Section::Editor
             } else {
@@ -2258,6 +2262,9 @@ impl PixelPouchApp {
             .awaited
             .take_if(|at| *at == capture.captured_at)
             .is_some();
+        // Another capture may have been taken since.
+        let newest = capture.captured_at == self.captured_at;
+        let from = self.captured_from.take_if(|_| newest);
         let failed = if let Err(e) = &saved {
             if self.unsaved.len() < MAX_UNSAVED {
                 self.unsaved.push(capture.clone());
@@ -2265,9 +2272,16 @@ impl PixelPouchApp {
             self.capture_error = Some(format!(
                 "The capture could not be saved to the library: {e}"
             ));
-            if awaited && self.section == Section::Editor {
-                // Only the library shows what went wrong.
-                self.section = Section::Library;
+            // Back to where it was started, unless the user went elsewhere.
+            let opened = if awaited {
+                Section::Editor
+            } else {
+                Section::Library
+            };
+            if let Some(from) = from
+                && self.section == opened
+            {
+                self.section = from;
             }
             true
         } else {
@@ -2331,52 +2345,48 @@ impl PixelPouchApp {
         }
     }
 
-    /// The bar along the top that switches between sections.
-    fn nav_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        // The row starts as tall as its buttons, so the logo is centred too.
-        ui.spacing_mut().interact_size.y = 32.0;
-        ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-        ui.horizontal(|ui| {
-            logo::small(ui);
-            ui.separator();
-            let problems = self.hotkeys.has_problems();
-            for section in Section::ALL {
-                let flagged = problems && section == Section::Settings;
-                let mut icon = icon(section.icon()).size(18.0);
-                let mut label = egui::RichText::new(section.label()).size(15.0);
-                if flagged {
-                    let color = ui.visuals().warn_fg_color;
-                    icon = icon.color(color);
-                    label = egui::RichText::new(format!("{} (!)", section.label()))
-                        .size(15.0)
-                        .color(color);
-                }
-                let response = ui.selectable_value(&mut self.section, section, (icon, label));
-                if flagged {
-                    response.on_hover_text("Some hotkeys are not working");
-                }
-            }
-            if let updates::Status::Available(version) = self.updates.status() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.hyperlink_to(
-                        format!("Version {version} is available"),
-                        updates::release_page(version),
-                    )
-                    .on_hover_text("Opens the download page.");
-                });
-            }
-        });
-        ui.add_space(4.0);
+    /// The bar along the top.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let status = top_bar::Status {
+            hotkey_problems: self.hotkeys.has_problems(),
+            new_version: match self.updates.status() {
+                updates::Status::Available(version) => Some(version),
+                _ => None,
+            },
+        };
+        let delay = &mut self.settings.capture.delay;
+        if let Some(kind) = top_bar::show(ui, &mut self.section, delay, &status) {
+            self.start_capture(ui.ctx(), kind, true);
+        }
     }
 
-    /// What went wrong with a capture, and what isn't saved yet.
-    fn unsaved_ui(&mut self, ui: &mut egui::Ui) {
+    /// What keeps captures from being taken, what went wrong with one, and
+    /// what isn't saved yet, above every section.
+    fn capture_messages(&mut self, ui: &mut egui::Ui) {
+        if !self.screen_access.allowed {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "PixelPouch can't take screenshots until you allow it to record the screen.",
+                );
+                if ui.button("Allow…").clicked() {
+                    self.screen_access.check(&self.sender);
+                }
+            });
+        }
+        let mut dismissed = false;
         if let Some(err) = &self.capture_error {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("Capture failed: {err}"),
-            );
+            ui.horizontal(|ui| {
+                let dismiss = ui.button(icon(Icon::X)).on_hover_text("Dismiss");
+                icons::name(&dismiss, "Dismiss");
+                dismissed = dismiss.clicked();
+                let text = egui::RichText::new(format!("Capture failed: {err}"))
+                    .color(ui.visuals().error_fg_color);
+                ui.add(egui::Label::new(text).wrap());
+            });
+        }
+        if dismissed {
+            self.capture_error = None;
         }
         if !self.unsaved.is_empty() && self.library.reader.is_some() {
             ui.horizontal(|ui| {
@@ -2394,7 +2404,6 @@ impl PixelPouchApp {
     fn library_ui(&mut self, ui: &mut egui::Ui) {
         self.library.update_search(ui.ctx());
         self.library_header(ui);
-        self.unsaved_ui(ui);
         if self.library.reader.is_none() {
             self.no_library_ui(ui);
             return;
@@ -2476,35 +2485,14 @@ impl PixelPouchApp {
         self.delete_dialog(ctx);
     }
 
-    /// The folder, the capture buttons and the last capture, above the grid.
+    /// The folder, what is in it and the last capture, above the grid.
     fn library_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Library folder:");
             ui.monospace(self.settings.library_dir.display().to_string());
         });
         ui.horizontal(|ui| {
-            if ui
-                .button((icon(Icon::SquareDashed), "Capture region"))
-                .clicked()
-            {
-                self.start_capture(ui.ctx(), CaptureKind::Region, true);
-            }
-            if ui
-                .button((icon(Icon::AppWindow), "Capture window"))
-                .clicked()
-            {
-                self.start_capture(ui.ctx(), CaptureKind::Window, true);
-            }
-            if ui
-                .button((icon(Icon::Monitor), "Capture full screen"))
-                .clicked()
-            {
-                self.start_capture(ui.ctx(), CaptureKind::FullScreen, true);
-            }
-            ui.label(icon(Icon::Timer));
-            settings_ui::delay(ui, "delay", &mut self.settings.capture.delay);
             if let Some(count) = self.library.count {
-                ui.separator();
                 ui.label(format!(
                     "{} in the library.",
                     screenshots(usize::try_from(count).unwrap_or(usize::MAX))
@@ -2520,17 +2508,6 @@ impl PixelPouchApp {
                 settings_ui::text_progress(ui, progress);
             }
         });
-        if !self.screen_access.allowed {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "PixelPouch can't take screenshots until you allow it to record the screen.",
-                );
-                if ui.button("Allow…").clicked() {
-                    self.screen_access.check(&self.sender);
-                }
-            });
-        }
         if let Some(activity) = self.library.activity()
             && settings_ui::library_progress(ui, activity)
         {
@@ -3248,10 +3225,11 @@ impl eframe::App for PixelPouchApp {
 
         egui::Panel::top("nav")
             .resizable(false)
-            .show(ui, |ui| self.nav_bar(ui));
+            .show(ui, |ui| self.top_bar(ui));
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
+            self.capture_messages(ui);
             match self.section {
                 Section::Library => self.library_ui(ui),
                 Section::Editor => self.editor_ui(ui, frame),
@@ -3354,6 +3332,7 @@ mod tests {
             tool: Tool::default(),
             opened: Instant::now(),
             awaited: None,
+            captured_from: None,
             last_capture: None,
             capture_error: None,
             screen_access: ScreenAccess::new(&sender),
@@ -3687,9 +3666,17 @@ mod tests {
         app.library.writer = None;
         capture(&mut app, &ctx, 1);
         assert_eq!(opened(&app), first);
-        assert_eq!(app.section, Section::Library);
+        assert_eq!(app.section, Section::Editor);
         assert!(app.awaited.is_none());
         assert!(app.capture_error.is_some());
         assert_eq!(app.unsaved.len(), 1);
+
+        // Whether or not it would have opened in the editor.
+        for open_editor in [true, false] {
+            app.settings.capture.open_editor = open_editor;
+            app.section = Section::Settings;
+            capture(&mut app, &ctx, 2);
+            assert_eq!(app.section, Section::Settings);
+        }
     }
 }
