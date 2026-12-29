@@ -59,7 +59,7 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     autoreleasepool(|_| {
         let _awake = Awake::new();
         let monitors = pixelpouch_capture::default_backend().monitors()?;
-        let layout = layout(&monitors, options.area);
+        let layout = layout(&monitors, crate::area(options.target)?);
         if layout.parts.is_empty() {
             return Err(Error::RegionOutsideDesktop);
         }

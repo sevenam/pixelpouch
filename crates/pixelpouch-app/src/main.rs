@@ -11,6 +11,8 @@ mod editor_note;
 mod editor_page;
 mod editor_recent;
 mod events;
+#[cfg(target_os = "linux")]
+mod frames;
 mod hotkeys;
 mod icons;
 mod image_loader;
@@ -219,7 +221,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     macos::keep_windows_apart();
 
-    let result = eframe::run_native(
+    let result = run_native(
         pixelpouch_core::APP_NAME,
         options,
         Box::new(move |cc| {
@@ -244,6 +246,19 @@ fn main() -> anyhow::Result<()> {
         Err(e) => tracing::error!("{e:#}"),
     }
     result
+}
+
+/// Runs the app in its window until it quits.
+fn run_native(
+    name: &str,
+    options: eframe::NativeOptions,
+    create: eframe::AppCreator<'_>,
+) -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if pixelpouch_capture::DisplayServer::current().is_wayland() {
+        return frames::run(name, options, create);
+    }
+    eframe::run_native(name, options, create)
 }
 
 /// The icon of the window and the taskbar.

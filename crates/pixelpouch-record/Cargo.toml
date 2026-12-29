@@ -16,6 +16,15 @@ image.workspace = true
 rayon.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, features = ["inhibit", "screencast"] }
+futures-util.workspace = true
+libloading.workspace = true
+memmap2.workspace = true
+pipewire.workspace = true
+pollster.workspace = true
+x11rb = { workspace = true, features = ["screensaver", "shm"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

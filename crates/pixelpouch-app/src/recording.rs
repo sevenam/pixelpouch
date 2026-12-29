@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Sense, Vec2, ViewportBuilder, ViewportClass, ViewportId,
-    X11WindowType, vec2,
+    X11WindowType, pos2, vec2,
 };
-use pixelpouch_capture::{CaptureBackend as _, Rect};
+use pixelpouch_capture::{CaptureBackend as _, MonitorInfo, Rect};
 use pixelpouch_library::{Library, NewVideo, Screenshot};
-use pixelpouch_record::{Options, Recorder};
+use pixelpouch_record::{Error, Options, Recorder, Target};
 
-use crate::countdown::{BACKGROUND, FRAME, HINT, corner};
+use crate::countdown::{BACKGROUND, FRAME, HINT, corner, corners};
 use crate::events::{Event, EventSender};
 use crate::library_grid::length;
 
@@ -33,13 +33,15 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// A recording, from when its area is known until it is in the library.
 #[derive(Debug)]
 pub struct Recording {
-    /// The area to record, and how.
-    area: Rect,
+    /// What to record, and how.
+    target: Target,
     cursor: bool,
     /// What the library is told; the file once there is one.
     video: NewVideo,
     stage: Stage,
-    bar: Bar,
+    /// `None` where it would be in the video and there is another way to stop:
+    /// on Wayland the desktop has one, and on X11 there is the tray.
+    bar: Option<Bar>,
     /// So that **Stop** can be reached there too.
     #[cfg(target_os = "macos")]
     _over_full_screen: crate::macos::OverFullScreenApps,
@@ -57,21 +59,22 @@ enum Stage {
 /// How a recording ended.
 #[derive(Debug)]
 pub struct Saved {
-    pub result: Result<Screenshot, String>,
+    /// `None` if the user called it off.
+    pub result: Result<Option<Screenshot>, String>,
     /// Why there is less of it than there should be.
     pub cut_short: Option<String>,
 }
 
 impl Recording {
-    /// Gets ready to record `area` of the desktop. The file and the time in
-    /// `video` are filled in when it starts.
-    pub fn new(area: Rect, cursor: bool, video: NewVideo) -> Self {
+    /// Gets ready to record. The file and the time in `video` are filled in
+    /// when it starts. `has_tray` is whether it can be stopped there.
+    pub fn new(target: Target, cursor: bool, video: NewVideo, has_tray: bool) -> Self {
         Self {
-            area,
+            target,
             cursor,
             video,
             stage: Stage::Starting(Instant::now()),
-            bar: Bar::new(),
+            bar: Bar::new(target, has_tray),
             #[cfg(target_os = "macos")]
             _over_full_screen: crate::macos::OverFullScreenApps::new(),
         }
@@ -86,18 +89,25 @@ impl Recording {
         clear: bool,
         sender: &EventSender,
     ) -> Result<bool, String> {
-        self.bar.show(ctx);
+        if let Some(bar) = &self.bar {
+            bar.show(ctx);
+        }
         match &self.stage {
             Stage::Starting(since) => {
-                let ready = self.bar.shared.is_out_of_picture.load(Ordering::Relaxed);
+                let ready = self
+                    .bar
+                    .as_ref()
+                    .is_none_or(|b| b.shared.is_out_of_picture.load(Ordering::Relaxed));
                 if clear && (ready || since.elapsed() > PATIENCE) {
                     self.start(sender)?;
                 }
                 ctx.request_repaint_after(Duration::from_millis(15));
             }
             Stage::Running(recorder) => {
-                if let Some(elapsed) = recorder.elapsed() {
-                    let shown = &mut *self.bar.shared.state();
+                if let Some(bar) = &self.bar
+                    && let Some(elapsed) = recorder.elapsed()
+                {
+                    let shown = &mut *bar.shared.state();
                     if *shown == State::Starting {
                         *shown = State::Since(
                             Instant::now()
@@ -109,21 +119,26 @@ impl Recording {
             }
             Stage::Saving(_) => {}
         }
-        let state = *self.bar.shared.state();
-        if self.bar.last != state {
-            self.bar.last = state;
+        let Some(bar) = &mut self.bar else {
+            return Ok(false);
+        };
+        let state = *bar.shared.state();
+        if bar.last != state {
+            bar.last = state;
             ctx.request_repaint_of(ViewportId::from_hash_of(TITLE));
         }
-        Ok(self.bar.shared.stop.swap(false, Ordering::Relaxed))
+        Ok(bar.shared.stop.swap(false, Ordering::Relaxed))
     }
 
     /// Whether [`Self::show`] has to be called again soon. Between its start
     /// and its end the window with the time gets by without, and the main
     /// window, which is hidden, needn't be painted all the time.
     pub fn needs_attention(&self) -> bool {
-        let shared = &self.bar.shared;
-        !matches!(self.bar.last, State::Since(_))
-            || self.bar.last != *shared.state()
+        let Some(Bar { last, shared, .. }) = &self.bar else {
+            return matches!(self.stage, Stage::Starting(_));
+        };
+        !matches!(last, State::Since(_))
+            || *last != *shared.state()
             || shared.stop.load(Ordering::Relaxed)
     }
 
@@ -132,7 +147,7 @@ impl Recording {
         self.video.file.clone_from(&path);
         self.video.captured_at = std::time::SystemTime::now();
         let options = Options {
-            area: self.area,
+            target: self.target,
             cursor: self.cursor,
             leave_out: Some(TITLE.to_owned()),
             path,
@@ -140,7 +155,7 @@ impl Recording {
         let sender = sender.clone();
         let recorder = Recorder::start(options, move || sender.send(Event::RecordingEnded))
             .map_err(|e| e.to_string())?;
-        tracing::info!(area = ?self.area, "recording");
+        tracing::info!(target = ?self.target, "recording");
         self.stage = Stage::Running(recorder);
         Ok(())
     }
@@ -151,14 +166,20 @@ impl Recording {
         if let Stage::Running(recorder) = &self.stage {
             recorder.stop();
         }
-        *self.bar.shared.state() = State::Saving;
+        self.show_saving();
         matches!(self.stage, Stage::Starting(_))
+    }
+
+    fn show_saving(&self) {
+        if let Some(bar) = &self.bar {
+            *bar.shared.state() = State::Saving;
+        }
     }
 
     /// Puts it into the library at `root`, after [`Event::RecordingEnded`]. An
     /// [`Event::RecordingSaved`] follows.
     pub fn save(&mut self, root: &Path, sender: &EventSender) {
-        *self.bar.shared.state() = State::Saving;
+        self.show_saving();
         let stage = std::mem::replace(&mut self.stage, Stage::Saving(None));
         let Stage::Running(recorder) = stage else {
             self.stage = stage;
@@ -195,26 +216,29 @@ impl Recording {
 
 fn finish(recorder: Recorder, mut video: NewVideo, root: &Path) -> Saved {
     let mut cut_short = None;
-    let result = recorder
-        .finish()
-        .map_err(|e| e.to_string())
-        .and_then(|made| {
+    let result = match recorder.finish() {
+        Err(Error::Cancelled) => {
+            let result = Ok(None);
+            return Saved { result, cut_short };
+        }
+        made => made.map_err(|e| e.to_string()).and_then(|made| {
             cut_short = made.cut_short.map(|e| e.to_string());
-            video.file = made.path.with_extension("");
+            video.file = made.path.with_extension(made.extension);
             std::fs::rename(&made.path, &video.file).map_err(|e| e.to_string())?;
             tracing::info!(length = ?made.duration, size = ?(made.width, made.height), "recorded");
             let saved = Library::open_existing(root).and_then(|library| library.save_video(&video));
             match saved {
                 Ok(saved) => {
                     let _ = std::fs::remove_file(&video.file);
-                    Ok(saved)
+                    Ok(Some(saved))
                 }
                 Err(e) => Err(format!(
                     "the recording could not be saved to the library: {e}. It is in {}",
                     video.file.display()
                 )),
             }
-        });
+        }),
+    };
     if let Err(e) = &result {
         tracing::warn!(error = %e, "no recording");
     }
@@ -237,7 +261,7 @@ fn new_file() -> std::io::Result<PathBuf> {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
     let now = now.strftime("%Y-%m-%d_%H-%M-%S");
-    Ok(folder.join(format!("{now}-{n}.mp4.part")))
+    Ok(folder.join(format!("{now}-{n}.part")))
 }
 
 /// The window with the time. It closes when it is no longer shown.
@@ -273,17 +297,30 @@ impl Shared {
 }
 
 impl Bar {
-    fn new() -> Self {
+    fn new(target: Target, has_tray: bool) -> Option<Self> {
+        let Target::Area(area) = target else {
+            return None;
+        };
         let monitors = pixelpouch_capture::default_backend()
             .monitors()
             .inspect_err(|e| tracing::warn!(error = %e, "could not place the recording's window"))
             .unwrap_or_default();
         let monitor = monitors.iter().find(|m| m.is_primary).or(monitors.first());
-        Self {
-            pos: monitor.map(|m| corner(m, SIZE)),
+        let usual = monitor.map(|m| corner(m, SIZE));
+        let pos = if cfg!(target_os = "linux") {
+            // X11 can't leave a window out of the video.
+            match place_beside(area, &monitors) {
+                None if has_tray => return None,
+                pos => pos.or(usual),
+            }
+        } else {
+            usual
+        };
+        Some(Self {
+            pos,
             last: State::default(),
             shared: Arc::default(),
-        }
+        })
     }
 
     fn show(&self, ctx: &egui::Context) {
@@ -326,6 +363,23 @@ impl Bar {
             },
         );
     }
+}
+
+/// A corner of a monitor where the window isn't in the way of `area`, the
+/// primary one first.
+#[allow(clippy::cast_precision_loss)]
+fn place_beside(area: Rect, monitors: &[MonitorInfo]) -> Option<Pos2> {
+    let mut monitors: Vec<_> = monitors.iter().collect();
+    monitors.sort_by_key(|m| !m.is_primary);
+    monitors.into_iter().find_map(|m| {
+        let area = egui::Rect::from_min_max(
+            pos2(area.x as f32, area.y as f32),
+            pos2(area.right() as f32, area.bottom() as f32),
+        ) / m.scale_factor.max(1.0);
+        corners(m, SIZE)
+            .into_iter()
+            .find(|pos| !egui::Rect::from_min_size(*pos, SIZE).intersects(area))
+    })
 }
 
 /// Whether the window is left out of recordings, or can be.
@@ -412,4 +466,42 @@ fn paint(ui: &egui::Ui, state: State) -> bool {
     let next = Duration::from_secs(elapsed.as_secs() + 1).saturating_sub(elapsed);
     ctx.request_repaint_after(next + Duration::from_millis(5));
     response.clicked() || closed
+}
+
+#[cfg(test)]
+mod tests {
+    use pixelpouch_capture::{MonitorId, Size};
+
+    use super::*;
+
+    fn monitor(id: u32, bounds: Rect) -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId(id),
+            name: String::new(),
+            bounds,
+            pixel_size: Size::new(bounds.width, bounds.height),
+            scale_factor: 1.0,
+            is_primary: id == 1,
+        }
+    }
+
+    #[test]
+    fn the_time_is_shown_beside_what_is_recorded() {
+        let monitors = [
+            monitor(2, Rect::new(1000, 0, 1000, 800)),
+            monitor(1, Rect::new(0, 0, 1000, 800)),
+        ];
+        let at = |area| place_beside(area, &monitors);
+        let usual = corner(&monitors[1], SIZE);
+        assert_eq!(at(Rect::new(0, 0, 500, 500)), Some(usual));
+        // Its left half is free.
+        let left = at(Rect::new(500, 0, 500, 800)).expect("place");
+        assert!(left.x + SIZE.x < 500.0 && left.y > 600.0);
+        // All of the primary monitor, but not the other one.
+        assert_eq!(
+            at(Rect::new(0, 0, 1000, 800)),
+            Some(corner(&monitors[0], SIZE))
+        );
+        assert_eq!(at(Rect::new(0, 0, 2000, 800)), None);
+    }
 }

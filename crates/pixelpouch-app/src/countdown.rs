@@ -112,8 +112,13 @@ impl Countdown {
 }
 
 /// Where a window of this size goes on a monitor, in points before egui's own zoom.
-#[allow(clippy::cast_precision_loss)]
 pub fn corner(monitor: &MonitorInfo, size: Vec2) -> Pos2 {
+    corners(monitor, size)[0]
+}
+
+/// The same for each corner of the monitor, the usual one first.
+#[allow(clippy::cast_precision_loss)]
+pub fn corners(monitor: &MonitorInfo, size: Vec2) -> [Pos2; 4] {
     // Desktop units are points on macOS and pixels elsewhere.
     let units = if cfg!(target_os = "macos") {
         1.0
@@ -121,8 +126,9 @@ pub fn corner(monitor: &MonitorInfo, size: Vec2) -> Pos2 {
         monitor.scale_factor.max(1.0)
     };
     let b = monitor.bounds;
-    let end = pos2(b.right() as f32, b.bottom() as f32) / units;
-    end - MARGIN - size
+    let start = pos2(b.x as f32, b.y as f32) / units + MARGIN;
+    let end = pos2(b.right() as f32, b.bottom() as f32) / units - MARGIN - size;
+    [end, pos2(start.x, end.y), pos2(end.x, start.y), start]
 }
 
 /// The seconds to show when this much is left: 3 for all of the third last

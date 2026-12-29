@@ -14,6 +14,11 @@ pub trait Screen {
     /// Updates `image`, which shows the recorded area without the mouse
     /// cursor. Returns whether it changed.
     fn update(&mut self, image: &mut RgbaImage) -> Result<bool>;
+
+    /// See [`Source::was_stopped`].
+    fn was_stopped(&self) -> bool {
+        false
+    }
 }
 
 /// The pictures of a [`Screen`], with the cursor.
@@ -60,6 +65,10 @@ impl<S: Screen, C: FnMut() -> Option<Cursor>> Source for Painted<S, C> {
         }
         self.last_cursor = cursor;
         Ok(changed.then_some(&self.nv12))
+    }
+
+    fn was_stopped(&self) -> bool {
+        self.screen.was_stopped()
     }
 }
 

@@ -44,7 +44,7 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-cursor` | What the mouse cursor looks like, to draw it into captures |
 | `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
-| `pixelpouch-record` | Recording the screen to a video (Windows, macOS) |
+| `pixelpouch-record` | Recording the screen to a video |
 | `pixelpouch-video` | Size, length and a picture of videos in the library |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
@@ -78,21 +78,24 @@ pixelpouch --quit               # quit the running one
 pixelpouch --hidden             # start in the tray (used for start at login)
 pixelpouch --capture region     # or window, fullscreen, last-region; the running instance takes it
 pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen, --capture-last-region)
-pixelpouch --capture-record-region  # record a video, or stop recording (Windows, macOS; also --capture-record-window, --capture-record-fullscreen)
+pixelpouch --capture-record-region  # record a video, or stop recording (also --capture-record-window, --capture-record-fullscreen)
 ```
 
 ### Recording the screen
 
-On Windows and macOS, PixelPouch can also record a video: choose **Record region**, **Record window** or **Record full screen** in the menu of the **Capture** button, or **Record** in the tray menu. Each can have a hotkey, which you choose under **Settings › Hotkeys**. Linux will follow ([#131](https://github.com/sevenam/pixelpouch/issues/131)).
+PixelPouch can also record a video: choose **Record region**, **Record window** or **Record full screen** in the menu of the **Capture** button, or **Record** in the tray menu. Each can have a hotkey, which you choose under **Settings › Hotkeys**.
 
 You select a region or a window as for a screenshot. While it records, a small window in the bottom right corner of the screen shows the time and a **Stop** button. It isn't in the video, and can be dragged out of the way. The hotkeys for recording and **Stop recording** in both menus stop it too. The video then goes into the [library](#videos).
 
-- Videos are MP4 files (H.264) with 30 pictures a second, without sound. They show the mouse cursor if **Include the mouse cursor** is on in the settings.
+- Videos are MP4 files (H.264; on Linux WebM if there is no encoder for that) with 30 pictures a second, without sound. They show the mouse cursor if **Include the mouse cursor** is on in the settings.
 - A window is recorded where it is at the start: the video doesn't follow it when it moves, and shows what is put in front of it.
 - An area larger than 4096 × 2304 pixels, such as two 4K monitors, is made smaller, as H.264 has no room for more.
 - On macOS it takes version 12.3. The Dock icon is gone while it records, as the window with the time could otherwise not show over an app in full screen.
 - Before Windows 10 version 2004, the window with the time can't be kept out of the video.
 - The "N" editions of Windows need the Media Feature Pack, from the optional features in the Windows settings.
+- On Linux it takes GStreamer with its base, good and ugly plugins, which the `.deb` recommends (`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly`).
+- X11 can't leave the window with the time out of the video, so it goes to a corner outside of what is recorded. If there is none, as with the full screen of a single monitor, it isn't shown and you stop with the tray menu or the hotkey. Without a tray it stays, and is in the video.
+- On Wayland it works a little differently, see [below](#wayland).
 
 ### Screenshots from the terminal
 
@@ -242,6 +245,7 @@ Wayland doesn't let apps read the screen or see other windows, so in a Wayland s
 - **Last region:** with one monitor it works as elsewhere. With several, PixelPouch doesn't know where the area was that you picked in the desktop's screenshot UI, so you pick it again each time. The hotkey has no key at first: set one in your desktop's keyboard settings.
 - **Window:** always uses the desktop's screenshot UI (its window picker where it has one). Hover-to-pick isn't possible, and the capture doesn't record the window's title or app.
 - **Full screen:** one screenshot of every monitor, without any UI.
+- **Recording:** your desktop asks each time what to share, and shows how to stop it, so PixelPouch's own window with the time isn't there. A window is recorded by itself: the video follows it and doesn't show what is in front of it. If it grows, the video shows as much of it as at the start. **Record region** needs a single monitor and XWayland. This also takes PipeWire, which desktops with Wayland come with.
 - **Permission:** GNOME asks once whether PixelPouch may take screenshots.
 - **Hotkeys:** registered with your desktop through the GlobalShortcuts portal (GNOME 48+, KDE Plasma 5.27+). The desktop may ask you to confirm them the first time, and owns them from then on: change them in your desktop's keyboard settings, not in PixelPouch. Where the portal is missing, PixelPouch falls back to X11 key grabs, which only fire while an X11 app has focus; bind `pixelpouch --capture-region` (or `--capture-window`, `--capture-fullscreen`, `--capture-last-region`) to a shortcut in your desktop settings instead.
 - **The main window** can't hide itself on Wayland, so it minimizes instead (when you close it, start with `--hidden`, or take a capture) and can't bring itself back: after a capture it asks for attention, and you can open it from the tray or the taskbar.

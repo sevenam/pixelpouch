@@ -4077,6 +4077,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "ureq",
+ "winit",
  "winresource",
  "x11rb",
 ]
@@ -4226,10 +4227,14 @@ dependencies = [
 name = "pixelpouch-record"
 version = "0.4.0"
 dependencies = [
+ "ashpd",
  "block2 0.6.2",
  "dispatch2",
  "fast_image_resize",
+ "futures-util",
  "image",
+ "libloading",
+ "memmap2",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-core-foundation",
@@ -4238,14 +4243,17 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "pipewire",
  "pixelpouch-capture",
  "pixelpouch-core",
  "pixelpouch-cursor",
  "pixelpouch-video",
+ "pollster",
  "rayon",
  "tempfile",
  "tracing",
  "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]

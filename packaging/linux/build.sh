@@ -68,7 +68,7 @@ Architecture: $arch
 Maintainer: $MAINTAINER
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $depends
-Recommends: libvulkan1, mesa-vulkan-drivers, tesseract-ocr, ffmpeg, xdg-desktop-portal
+Recommends: libvulkan1, mesa-vulkan-drivers, tesseract-ocr, ffmpeg, xdg-desktop-portal, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-ugly
 Section: graphics
 Priority: optional
 Homepage: $REPOSITORY

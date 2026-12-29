@@ -1,8 +1,10 @@
-//! Records a part of the screen to an MP4 file (H.264), without sound.
+//! Records a part of the screen to an MP4 file (H.264), without sound. On
+//! Linux it is a `WebM` file (VP8) if there is no encoder for the other.
 //!
 //! On Windows Desktop Duplication gives the pictures and Media Foundation,
 //! which has the encoder, writes the file. On macOS those are `ScreenCaptureKit`
-//! and `AVFoundation`. Linux isn't there yet.
+//! and `AVFoundation`. On Linux the pictures come from the X server or, on
+//! Wayland, from the desktop through `PipeWire`, and `GStreamer` writes the file.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,35 +15,59 @@ use std::time::{Duration, Instant};
 use pixelpouch_capture::Rect;
 pub use pixelpouch_core::{Error, Result};
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod painted;
 #[cfg(any(target_os = "macos", test))]
 mod parts;
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 mod picture;
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 mod run;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
 
-/// Whether this system can be recorded. macOS can from 12.3 on.
+/// Whether this system can be recorded. macOS can from 12.3 on. On Linux it
+/// only turns out when recording whether there is all it needs.
 #[must_use]
 pub fn is_supported() -> bool {
     #[cfg(target_os = "macos")]
     return macos::is_supported();
     #[cfg(not(target_os = "macos"))]
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
+}
+
+/// What to record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A part of the desktop, in desktop units. Not on Wayland.
+    Area(Rect),
+    /// What the user shares when the desktop asks for it. Only on Wayland.
+    Shared(Shared),
+}
+
+/// What the desktop asks the user to share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shared {
+    Monitor,
+    Window,
+    /// A monitor, of which only `area` is recorded: that part of a screenshot
+    /// with the size `of`.
+    Part {
+        area: Rect,
+        of: (u32, u32),
+    },
 }
 
 /// What to record, and where to.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The part of the desktop to record, in desktop units.
-    pub area: Rect,
+    pub target: Target,
     /// With the mouse cursor.
     pub cursor: bool,
     /// The title of a window of this process that macOS leaves out of the
@@ -58,6 +84,8 @@ pub struct Recording {
     pub width: u32,
     pub height: u32,
     pub duration: Duration,
+    /// What kind of file it is, as its name should end: `mp4` or `webm`.
+    pub extension: &'static str,
     /// Why it ended before it was stopped.
     pub cut_short: Option<Error>,
 }
@@ -153,7 +181,21 @@ fn record(options: Options, signals: &Signals) -> Result<Recording> {
     macos::record(options, signals)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn record(options: Options, signals: &Signals) -> Result<Recording> {
+    linux::record(options, signals)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn record(_: Options, _: &Signals) -> Result<Recording> {
     Err(Error::Unsupported("recording the screen"))
+}
+
+/// The area to record on the systems that have no other target.
+#[cfg(any(windows, target_os = "macos"))]
+fn area(target: Target) -> Result<Rect> {
+    match target {
+        Target::Area(area) => Ok(area),
+        Target::Shared(_) => Err(Error::Unsupported("sharing the screen")),
+    }
 }
