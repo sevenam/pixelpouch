@@ -98,6 +98,19 @@ impl Tray {
         })
     }
 
+    /// Whether the desktop shows the icon. Not every Linux desktop does, and
+    /// making one doesn't fail then.
+    #[allow(clippy::unused_self)]
+    pub fn is_shown(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return pollster::block_on(has_tray()).unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "no tray");
+            false
+        });
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+
     /// Offers to stop the recording, or to start one.
     pub fn set_recording(&self, recording: bool) {
         if let Some(items) = &self.recording {
@@ -121,6 +134,28 @@ impl Tray {
             .find(|(item, _)| item == id)
             .map(|(_, request)| *request)
     }
+}
+
+/// Whether something shows the icons of apps.
+#[cfg(target_os = "linux")]
+async fn has_tray() -> ashpd::zbus::Result<bool> {
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    let bus = ashpd::zbus::connection::Builder::session()
+        .method_timeout(std::time::Duration::from_secs(1))
+        .build()
+        .await?;
+    let reply = bus
+        .call_method(
+            Some(WATCHER),
+            "/StatusNotifierWatcher",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(WATCHER, "IsStatusNotifierHostRegistered"),
+        )
+        .await?;
+    let body = reply.body();
+    let shown: ashpd::zbus::Variant<'_> = body.deserialize()?;
+    shown.downcast()
 }
 
 /// Adds what is for recording, below the captures.

@@ -55,6 +55,9 @@ bytemuck = "1"
 # lets zbus run its own executor, so a plain `block_on` drives requests.
 ashpd = { version = "0.14", default-features = false, features = ["async-io"] }
 pollster = "1"
+pipewire = "0.10"
+libloading = "0.8"
+memmap2 = "0.9"
 futures-util = { version = "0.3", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 # Pictures of covered windows.
@@ -102,6 +105,8 @@ winresource = "0.1"
 # The icons on buttons, as a font. Their licence is in THIRD-PARTY-LICENSES.txt.
 lucide-icons = "1.95"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# For frames of hidden windows on Wayland; the version eframe uses.
+winit = { version = "0.30", default-features = false }
 eframe = { version = "0.37", default-features = false, features = [
     "wgpu",
     "clipboard",

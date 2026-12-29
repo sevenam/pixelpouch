@@ -155,8 +155,10 @@ impl Rect {
         )
     }
 
+    /// The rectangle between these edges: left, top, right and bottom.
+    #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub(crate) fn from_edges(x0: i64, y0: i64, x1: i64, y1: i64) -> Self {
+    pub fn from_edges(x0: i64, y0: i64, x1: i64, y1: i64) -> Self {
         let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let len = |a: i64, b: i64| (b - a).clamp(0, i64::from(u32::MAX)) as u32;
         Self::new(clamp(x0), clamp(y0), len(x0, x1), len(y0, y1))

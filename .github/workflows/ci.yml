@@ -41,7 +41,10 @@ jobs:
             libgtk-3-dev \
             libxcb1-dev libxcb-randr0-dev libpipewire-0.3-dev libclang-dev \
             libgbm-dev libegl1-mesa-dev libdrm-dev \
-            tesseract-ocr ffmpeg
+            tesseract-ocr ffmpeg \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            xvfb xauth x11-xserver-utils
 
       # The toolchain (version + rustfmt/clippy) comes from rust-toolchain.toml.
       - name: Install Rust toolchain
@@ -65,6 +68,14 @@ jobs:
           # The same for decoding videos.
           PIXELPOUCH_TEST_VIDEO: 1
         run: cargo test --workspace --locked
+
+      - name: Record an X11 screen
+        if: runner.os == 'Linux'
+        env:
+          PIXELPOUCH_TEST_X11: 1
+        run: >
+          xvfb-run -s '-screen 0 1280x800x24'
+          sh -c 'xsetroot -solid orange && cargo test --workspace --locked --test screen'
 
       - name: Release build
         run: cargo build --workspace --release --locked

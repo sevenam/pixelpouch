@@ -54,9 +54,8 @@ impl Drop for Thread {
 
 pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     let _thread = Thread::new();
-    let Options {
-        area, cursor, path, ..
-    } = options;
+    let area = crate::area(options.target)?;
+    let Options { cursor, path, .. } = options;
     let video = video_size(area.width, area.height);
     let writer = Writer::new(&path, video)?;
     let cursor = move || {

@@ -116,7 +116,9 @@ fn color(difference: i32) -> u8 {
     (((difference + 512) >> 10) + 128) as u8
 }
 
-/// How a monitor is turned: its pictures come as if it weren't.
+/// How a monitor is turned: its pictures come as if it weren't. Only Windows
+/// leaves turning them back to the app.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
     None,
@@ -130,6 +132,7 @@ impl Turn {
     /// Where `part` of a monitor of `width` × `height` pixels, as the user
     /// sees it, is in its unturned picture.
     #[allow(clippy::cast_possible_truncation)] // it lies within the monitor
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn unturned(self, part: Rect, width: u32, height: u32) -> Rect {
         let to_right = (i64::from(width) - part.right()) as i32;
         let to_bottom = (i64::from(height) - part.bottom()) as i32;

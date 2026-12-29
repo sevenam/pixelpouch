@@ -62,6 +62,7 @@ pub fn record(
                 width,
                 height,
                 duration,
+                extension: "mp4",
                 cut_short,
             })
         }
