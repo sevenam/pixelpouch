@@ -1,6 +1,7 @@
 # Builds the installers. For a version tag (v1.2.3, or v1.2.3-rc.1 for a
-# pre-release) it also publishes them as a GitHub release; packaging/README.md
-# has the steps. Otherwise they are only kept with the run, unsigned.
+# pre-release) it also publishes them as a GitHub release. tag.yml makes that
+# tag when a new version is merged; packaging/README.md has the steps. Otherwise
+# they are only kept with the run, unsigned.
 name: Release
 
 on:
