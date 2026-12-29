@@ -136,6 +136,20 @@ pub struct NewCapture {
     pub window_title: Option<String>,
 }
 
+/// A finished recording to add to the library.
+#[derive(Debug, Clone)]
+pub struct NewVideo {
+    /// The file it is in, whose extension says what kind of video it is.
+    pub file: PathBuf,
+    /// When it was started.
+    pub captured_at: SystemTime,
+    pub mode: CaptureMode,
+    /// Application that owned the recorded window, if known.
+    pub source_app: Option<String>,
+    /// Title of the recorded window, if known.
+    pub window_title: Option<String>,
+}
+
 impl std::fmt::Debug for NewCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Not the pixels.
@@ -434,11 +448,7 @@ impl Library {
         // Or the file would go into the folder a drive is mounted on.
         self.check_available()?;
         let bytes = layout::encode(&capture.image, format)?;
-        let label = capture
-            .source_app
-            .as_deref()
-            .filter(|app| !layout::sanitize_label(app).is_empty())
-            .unwrap_or(capture.mode.as_str());
+        let label = label(capture.source_app.as_deref(), capture.mode);
         let path = self.write_unique(capture.captured_at, label, format, &bytes)?;
         let category = match capture.source_app.as_deref() {
             Some(app) => self.rule_for(app)?,
@@ -459,6 +469,11 @@ impl Library {
             category,
             duration: None,
         };
+        self.index_new(record)
+    }
+
+    /// Indexes a file that was just written.
+    fn index_new(&self, record: Record) -> Result<Screenshot> {
         // The file is safely on disk even if indexing fails; a rescan picks
         // it up. One running now may have done so already, with less to go
         // by.
@@ -469,6 +484,35 @@ impl Library {
             tracing::warn!(error = %e, id, "could not write the sidecar of a new capture");
         }
         Ok(Screenshot { id, record })
+    }
+
+    /// Copies a recording into the library folder and indexes it, like
+    /// [`Self::save`].
+    pub fn save_video(&self, video: &NewVideo) -> Result<Screenshot> {
+        self.check_available()?;
+        let mut record = scan::describe_file(&video.file)?;
+        let label = label(video.source_app.as_deref(), video.mode);
+        let extension = video
+            .file
+            .extension()
+            .map_or("mp4".into(), |e| e.to_string_lossy().to_ascii_lowercase());
+        record.path = self.write_free_name(
+            |path| layout::copy_new(path, &video.file),
+            |n| {
+                format!(
+                    "{}.{extension}",
+                    layout::relative_stem(video.captured_at, label, n)
+                )
+            },
+        )?;
+        record.captured_at = video.captured_at;
+        record.mode = video.mode;
+        record.source_app.clone_from(&video.source_app);
+        record.window_title.clone_from(&video.window_title);
+        if let Some(app) = &video.source_app {
+            record.category = self.rule_for(app)?;
+        }
+        self.index_new(record)
     }
 
     /// Writes `bytes` under the first free name for this second and returns
@@ -743,6 +787,14 @@ impl Library {
             .map_err(db_err)?;
         Ok(rows.join("\n"))
     }
+}
+
+/// What a new file is called after: the app it shows, or else how it was
+/// taken.
+fn label(source_app: Option<&str>, mode: CaptureMode) -> &str {
+    source_app
+        .filter(|app| !layout::sanitize_label(app).is_empty())
+        .unwrap_or(mode.as_str())
 }
 
 #[cfg(test)]

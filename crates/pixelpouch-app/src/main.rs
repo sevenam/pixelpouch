@@ -27,6 +27,7 @@ mod logo;
 #[cfg(target_os = "macos")]
 mod macos;
 mod portal_shortcuts;
+mod recording;
 mod region_overlay;
 mod screen_access;
 mod settings_ui;
@@ -54,7 +55,9 @@ Usage: pixelpouch [--hidden | --capture KIND | --quit | --version]
   --hidden     start in the tray without opening the window
   --capture    take a capture of this kind: region, window, fullscreen or
                last-region (the same area as the last region again); if
-               PixelPouch is already running, it takes it
+               PixelPouch is already running, it takes it. On Windows also
+               record-region, record-window or record-fullscreen, which
+               record a video; the next one of these stops that
   --capture-region, --capture-window, --capture-fullscreen,
   --capture-last-region
                the same, as one flag, for binding to a desktop keyboard

@@ -29,6 +29,7 @@ mod x11;
 mod xcap_backend;
 
 pub use backend::{Capture, CaptureBackend, CaptureOptions, CapturedWindow};
+pub use cursor::draw as draw_cursor;
 pub use geometry::{MonitorId, MonitorInfo, Point, Rect, Size, WindowId, WindowInfo};
 pub use image::RgbaImage;
 pub use pixelpouch_core::{Error, Result};

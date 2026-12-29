@@ -97,6 +97,11 @@ pub struct Hotkeys {
     /// Capture the last region again. Unbound at first, so that it doesn't
     /// take a combination from another app.
     pub capture_last_region: String,
+    /// Record a region, a window or the full screen, or stop recording.
+    /// Unbound at first, for the same reason.
+    pub record_region: String,
+    pub record_window: String,
+    pub record_fullscreen: String,
     /// Windows: also start a region capture with the Print Screen key,
     /// taking it over from the Snipping Tool.
     pub print_screen: bool,
@@ -109,6 +114,9 @@ impl Default for Hotkeys {
             capture_window: "Ctrl+Shift+5".to_owned(),
             capture_fullscreen: "Ctrl+Shift+3".to_owned(),
             capture_last_region: String::new(),
+            record_region: String::new(),
+            record_window: String::new(),
+            record_fullscreen: String::new(),
             print_screen: false,
         }
     }

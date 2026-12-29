@@ -64,6 +64,9 @@ fn shortcut_id(slot: Slot) -> Option<&'static str> {
         Slot::Window => Some("capture-window"),
         Slot::FullScreen => Some("capture-fullscreen"),
         Slot::LastRegion => Some("capture-last-region"),
+        Slot::RecordRegion => Some("record-region"),
+        Slot::RecordWindow => Some("record-window"),
+        Slot::RecordFullScreen => Some("record-fullscreen"),
         Slot::PrintScreen => None,
     }
 }

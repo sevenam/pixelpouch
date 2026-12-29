@@ -23,9 +23,9 @@ const SIZE: Vec2 = vec2(120.0, 96.0);
 /// the taskbar on Windows.
 const MARGIN: Vec2 = vec2(24.0, 72.0);
 /// Fixed colours, as it is over other apps rather than part of the window.
-const BACKGROUND: Color32 = Color32::from_rgb(32, 34, 38);
-const FRAME: Color32 = Color32::from_rgb(64, 156, 255);
-const HINT: Color32 = Color32::from_gray(190);
+pub const BACKGROUND: Color32 = Color32::from_rgb(32, 34, 38);
+pub const FRAME: Color32 = Color32::from_rgb(64, 156, 255);
+pub const HINT: Color32 = Color32::from_gray(190);
 /// How many frames are painted before the window is seen, see the same in
 /// `region_overlay`.
 const CLOAKED_FRAMES: u8 = if cfg!(windows) { 2 } else { 0 };
@@ -54,7 +54,7 @@ impl Countdown {
         let monitor = monitors.iter().find(|m| m.is_primary).or(monitors.first());
         Self {
             until,
-            pos: monitor.map(corner),
+            pos: monitor.map(|m| corner(m, SIZE)),
             cancelled: Arc::default(),
             cloaked_frames: Arc::new(AtomicU8::new(CLOAKED_FRAMES)),
             #[cfg(windows)]
@@ -111,9 +111,9 @@ impl Countdown {
     }
 }
 
-/// Where the window goes on a monitor, in points before egui's own zoom.
+/// Where a window of this size goes on a monitor, in points before egui's own zoom.
 #[allow(clippy::cast_precision_loss)]
-fn corner(monitor: &MonitorInfo) -> Pos2 {
+pub fn corner(monitor: &MonitorInfo, size: Vec2) -> Pos2 {
     // Desktop units are points on macOS and pixels elsewhere.
     let units = if cfg!(target_os = "macos") {
         1.0
@@ -122,7 +122,7 @@ fn corner(monitor: &MonitorInfo) -> Pos2 {
     };
     let b = monitor.bounds;
     let end = pos2(b.right() as f32, b.bottom() as f32) / units;
-    end - MARGIN - SIZE
+    end - MARGIN - size
 }
 
 /// The seconds to show when this much is left: 3 for all of the third last
@@ -196,6 +196,6 @@ mod tests {
         } else {
             pos2(1356.0, 832.0)
         };
-        assert_eq!(corner(&monitor), expected);
+        assert_eq!(corner(&monitor, SIZE), expected);
     }
 }

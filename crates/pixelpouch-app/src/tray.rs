@@ -13,6 +13,13 @@ pub struct Tray {
     items: Vec<(MenuId, Request)>,
     /// The delays to choose from, in seconds.
     delays: Vec<(u32, CheckMenuItem)>,
+    /// Where the screen can be recorded.
+    recording: Option<RecordingItems>,
+}
+
+struct RecordingItems {
+    start: Submenu,
+    stop: MenuItem,
 }
 
 impl std::fmt::Debug for Tray {
@@ -68,6 +75,11 @@ impl Tray {
         }
         // After the captures.
         menu.insert(&delay_menu, 4).map_err(|e| e.to_string())?;
+        let recording = if pixelpouch_record::SUPPORTED {
+            Some(recording_items(&menu, &mut items).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
 
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -82,7 +94,16 @@ impl Tray {
             _icon: icon,
             items,
             delays,
+            recording,
         })
+    }
+
+    /// Offers to stop the recording, or to start one.
+    pub fn set_recording(&self, recording: bool) {
+        if let Some(items) = &self.recording {
+            items.start.set_enabled(!recording);
+            items.stop.set_enabled(recording);
+        }
     }
 
     /// Checks this delay in the menu, and no other. Also needed after one was
@@ -100,6 +121,30 @@ impl Tray {
             .find(|(item, _)| item == id)
             .map(|(_, request)| *request)
     }
+}
+
+/// Adds what is for recording, below the captures.
+fn recording_items(
+    menu: &Menu,
+    items: &mut Vec<(MenuId, Request)>,
+) -> tray_icon::menu::Result<RecordingItems> {
+    let start = Submenu::new("Record", true);
+    for (label, kind) in [
+        ("Region", CaptureKind::RecordRegion),
+        ("Window", CaptureKind::RecordWindow),
+        ("Full screen", CaptureKind::RecordFullScreen),
+    ] {
+        let item = MenuItem::new(label, true, None);
+        start.append(&item)?;
+        items.push((item.id().clone(), Request::Capture(kind)));
+    }
+    let stop = MenuItem::new("Stop recording", false, None);
+    // Asking for one while there is one stops it.
+    let request = Request::Capture(CaptureKind::RecordRegion);
+    items.push((stop.id().clone(), request));
+    menu.insert(&start, 4)?;
+    menu.insert(&stop, 5)?;
+    Ok(RecordingItems { start, stop })
 }
 
 fn icon() -> Result<Icon, String> {

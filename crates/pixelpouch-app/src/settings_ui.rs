@@ -414,7 +414,13 @@ fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
                 (Slot::Window, &mut keys.capture_window),
                 (Slot::FullScreen, &mut keys.capture_fullscreen),
                 (Slot::LastRegion, &mut keys.capture_last_region),
+                (Slot::RecordRegion, &mut keys.record_region),
+                (Slot::RecordWindow, &mut keys.record_window),
+                (Slot::RecordFullScreen, &mut keys.record_fullscreen),
             ] {
+                if !slot.is_supported() {
+                    continue;
+                }
                 ui.label(slot.label());
                 ui.add_enabled_ui(editable, |ui| binding_field(ui, slot, value));
                 status_cell(ui, service.status(slot));
@@ -423,6 +429,9 @@ fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
         });
     if editable {
         ui.weak("Use a combination like Ctrl+Shift+4, then press Enter. Leave empty to disable.");
+        if pixelpouch_record::SUPPORTED {
+            ui.weak("While the screen is recorded, the keys for recording stop it.");
+        }
     }
     if cfg!(windows) {
         ui.horizontal(|ui| {

@@ -18,6 +18,7 @@ pixelpouch-cursor = { path = "crates/pixelpouch-cursor" }
 pixelpouch-cloak = { path = "crates/pixelpouch-cloak" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
 pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
+pixelpouch-record = { path = "crates/pixelpouch-record" }
 pixelpouch-video = { path = "crates/pixelpouch-video" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
 

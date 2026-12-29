@@ -44,6 +44,7 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-cursor` | What the mouse cursor looks like, to draw it into captures |
 | `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
+| `pixelpouch-record` | Recording the screen to a video (Windows) |
 | `pixelpouch-video` | Size, length and a picture of videos in the library |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
@@ -77,7 +78,20 @@ pixelpouch --quit               # quit the running one
 pixelpouch --hidden             # start in the tray (used for start at login)
 pixelpouch --capture region     # or window, fullscreen, last-region; the running instance takes it
 pixelpouch --capture-region     # the same, as one flag (also --capture-window, --capture-fullscreen, --capture-last-region)
+pixelpouch --capture-record-region  # record a video, or stop recording (Windows; also --capture-record-window, --capture-record-fullscreen)
 ```
+
+### Recording the screen
+
+On Windows, PixelPouch can also record a video: choose **Record region**, **Record window** or **Record full screen** in the menu of the **Capture** button, or **Record** in the tray menu. Each can have a hotkey, which you choose under **Settings › Hotkeys**. macOS and Linux will follow ([#131](https://github.com/sevenam/pixelpouch/issues/131)).
+
+You select a region or a window as for a screenshot. While it records, a small window in the bottom right corner of the screen shows the time and a **Stop** button. It isn't in the video, and can be dragged out of the way. The hotkeys for recording and **Stop recording** in both menus stop it too. The video then goes into the [library](#videos).
+
+- Videos are MP4 files (H.264) with 30 pictures a second, without sound. They show the mouse cursor if **Include the mouse cursor** is on in the settings.
+- A window is recorded where it is at the start: the video doesn't follow it when it moves, and shows what is put in front of it.
+- An area larger than 4096 × 2304 pixels, such as two 4K monitors, is made smaller, as H.264 has no room for more.
+- Before Windows 10 version 2004, the window with the time can't be kept out of the video.
+- The "N" editions of Windows need the Media Feature Pack, from the optional features in the Windows settings.
 
 ### Screenshots from the terminal
 

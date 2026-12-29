@@ -9,6 +9,12 @@ use crate::app::{CaptureKind, Section};
 use crate::icons::{self, Icon, icon};
 use crate::{library_actions, logo, updates};
 
+/// What the menu beside **Capture** has.
+const MENU_NAME: &str = if pixelpouch_record::SUPPORTED {
+    "More captures, recording and the delay"
+} else {
+    "More captures and the delay"
+};
 const ICON_SIZE: f32 = 18.0;
 const TEXT_SIZE: f32 = 15.0;
 /// Between **Capture** and the arrow beside it.
@@ -23,6 +29,8 @@ pub struct Status<'a> {
     pub hotkey_problems: bool,
     /// A newer version than this one.
     pub new_version: Option<&'a Version>,
+    /// The screen is being recorded.
+    pub recording: bool,
 }
 
 /// What there is room for, from everything to the least.
@@ -76,7 +84,7 @@ pub fn show(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let name = capture_name(*delay, room);
-            asked = capture_buttons(ui, &name, delay, &menu_style);
+            asked = capture_buttons(ui, &name, delay, status.recording, &menu_style);
             if let Some(version) = status.new_version {
                 version_link(ui, version);
             }
@@ -139,6 +147,7 @@ fn capture_buttons(
     ui: &mut egui::Ui,
     name: &str,
     delay: &mut u32,
+    recording: bool,
     menu_style: &egui::Style,
 ) -> Option<CaptureKind> {
     let mut asked = None;
@@ -149,10 +158,10 @@ fn capture_buttons(
             let mut style = menu_style.clone();
             egui::containers::menu::menu_style(&mut style);
             ui.set_style(style);
-            asked = capture_menu(ui, delay);
+            asked = capture_menu(ui, delay, recording);
         });
-    icons::name(&arrow, "More captures and the delay");
-    arrow.on_hover_text("More captures and the delay");
+    icons::name(&arrow, MENU_NAME);
+    arrow.on_hover_text(MENU_NAME);
     ui.spacing_mut().button_padding.x = padding;
 
     let image = icon(Icon::SquareDashed).size(ICON_SIZE);
@@ -172,7 +181,7 @@ fn capture_buttons(
     asked
 }
 
-fn capture_menu(ui: &mut egui::Ui, delay: &mut u32) -> Option<CaptureKind> {
+fn capture_menu(ui: &mut egui::Ui, delay: &mut u32, recording: bool) -> Option<CaptureKind> {
     let mut asked = None;
     for (image, label, kind) in [
         (Icon::AppWindow, "Capture window", CaptureKind::Window),
@@ -191,6 +200,10 @@ fn capture_menu(ui: &mut egui::Ui, delay: &mut u32) -> Option<CaptureKind> {
             asked = Some(kind);
         }
     }
+    if pixelpouch_record::SUPPORTED {
+        ui.separator();
+        asked = asked.or(recording_entries(ui, recording));
+    }
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(icon(Icon::Timer));
@@ -199,6 +212,26 @@ fn capture_menu(ui: &mut egui::Ui, delay: &mut u32) -> Option<CaptureKind> {
     });
     for seconds in CaptureOptions::DELAYS {
         ui.radio_value(delay, seconds, CaptureOptions::delay_label(seconds));
+    }
+    asked
+}
+
+/// What starts a recording or stops the one there is, for which it is asked
+/// once more.
+fn recording_entries(ui: &mut egui::Ui, recording: bool) -> Option<CaptureKind> {
+    if recording {
+        return library_actions::entry(ui, Icon::CircleStop, "Stop recording", "")
+            .then_some(CaptureKind::RecordRegion);
+    }
+    let mut asked = None;
+    for (label, kind) in [
+        ("Record region", CaptureKind::RecordRegion),
+        ("Record window", CaptureKind::RecordWindow),
+        ("Record full screen", CaptureKind::RecordFullScreen),
+    ] {
+        if library_actions::entry(ui, Icon::Video, label, "") {
+            asked = Some(kind);
+        }
     }
     asked
 }
@@ -314,6 +347,7 @@ mod tests {
                 let status = Status {
                     hotkey_problems,
                     new_version,
+                    recording: false,
                 };
                 for delay in [0, 10] {
                     for width in (265_u16..1100).step_by(7).map(f32::from) {
@@ -343,6 +377,7 @@ mod tests {
         let status = Status {
             hotkey_problems: false,
             new_version: Some(&version),
+            recording: false,
         };
         let long = "Version 1.2.3 is available";
         let wide = texts(1000.0, 0, &status);
