@@ -17,7 +17,8 @@ pub const UNDO: egui::KeyboardShortcut =
 /// Something the user asked of one or more screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Open the screenshot with this id in the editor.
+    /// Open the screenshot with this id in the editor, or the video in the
+    /// system's player.
     Open(i64),
     /// Copy them, or save copies.
     Share(Share, Vec<Screenshot>),
@@ -111,7 +112,12 @@ pub fn entry(ui: &mut egui::Ui, image: Icon, label: &str, shortcut: &str) -> boo
 /// returns the one picked.
 pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<MenuItem> {
     let mut picked = None;
-    if entry(ui, Icon::Pencil, "Open", "Enter") {
+    let (image, open) = if clicked.is_video() {
+        (Icon::Play, "Play")
+    } else {
+        (Icon::Pencil, "Open")
+    };
+    if entry(ui, image, open, "Enter") {
         picked = Some(MenuItem::Open);
     }
     ui.separator();
@@ -121,6 +127,10 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
         ("Copy path", "", Share::CopyPath),
         ("Save as…", "Ctrl+S", Share::SaveAs),
     ] {
+        // Copying a video does that already.
+        if clicked.is_video() && share == Share::CopyFile {
+            continue;
+        }
         if entry(ui, share.icon(), label, shortcut) {
             picked = Some(MenuItem::Share(share));
         }
@@ -186,6 +196,27 @@ pub fn open_folder(folder: PathBuf) {
         std::fs::create_dir_all(&folder)?;
         open_blocking(&folder)
     });
+}
+
+/// Opens `video` in the player the system has for it. Runs in the background;
+/// `on_failure` is told why if that isn't possible.
+pub fn play(video: PathBuf, on_failure: impl FnOnce(String) + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("play".into())
+        .spawn(move || {
+            // Doesn't wait for the player to end.
+            let result = if video.is_file() {
+                open::that_detached(&video)
+            } else {
+                Err(std::io::Error::other("the file is gone"))
+            };
+            if let Err(e) = result {
+                on_failure(e.to_string());
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not open a video");
+    }
 }
 
 fn in_background(show: impl FnOnce() -> std::io::Result<()> + Send + 'static) {

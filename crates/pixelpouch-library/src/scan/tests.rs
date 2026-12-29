@@ -408,3 +408,78 @@ fn a_cancelled_import_keeps_what_it_added() {
     assert_eq!(report.added.len(), 3);
     assert_eq!(lib.count().expect("count"), 3);
 }
+
+/// A video of 2 seconds, 320 × 240, red at the left and blue at the right.
+const VIDEO: &[u8] = include_bytes!("../../../pixelpouch-video/tests/files/red-blue.mp4");
+
+#[test]
+fn videos_are_taken_in() {
+    let (_dir, mut library) = library();
+    let file = library.root().join("2026/11/talk.mp4");
+    std::fs::create_dir_all(file.parent().expect("folder")).expect("mkdir");
+    // Still being copied.
+    std::fs::write(&file, &VIDEO[..VIDEO.len() / 2]).expect("write");
+    let report = library.scan(&Task::QUIET).expect("scan");
+    assert_eq!(report.unreadable, ["2026/11/talk.mp4"]);
+
+    std::fs::write(&file, VIDEO).expect("write");
+    let report = library.scan(&Task::QUIET).expect("scan");
+    let [id] = report.added[..] else {
+        panic!("{report:?}");
+    };
+    let video = library.get(id).expect("get");
+    assert!(video.is_video());
+    assert_eq!(video.duration, Some(Duration::from_secs(2)));
+    assert_eq!((video.width, video.height), (320, 240));
+    assert_eq!(video.file_size, VIDEO.len() as u64);
+    assert_eq!(video.content_hash, blake3::hash(VIDEO).to_hex().to_string());
+    assert!(library.scan(&Task::QUIET).expect("scan").is_unchanged());
+
+    // It has no text to read, and isn't among the images.
+    assert!(library.without_recognized_text().expect("ids").is_empty());
+    let page = |images_only| {
+        let query = crate::PageQuery {
+            after: None,
+            limit: 10,
+            images_only,
+        };
+        library.page(&query).expect("page").items.len()
+    };
+    assert_eq!((page(false), page(true)), (1, 0));
+    assert_eq!(library.count_videos().expect("count"), 1);
+
+    // What is known about it outlives the index, and a delete.
+    library.set_favourite(id, true).expect("star");
+    library.rebuild(&Task::QUIET).expect("rebuild");
+    let video = library.find("2026/11/talk.mp4").expect("find");
+    let video = video.expect("still there");
+    assert!(video.favourite && video.is_video());
+    let deleted = library
+        .trash(&[video.id], &|files| {
+            files
+                .iter()
+                .try_for_each(std::fs::remove_file)
+                .map_err(|e| e.to_string())
+        })
+        .expect("delete");
+    let (ids, result) = library.undo_delete(deleted);
+    result.expect("undo");
+    let video = library.get(ids[0]).expect("get");
+    assert!(video.favourite && video.is_video());
+    assert_eq!(std::fs::read(&file).expect("read"), VIDEO);
+}
+
+#[test]
+fn videos_are_imported_once() {
+    let (_dir, mut library) = library();
+    let from = tempfile::tempdir().expect("dir");
+    for name in ["a.mp4", "same.MP4"] {
+        std::fs::write(from.path().join(name), VIDEO).expect("write");
+    }
+    let report = library.import(from.path(), &Task::QUIET).expect("import");
+    assert_eq!((report.added.len(), report.duplicates), (1, 1));
+    let video = library.get(report.added[0]).expect("get");
+    assert!(video.is_video());
+    let copy = std::fs::read(library.file_path(&video)).expect("read");
+    assert_eq!(copy, VIDEO);
+}

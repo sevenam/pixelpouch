@@ -103,6 +103,14 @@ pub fn parse_name(name: &str) -> Option<(SystemTime, String)> {
     Some((crate::from_millis(at.as_millisecond()), label.to_owned()))
 }
 
+pub use pixelpouch_video::is_video_name;
+
+/// Whether the library takes in a file with this name: an image or a video.
+#[must_use]
+pub fn is_library_name(name: &str) -> bool {
+    is_image_name(name) || is_video_name(name)
+}
+
 /// Whether the library takes a file with this name for a screenshot.
 #[must_use]
 pub fn is_image_name(name: &str) -> bool {
@@ -161,19 +169,29 @@ pub fn encode(image: &RgbaImage, format: ImageFormat) -> Result<Vec<u8>> {
 /// renamed into place once it is on disk, so a crash never leaves a
 /// half-written screenshot under its real name.
 pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    make_new(path, |file| file.write_all(bytes))
+}
+
+/// [`write_new`], with the contents of the file `from`, which may be large.
+pub(crate) fn copy_new(path: &Path, from: &Path) -> io::Result<()> {
+    let mut from = fs::File::open(from)?;
+    make_new(path, |file| io::copy(&mut from, file).map(|_| ()))
+}
+
+fn make_new(path: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".part");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
+        let mut made = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        fill(&mut made)?;
+        made.sync_all()?;
+        drop(made);
         // Nothing else can take the name between this check and the rename:
         // any other save, also by another process, needs the same temporary
         // file.

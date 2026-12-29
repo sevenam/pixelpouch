@@ -209,19 +209,30 @@ struct Place {
     count: usize,
     previous: Option<usize>,
     next: Option<usize>,
+    first: Option<usize>,
+    last: Option<usize>,
 }
 
 impl Place {
-    /// `last` is where it was when it was last there.
-    fn new(index: Option<usize>, last: usize, count: usize) -> Self {
+    /// `last` is where it was when it was last there. `image_from` finds the
+    /// first one from an index on, or before it if not `true`, that isn't a
+    /// video.
+    fn new(
+        index: Option<usize>,
+        last: usize,
+        count: usize,
+        mut image_from: impl FnMut(usize, bool) -> Option<usize>,
+    ) -> Self {
         let at = index.unwrap_or(last).min(count);
         // What came after it is now in its place.
         let next = at + usize::from(index.is_some());
         Self {
             index,
             count,
-            previous: at.checked_sub(1),
-            next: (next < count).then_some(next),
+            previous: image_from(at, false),
+            next: image_from(next, true),
+            first: image_from(0, true),
+            last: image_from(count, false),
         }
     }
 
@@ -229,8 +240,8 @@ impl Place {
         let target = match to {
             Go::Previous => self.previous,
             Go::Next => self.next,
-            Go::First => (self.count > 0).then_some(0),
-            Go::Last => self.count.checked_sub(1),
+            Go::First => self.first,
+            Go::Last => self.last,
         };
         target.filter(|t| self.index != Some(*t))
     }
@@ -467,7 +478,9 @@ impl EditorPage {
         let count = grid.len(library);
         let index = grid.index_of(self.screenshot.id);
         self.index = index.unwrap_or(self.index);
-        Place::new(index, self.index, count)
+        Place::new(index, self.index, count, |from, forward| {
+            grid.image_from(library, from, forward)
+        })
     }
 
     /// Saves changes if it is time to, or with `now` right away. Returns
@@ -1956,14 +1969,25 @@ fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f
 mod tests {
     use super::*;
 
+    /// Among images only.
+    fn place(index: Option<usize>, last: usize, count: usize) -> Place {
+        Place::new(index, last, count, |from, forward| {
+            if forward {
+                (from < count).then_some(from)
+            } else {
+                from.min(count).checked_sub(1)
+            }
+        })
+    }
+
     #[test]
     fn steps_through_the_library() {
-        let first = Place::new(Some(0), 0, 3);
+        let first = place(Some(0), 0, 3);
         assert_eq!(first.target(Go::Previous), None);
         assert_eq!(first.target(Go::First), None);
         assert_eq!(first.target(Go::Next), Some(1));
         assert_eq!(first.target(Go::Last), Some(2));
-        let last = Place::new(Some(2), 2, 3);
+        let last = place(Some(2), 2, 3);
         assert_eq!(last.target(Go::Previous), Some(1));
         assert_eq!(last.target(Go::Next), None);
         assert_eq!(last.target(Go::Last), None);
@@ -2012,14 +2036,14 @@ mod tests {
     #[test]
     fn steps_on_from_one_that_no_longer_matches() {
         // It was the second; what was the third is that now.
-        let gone = Place::new(None, 1, 3);
+        let gone = place(None, 1, 3);
         assert_eq!(gone.target(Go::Previous), Some(0));
         assert_eq!(gone.target(Go::Next), Some(1));
         // It was the last.
-        let gone = Place::new(None, 3, 3);
+        let gone = place(None, 3, 3);
         assert_eq!(gone.target(Go::Previous), Some(2));
         assert_eq!(gone.target(Go::Next), None);
-        let empty = Place::new(None, 5, 0);
+        let empty = place(None, 5, 0);
         for to in [Go::Previous, Go::Next, Go::First, Go::Last] {
             assert_eq!(empty.target(to), None);
         }

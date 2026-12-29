@@ -237,7 +237,8 @@ fn library(
             if ui
                 .button("Import folder…")
                 .on_hover_text(
-                    "Copies the images in a folder, and in the folders in it, into the library.",
+                    "Copies the images and videos in a folder, and in the folders in it, into the \
+                     library.",
                 )
                 .clicked()
             {

@@ -235,13 +235,13 @@ fn matters(root: &Path, path: &Path) -> bool {
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
     // A folder, as far as one can tell from the name of one that is gone,
-    // or an image.
+    // or an image or video.
     !hidden
         && (path.extension().is_none()
             || path.is_dir()
             || path
                 .file_name()
-                .is_some_and(|n| layout::is_image_name(&n.to_string_lossy())))
+                .is_some_and(|n| layout::is_library_name(&n.to_string_lossy())))
 }
 
 /// Reports changes in the folder as [`Message::Changed`], for as long as

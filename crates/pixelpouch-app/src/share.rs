@@ -1,4 +1,4 @@
-//! Getting screenshots out of PixelPouch as files (#24): copied, saved
+//! Getting screenshots, and videos, out of PixelPouch as files (#24): copied, saved
 //! elsewhere, or dragged into another app.
 //!
 //! Such a file shows the annotations, and is cropped. The one in the library
@@ -85,6 +85,18 @@ impl Item {
         }
     }
 
+    /// Whether it is a video, which only goes out as the file it is.
+    pub fn is_video(&self) -> bool {
+        let name = self.file.file_name().unwrap_or_default();
+        layout::is_video_name(&name.to_string_lossy())
+    }
+
+    /// The extension of its file.
+    fn extension(&self) -> &str {
+        let extension = self.file.extension();
+        extension.and_then(|e| e.to_str()).unwrap_or_default()
+    }
+
     /// What it looks like.
     pub fn render(&self) -> Result<Cow<'_, RgbaImage>, String> {
         match &self.image {
@@ -143,12 +155,17 @@ fn hash(path: &Path) -> u64 {
 /// Writes a file, instead of any that is there, which stays as it is if this
 /// fails.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_with(path, |to| fs::write(to, bytes))
+}
+
+/// [`write`], where `make` makes the file.
+fn write_with(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".pixelpouch-{}-{n}.part", std::process::id()));
-    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    let result = make(&tmp).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -197,9 +214,17 @@ fn remove_older(cache: &Path, keep: Duration) {
 pub enum Done {
     /// These are ready to be put on the clipboard, as files or, with
     /// `as_text`, as their paths.
-    Files { files: Vec<PathBuf>, as_text: bool },
+    Files {
+        files: Vec<PathBuf>,
+        videos: usize,
+        as_text: bool,
+    },
     /// Saved this many, the first of them here.
-    Saved { count: usize, first: PathBuf },
+    Saved {
+        count: usize,
+        videos: usize,
+        first: PathBuf,
+    },
     /// What to say instead.
     Failed(String),
 }
@@ -221,13 +246,21 @@ pub fn prepare_files(sender: &EventSender, items: Vec<Item>, as_text: bool) {
             return Done::Failed("Could not copy: there is no cache folder".into());
         };
         match items.iter().map(|i| i.to_file(&cache)).collect() {
-            Ok(files) => Done::Files { files, as_text },
+            Ok(files) => Done::Files {
+                files,
+                videos: videos(&items),
+                as_text,
+            },
             Err(e) => Done::Failed(format!("Could not copy: {e}")),
         }
     });
 }
 
-/// Where to save copies.
+fn videos(items: &[Item]) -> usize {
+    items.iter().filter(|i| i.is_video()).count()
+}
+
+/// Where to save copies. The format is for images only.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
     File(PathBuf, ImageFormat),
@@ -240,6 +273,25 @@ enum Target {
 pub fn save_as(sender: &EventSender, items: Vec<Item>, format: ImageFormat) {
     let target = match items.as_slice() {
         [] => return,
+        [video] if video.is_video() => {
+            let extension = video.extension();
+            rfd::FileDialog::new()
+                .set_title("Save a copy")
+                .set_file_name(format!("{}.{extension}", video.stem()))
+                .add_filter("Video", &[extension])
+                .save_file()
+                .map(|path| {
+                    let has_it = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(extension));
+                    let path = if has_it {
+                        path
+                    } else {
+                        with_extension(&path, extension)
+                    };
+                    Target::File(path, format)
+                })
+        }
         [one] => {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Save a copy")
@@ -250,7 +302,7 @@ pub fn save_as(sender: &EventSender, items: Vec<Item>, format: ImageFormat) {
             }
             dialog.save_file().map(|path| match format_of(&path) {
                 Some(format) => Target::File(path, format),
-                None => Target::File(with_extension(&path, format), format),
+                None => Target::File(with_extension(&path, format.extension()), format),
             })
         }
         _ => rfd::FileDialog::new()
@@ -263,6 +315,7 @@ pub fn save_as(sender: &EventSender, items: Vec<Item>, format: ImageFormat) {
         in_background(sender, move || match save(&items, &target) {
             Ok(first) => Done::Saved {
                 count: items.len(),
+                videos: videos(&items),
                 first,
             },
             Err(e) => Done::Failed(format!("Could not save: {e}")),
@@ -290,17 +343,16 @@ fn format_of(path: &Path) -> Option<ImageFormat> {
 /// `path` with an extension at its end, also if it seems to have another.
 /// The dialog didn't ask about replacing that file, so it is one that
 /// doesn't exist yet.
-fn with_extension(path: &Path, format: ImageFormat) -> PathBuf {
+fn with_extension(path: &Path, extension: &str) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    unused(path.parent().unwrap_or(Path::new("")), &name, format)
+    unused(path.parent().unwrap_or(Path::new("")), &name, extension)
 }
 
 /// A file in `dir` that doesn't exist yet, called `stem` or nearly so.
-fn unused(dir: &Path, stem: &str, format: ImageFormat) -> PathBuf {
-    let extension = format.extension();
+fn unused(dir: &Path, stem: &str, extension: &str) -> PathBuf {
     let mut path = dir.join(format!("{stem}.{extension}"));
     let mut n = 2;
     while path.exists() {
@@ -316,16 +368,27 @@ fn save(items: &[Item], target: &Target) -> Result<PathBuf, String> {
     for item in items {
         let (path, format) = match target {
             Target::File(path, format) => (path.clone(), *format),
-            Target::Folder(dir, format) => (unused(dir, &item.stem(), *format), *format),
+            Target::Folder(dir, format) => {
+                let extension = if item.is_video() {
+                    item.extension()
+                } else {
+                    format.extension()
+                };
+                (unused(dir, &item.stem(), extension), *format)
+            }
         };
         // What the library has is as it was taken, for good.
         if let (Ok(to), Ok(own)) = (path.canonicalize(), item.file.canonicalize())
             && to == own
         {
-            return Err("that is the screenshot itself; pick another name".into());
+            return Err("that is the file in the library itself; pick another name".into());
         }
-        let bytes = encode(item.render()?.into_owned(), format)?;
-        write(&path, &bytes).map_err(|e| {
+        let written = if item.is_video() {
+            write_with(&path, |to| fs::copy(&item.file, to).map(|_| ()))
+        } else {
+            write(&path, &encode(item.render()?.into_owned(), format)?)
+        };
+        written.map_err(|e| {
             tracing::warn!(error = %e, "could not write a copy");
             format!("{}: {e}", path.display())
         })?;
@@ -489,15 +552,39 @@ mod tests {
     }
 
     #[test]
+    fn videos_are_saved_as_they_are() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let file = dir.path().join("talk.MP4");
+        fs::write(&file, "a video").expect("write");
+        let video = Item {
+            file: file.clone(),
+            edited_at: None,
+            image: None,
+        };
+        let picture = Item::edited(original(dir.path()), true, blue());
+        assert!(video.is_video() && !picture.is_video());
+        assert_eq!(videos(&[video.clone(), picture.clone()]), 1);
+        let out = dir.path().join("out");
+        let target = Target::Folder(out.clone(), ImageFormat::Webp);
+        save(&[video.clone(), picture], &target).expect("save");
+        assert_eq!(fs::read(out.join("talk.MP4")).expect("read"), b"a video");
+        assert!(out.join("2026-12-22_App.webp").is_file());
+
+        let target = Target::File(file.clone(), ImageFormat::Png);
+        assert!(save(&[video], &target).is_err(), "it is the same file");
+        assert_eq!(fs::read(&file).expect("read"), b"a video");
+    }
+
+    #[test]
     fn a_name_without_an_extension_gets_one() {
         let dir = tempfile::tempdir().expect("a folder");
         let path = dir.path().join("v1.2");
         assert_eq!(format_of(&path), None);
-        let with = with_extension(&path, ImageFormat::Webp);
+        let with = with_extension(&path, "webp");
         assert_eq!(with, dir.path().join("v1.2.webp"));
         fs::write(&with, "x").expect("write");
         assert_eq!(
-            with_extension(&path, ImageFormat::Webp),
+            with_extension(&path, "webp"),
             dir.path().join("v1.2 (2).webp")
         );
         assert_eq!(format_of(Path::new("a.JPEG")), Some(ImageFormat::Jpeg));

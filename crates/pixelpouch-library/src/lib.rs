@@ -23,6 +23,10 @@
 //! [`annotations`] made in the editor are objects in the sidecar; copies and
 //! thumbnails have them drawn in, the original file never does.
 //!
+//! Videos (#149) are in the library too, as entries with a
+//! [`Record::duration`]. What is said of screenshots here goes for them as
+//! well, except that they have no annotations and no recognised text.
+//!
 //! [`Library::scan`] brings the index in line with the files when they were
 //! changed outside the app, and [`Library::rebuild`] makes it anew from the
 //! files and sidecars. [`relocate`] moves a library to another folder.
@@ -163,6 +167,16 @@ pub struct Record {
     pub edited_at: Option<SystemTime>,
     /// Id of its category, if it has one.
     pub category: Option<i64>,
+    /// How long it is, if it is a video; zero if its file doesn't say.
+    /// `None` for a screenshot.
+    pub duration: Option<Duration>,
+}
+
+impl Record {
+    #[must_use]
+    pub fn is_video(&self) -> bool {
+        self.duration.is_some()
+    }
 }
 
 /// A screenshot in the library.
@@ -192,6 +206,8 @@ pub struct PageQuery {
     /// `None` for the first page, else the previous page's [`Page::next`].
     pub after: Option<Cursor>,
     pub limit: u32,
+    /// Leave out videos.
+    pub images_only: bool,
 }
 
 /// One page of screenshots, newest first.
@@ -218,9 +234,13 @@ fn from_millis(ms: i64) -> SystemTime {
     }
 }
 
+fn duration_millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
 const COLUMNS: &str = "id, path, captured_at, width, height, file_size, source_app, \
                        window_title, capture_mode, content_hash, favourite, edited_at, \
-                       category_id";
+                       category_id, duration_ms";
 
 fn screenshot_from_row(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
     let mode: String = row.get(8)?;
@@ -246,6 +266,9 @@ fn screenshot_from_row(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
             favourite: row.get(10)?,
             edited_at: row.get::<_, Option<i64>>(11)?.map(from_millis),
             category: row.get(12)?,
+            duration: row
+                .get::<_, Option<i64>>(13)?
+                .map(|ms| Duration::from_millis(ms.try_into().unwrap_or_default())),
         },
     })
 }
@@ -269,7 +292,8 @@ impl OnConflict {
                  file_size = excluded.file_size, source_app = excluded.source_app, \
                  window_title = excluded.window_title, capture_mode = excluded.capture_mode, \
                  content_hash = excluded.content_hash, category_id = excluded.category_id, \
-                 modified_at = excluded.modified_at, in_sidecar = 0"
+                 modified_at = excluded.modified_at, duration_ms = excluded.duration_ms, \
+                 in_sidecar = 0"
             }
         }
     }
@@ -433,6 +457,7 @@ impl Library {
             favourite: false,
             edited_at: None,
             category,
+            duration: None,
         };
         // The file is safely on disk even if indexing fails; a rescan picks
         // it up. One running now may have done so already, with less to go
@@ -455,21 +480,28 @@ impl Library {
         format: ImageFormat,
         bytes: &[u8],
     ) -> Result<String> {
-        self.write_free_name(bytes, |n| {
-            format!(
-                "{}.{}",
-                layout::relative_stem(captured_at, label, n),
-                format.extension()
-            )
-        })
+        self.write_free_name(
+            |path| layout::write_new(path, bytes),
+            |n| {
+                format!(
+                    "{}.{}",
+                    layout::relative_stem(captured_at, label, n),
+                    format.extension()
+                )
+            },
+        )
     }
 
-    /// Writes `bytes` under the first free one of the relative paths
+    /// Has `write` make a file under the first free one of the relative paths
     /// `name(1)`, `name(2)`, … and returns it.
-    fn write_free_name(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
+    fn write_free_name(
+        &self,
+        write: impl Fn(&Path) -> std::io::Result<()>,
+        name: impl Fn(u32) -> String,
+    ) -> Result<String> {
         for n in 1..=MAX_SAME_NAME {
             let relative = name(n);
-            match layout::write_new(&layout::absolute(&self.root, &relative), bytes) {
+            match write(&layout::absolute(&self.root, &relative)) {
                 Ok(()) => return Ok(relative),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
@@ -514,8 +546,8 @@ impl Library {
             .prepare_cached(&format!(
                 "INSERT INTO screenshots (path, captured_at, width, height, file_size, \
                  source_app, window_title, capture_mode, content_hash, favourite, edited_at, \
-                 name, category_id, modified_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 name, category_id, modified_at, duration_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                  {} RETURNING id",
                 on_conflict.clause()
             ))
@@ -536,6 +568,7 @@ impl Library {
                 r.path.rsplit('/').next().unwrap_or_default(),
                 r.category,
                 modified_at,
+                r.duration.map(duration_millis),
             ],
             |row| row.get(0),
         )
@@ -553,6 +586,16 @@ impl Library {
             .optional()
             .map_err(db_err)?
             .ok_or(Error::ScreenshotNotFound(id))
+    }
+
+    /// How many of those in the library are videos.
+    pub fn count_videos(&self) -> Result<u64> {
+        self.conn
+            .query_row("SELECT count(duration_ms) FROM screenshots", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n.try_into().unwrap_or_default())
+            .map_err(db_err)
     }
 
     /// How many screenshots the library holds.
@@ -578,11 +621,12 @@ impl Library {
                 .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM screenshots \
                      WHERE (captured_at, id) < (?1, ?2) \
+                     AND (?4 = 0 OR duration_ms IS NULL) \
                      ORDER BY captured_at DESC, id DESC LIMIT ?3"
                 ))
                 .map_err(db_err)?;
             stmt.query_map(
-                params![after.captured_at, after.id, limit],
+                params![after.captured_at, after.id, limit, query.images_only],
                 screenshot_from_row,
             )
             .map_err(db_err)?
@@ -592,10 +636,11 @@ impl Library {
                 .conn
                 .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM screenshots \
+                     WHERE ?2 = 0 OR duration_ms IS NULL \
                      ORDER BY captured_at DESC, id DESC LIMIT ?1"
                 ))
                 .map_err(db_err)?;
-            stmt.query_map([limit], screenshot_from_row)
+            stmt.query_map(params![limit, query.images_only], screenshot_from_row)
                 .map_err(db_err)?
                 .collect::<rusqlite::Result<_>>()
         }

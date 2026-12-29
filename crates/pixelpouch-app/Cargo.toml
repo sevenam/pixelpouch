@@ -38,6 +38,7 @@ bytemuck.workspace = true
 rayon.workspace = true
 jiff.workspace = true
 notify.workspace = true
+open.workspace = true
 thread-priority.workspace = true
 ureq.workspace = true
 semver.workspace = true

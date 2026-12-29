@@ -217,6 +217,8 @@ struct LibraryState {
     /// Why the library could not be opened.
     error: Option<String>,
     count: Option<u64>,
+    /// How many of those are videos.
+    videos: u64,
     grid: Grid,
     /// The grid shows favourites only. Not kept between sessions, so the
     /// library never opens looking emptier than it is.
@@ -255,6 +257,7 @@ fn to_open(library: &Library, last_viewed: Option<&str>) -> Option<i64> {
         let query = PageQuery {
             after: None,
             limit: 1,
+            images_only: true,
         };
         let page = library
             .page(&query)
@@ -322,6 +325,22 @@ fn screenshots(n: usize) -> String {
     } else {
         format!("{n} screenshots")
     }
+}
+
+/// What to call `n` of which so many are videos: "2 videos",
+/// "3 screenshots and videos".
+fn items(n: usize, videos: usize) -> String {
+    match (n, videos) {
+        (_, 0) => screenshots(n),
+        (1, 1) => "1 video".to_owned(),
+        _ if n == videos => format!("{n} videos"),
+        _ => format!("{n} screenshots and videos"),
+    }
+}
+
+/// [`items`], for these.
+fn items_of(list: &[Screenshot]) -> String {
+    items(list.len(), list.iter().filter(|s| s.is_video()).count())
 }
 
 /// "1 file", "3 files".
@@ -433,6 +452,7 @@ impl LibraryState {
             searched: Instant::now(),
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             count: None,
+            videos: 0,
             grid: Grid::default(),
             favourites_only: false,
             filter: Filter::default(),
@@ -461,8 +481,21 @@ impl LibraryState {
                 .ok()
         });
         if let Some(reader) = &self.reader {
+            self.videos = reader.count_videos().unwrap_or_default();
             self.labels.reload(reader);
         }
+    }
+
+    /// Says how much is in the library.
+    fn contents(&self) -> String {
+        let number = |n| usize::try_from(n).unwrap_or(usize::MAX);
+        items(number(self.count.unwrap_or_default()), number(self.videos))
+    }
+
+    /// What to call the ones with these ids.
+    fn items_with(&self, ids: &[i64]) -> String {
+        let found = self.reader.as_ref().and_then(|r| r.get_many(ids).ok());
+        found.map_or_else(|| screenshots(ids.len()), |found| items_of(&found))
     }
 
     /// Starts or stops reading the text in screenshots.
@@ -570,10 +603,7 @@ impl LibraryState {
                 self.recent.deselect();
                 self.filter = Filter::default();
                 self.refresh();
-                let mut text = format!(
-                    "Rebuilt the index with {}.",
-                    screenshots(report.screenshots)
-                );
+                let mut text = format!("Rebuilt the index with {}.", self.contents());
                 if !report.unreadable.is_empty() {
                     let _ = write!(
                         text,
@@ -1288,9 +1318,8 @@ impl PixelPouchApp {
         let Some(prompt) = &self.location_prompt else {
             return;
         };
-        let count = usize::try_from(self.library.count.unwrap_or_default()).unwrap_or(usize::MAX);
         let current = &self.settings.library_dir;
-        let Some(answer) = prompt.show(ctx, current, &screenshots(count)) else {
+        let Some(answer) = prompt.show(ctx, current, &self.library.contents()) else {
             return;
         };
         self.location_prompt = None;
@@ -2458,7 +2487,10 @@ impl PixelPouchApp {
         // Read the focused screenshot ahead, so the editor opens on it at
         // once, unless it is open there already.
         let edited = self.editor.as_ref().map(|e| e.screenshot().id);
-        if let Some(focused) = grid.focused().filter(|s| Some(s.id) != edited) {
+        if let Some(focused) = grid
+            .focused()
+            .filter(|s| Some(s.id) != edited && !s.is_video())
+        {
             loader.want(reader, &[focused]);
         }
         thumbs.end_frame();
@@ -2492,11 +2524,8 @@ impl PixelPouchApp {
             ui.monospace(self.settings.library_dir.display().to_string());
         });
         ui.horizontal(|ui| {
-            if let Some(count) = self.library.count {
-                ui.label(format!(
-                    "{} in the library.",
-                    screenshots(usize::try_from(count).unwrap_or(usize::MAX))
-                ));
+            if self.library.count.is_some() {
+                ui.label(format!("{} in the library.", self.library.contents()));
             }
             // A new capture alone is done before anyone could read this.
             if let Some(text_reader::Status::Ready {
@@ -2545,8 +2574,16 @@ impl PixelPouchApp {
         };
         match command {
             Command::Open(id) => {
-                self.awaited = None;
-                self.open_in_editor(ctx, id);
+                if let Some(video) = reader.get(id).ok().filter(|s| s.is_video()) {
+                    let sender = self.sender.clone();
+                    library_actions::play(reader.file_path(&video), move |error| {
+                        let error = format!("Could not open the video: {error}");
+                        sender.send(Event::Shared(Done::Failed(error)));
+                    });
+                } else {
+                    self.awaited = None;
+                    self.open_in_editor(ctx, id);
+                }
             }
             Command::Share(share, items) => {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
@@ -2661,7 +2698,7 @@ impl PixelPouchApp {
     /// Copies screenshots, or saves copies, as `asked` for then.
     fn share(&mut self, share: Share, items: Vec<Item>, asked: Instant) {
         match (share, items.as_slice()) {
-            (Share::Copy, [one]) => {
+            (Share::Copy, [one]) if !one.is_video() => {
                 let result = one
                     .render()
                     .and_then(|image| self.clipboard.copy_image(&image));
@@ -2679,7 +2716,11 @@ impl PixelPouchApp {
     /// Something shared in the background is ready.
     fn shared(&mut self, done: Done) {
         self.library.notice = Some(match done {
-            Done::Files { files, as_text } => {
+            Done::Files {
+                files,
+                videos,
+                as_text,
+            } => {
                 let count = files.len();
                 if as_text {
                     let paths: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
@@ -2695,15 +2736,25 @@ impl PixelPouchApp {
                 } else {
                     let result = self.clipboard.copy_files(&files);
                     let what = if count == 1 { "a file" } else { "files" };
-                    copied(result, &format!("Copied {} as {what}.", screenshots(count)))
+                    copied(
+                        result,
+                        &format!("Copied {} as {what}.", items(count, videos)),
+                    )
                 }
             }
-            Done::Saved { count: 1, first } => {
-                Notice::new(format!("Saved {}.", first.display()), false)
-            }
-            Done::Saved { count, first } => {
+            Done::Saved {
+                count: 1, first, ..
+            } => Notice::new(format!("Saved {}.", first.display()), false),
+            Done::Saved {
+                count,
+                videos,
+                first,
+            } => {
                 let folder = first.parent().unwrap_or(&first).display();
-                Notice::new(format!("Saved {} in {folder}.", screenshots(count)), false)
+                Notice::new(
+                    format!("Saved {} in {folder}.", items(count, videos)),
+                    false,
+                )
             }
             Done::Failed(error) => {
                 tracing::warn!("could not share");
@@ -2748,10 +2799,11 @@ impl PixelPouchApp {
                 let name = category
                     .and_then(|c| self.library.labels.get(Kind::Category, c))
                     .map(|c| c.name.clone());
+                let what = self.library.items_with(ids);
                 self.library.notice = Some(Notice::new(
                     match name {
-                        Some(name) => format!("Put {} in {name}.", screenshots(ids.len())),
-                        None => format!("Took {} out of their categories.", screenshots(ids.len())),
+                        Some(name) => format!("Put {what} in {name}."),
+                        None => format!("Took {what} out of their categories."),
                     },
                     false,
                 ));
@@ -2776,8 +2828,9 @@ impl PixelPouchApp {
         self.library.refresh();
         match result {
             Ok(()) if ids.len() > 1 => {
+                let what = self.library.items_with(ids);
                 self.library.notice = Some(Notice::new(
-                    format!("Tagged {} \"{}\".", screenshots(ids.len()), name.trim()),
+                    format!("Tagged {what} \"{}\".", name.trim()),
                     false,
                 ));
             }
@@ -2864,9 +2917,14 @@ impl PixelPouchApp {
                 ""
             };
             ui.heading(if n == 1 {
-                format!("Delete this screenshot{for_good}?")
+                let what = if pending.items[0].is_video() {
+                    "video"
+                } else {
+                    "screenshot"
+                };
+                format!("Delete this {what}{for_good}?")
             } else {
-                format!("Delete {n} screenshots{for_good}?")
+                format!("Delete {}{for_good}?", items_of(&pending.items))
             });
             ui.add_space(4.0);
             // Which one, as another may be open in the editor.
@@ -2921,6 +2979,11 @@ impl PixelPouchApp {
             return;
         };
         let ids: Vec<i64> = items.iter().map(|s| s.id).collect();
+        let video_ids: Vec<i64> = items
+            .iter()
+            .filter(|s| s.is_video())
+            .map(|s| s.id)
+            .collect();
         let edited = self
             .editor
             .as_ref()
@@ -2993,11 +3056,17 @@ impl PixelPouchApp {
         }
         if let Some(first) = errors.first() {
             self.library.notice = Some(Notice::new(
-                format!("Could not delete {}: {first}", screenshots(errors.len())),
+                format!("Could not delete {}: {first}", files(errors.len())),
                 true,
             ));
         } else if !gone.is_empty() {
-            let text = format!("Deleted {}.", screenshots(gone.len()));
+            let text = format!(
+                "Deleted {}.",
+                self::items(
+                    gone.len(),
+                    gone.iter().filter(|id| video_ids.contains(id)).count()
+                )
+            );
             self.library.notice = Some(Notice {
                 undo: no_trash.is_none() && self.library.deleted.is_some(),
                 ..Notice::new(text, false)
@@ -3016,11 +3085,14 @@ impl PixelPouchApp {
         let mut next = beside;
         if let (Some(index), Some(reader)) = (place, &self.library.reader) {
             let grid = &mut self.library.grid;
-            let count = grid.len(reader);
-            if let Some(id) = grid
-                .get(reader, index.min(count.saturating_sub(1)))
-                .map(|s| s.id)
-            {
+            let index = if self.section == Section::Editor {
+                // It can't open videos.
+                grid.image_from(reader, index, true)
+                    .or_else(|| grid.image_from(reader, index, false))
+            } else {
+                grid.len(reader).checked_sub(1).map(|last| index.min(last))
+            };
+            if let Some(id) = index.and_then(|i| grid.get(reader, i)).map(|s| s.id) {
                 grid.select_only(id);
                 next = Some(id);
             }
@@ -3046,7 +3118,7 @@ impl PixelPouchApp {
         match result {
             Ok(()) => {
                 state.notice = Some(Notice::new(
-                    format!("Brought back {}.", screenshots(ids.len())),
+                    format!("Brought back {}.", state.items_with(&ids)),
                     false,
                 ));
             }
@@ -3609,6 +3681,7 @@ mod tests {
         let query = PageQuery {
             after: None,
             limit: 10,
+            images_only: false,
         };
         let all = reader.page(&query).expect("page").items;
         // For good, to leave the trash alone.
@@ -3638,6 +3711,36 @@ mod tests {
         delete(&mut app, &[4]);
         assert_eq!(opened(&app), None);
         assert_eq!(app.section, Section::Library);
+    }
+
+    #[test]
+    fn the_editor_passes_over_videos() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        capture(&mut app, &ctx, 0);
+        wait_for_saves(&mut app, &ctx, 1);
+        let saved = last_saved(&app);
+        let reader = app.library.reader.as_ref().expect("a library");
+        let image = reader.get(saved).expect("get");
+        let mut video = image.record.clone();
+        video.path = "talk.mp4".into();
+        video.captured_at += Duration::from_mins(1);
+        video.duration = Some(Duration::from_secs(5));
+        reader.insert(&video).expect("insert");
+        assert_eq!(to_open(reader, None), Some(image.id), "the video is newer");
+        app.library.refresh();
+        assert_eq!(app.library.contents(), "2 screenshots and videos");
+
+        app.open_in_editor(&ctx, image.id);
+        let pending = PendingDelete {
+            items: vec![image],
+            no_trash: Some(String::new()),
+        };
+        app.delete_screenshots(&ctx, pending);
+        assert_eq!(opened(&app), None);
+        assert_eq!(app.section, Section::Library);
+        assert_eq!(app.library.contents(), "1 video");
     }
 
     #[test]

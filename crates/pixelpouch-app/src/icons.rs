@@ -22,6 +22,11 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// The font for painting [`Icon::unicode`] this large.
+pub fn font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name(FAMILY.into()))
+}
+
 /// An icon to put on a button, alone or as `(icon(…), "text")`.
 pub fn icon(icon: Icon) -> RichText {
     RichText::new(icon.unicode())
