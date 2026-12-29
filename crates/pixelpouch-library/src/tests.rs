@@ -428,3 +428,36 @@ fn a_broken_index_can_be_set_aside() {
     assert_eq!(report.added.len(), 1);
     assert_eq!(lib.get(report.added[0]).expect("get").record, saved.record);
 }
+
+#[test]
+fn a_recording_is_saved_like_a_capture() {
+    let (_dir, mut lib) = library();
+    let outside = tempfile::tempdir().expect("dir");
+    let file = outside.path().join("made just now.mp4");
+    let bytes = include_bytes!("../../pixelpouch-video/tests/files/red-blue.mp4");
+    std::fs::write(&file, bytes).expect("write");
+    let video = |app: Option<&str>| NewVideo {
+        file: file.clone(),
+        captured_at: at(1_790_000_000),
+        mode: CaptureMode::Window,
+        source_app: app.map(str::to_owned),
+        window_title: Some("A film".to_owned()),
+    };
+    let saved = lib.save_video(&video(Some("Player"))).expect("save");
+    assert!(saved.path.ends_with("_Player.mp4"), "{}", saved.path);
+    assert_eq!((saved.width, saved.height), (320, 240));
+    assert_eq!(saved.duration, Some(Duration::from_secs(2)));
+    assert_eq!(saved.captured_at, at(1_790_000_000));
+    assert_eq!(saved.window_title.as_deref(), Some("A film"));
+    assert_eq!(lib.get(saved.id).expect("get"), saved);
+    let copy = std::fs::read(lib.file_path(&saved)).expect("read");
+    assert!(copy == bytes && file.exists());
+
+    let unnamed = lib.save_video(&video(None)).expect("save");
+    assert!(unnamed.path.ends_with("_window.mp4"), "{}", unnamed.path);
+    assert!(lib.scan(&Task::QUIET).expect("scan").is_unchanged());
+
+    std::fs::write(&file, b"cut off").expect("write");
+    assert!(lib.save_video(&video(None)).is_err());
+    assert_eq!(lib.count().expect("count"), 2);
+}

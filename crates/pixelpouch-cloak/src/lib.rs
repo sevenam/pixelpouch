@@ -18,11 +18,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, GetWindowTextW, HC_ACTION, HHOOK, SET_WINDOW_POS_FLAGS,
+    CWPSTRUCT, CallNextHookEx, FindWindowW, GetWindowTextW, HC_ACTION, HHOOK, SET_WINDOW_POS_FLAGS,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_SHOWWINDOW,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
+    WDA_EXCLUDEFROMCAPTURE, WH_CALLWNDPROC, WM_SHOWWINDOW,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING};
 
 thread_local! {
     static WINDOWS: RefCell<Vec<Window>> = const { RefCell::new(Vec::new()) };
@@ -94,6 +95,19 @@ impl Drop for Cloak {
                 set_cloaked(handle, false);
             }
         }
+    }
+}
+
+/// Keeps the window with this title, which belongs to this process, out of
+/// every screenshot and recording, though the user sees it. Returns whether
+/// that worked: it takes Windows 10 version 2004.
+#[must_use]
+pub fn keep_out_of_captures(title: &str) -> bool {
+    // SAFETY: only takes a string and a handle, which may even be stale.
+    unsafe {
+        FindWindowW(None, &HSTRING::from(title))
+            .and_then(|window| SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE))
+            .is_ok()
     }
 }
 
@@ -171,10 +185,10 @@ fn set_cloaked(window: HWND, cloaked: bool) {
 mod tests {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GW_HWNDNEXT, GetWindow, IsWindowVisible, SW_SHOWNOACTIVATE,
-        ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GW_HWNDNEXT, GetWindow, GetWindowDisplayAffinity,
+        IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
     };
-    use windows::core::{HSTRING, w};
+    use windows::core::w;
 
     use super::*;
 
@@ -223,6 +237,19 @@ mod tests {
         for window in [one, two, other, later] {
             unsafe { DestroyWindow(window) }.expect("destroy");
         }
+    }
+
+    #[test]
+    fn a_window_can_be_kept_out_of_captures() {
+        assert!(!keep_out_of_captures("there is no such window"));
+        let window = show("secret");
+        assert!(keep_out_of_captures("secret"));
+        let mut affinity = 0;
+        unsafe {
+            GetWindowDisplayAffinity(window, &raw mut affinity).expect("affinity");
+            DestroyWindow(window).expect("destroy");
+        }
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
     }
 
     #[test]

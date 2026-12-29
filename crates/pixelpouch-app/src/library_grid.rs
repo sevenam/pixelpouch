@@ -1171,7 +1171,7 @@ pub fn paint_thumbnail(
 }
 
 /// How long a video is: `0:07`, `12:34` or `1:02:03`.
-fn length(duration: Duration) -> String {
+pub fn length(duration: Duration) -> String {
     let seconds = duration.as_millis().div_ceil(1000);
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {

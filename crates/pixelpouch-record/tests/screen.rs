@@ -1,0 +1,64 @@
+//! Records the real screen. The other systems can't yet.
+#![cfg(windows)]
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use pixelpouch_capture::{CaptureBackend as _, CaptureOptions, Rect};
+use pixelpouch_record::{Options, Recorder};
+
+#[test]
+fn the_video_shows_the_screen() {
+    let dir = tempfile::tempdir().expect("dir");
+    let area = Rect::new(20, 10, 641, 401);
+    let path = dir.path().join("recording.part");
+    let options = Options {
+        area,
+        cursor: true,
+        path: path.clone(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let recorder = Recorder::start(options, move || tx.send(()).expect("send")).expect("start");
+    let start = Instant::now();
+    while recorder.elapsed().is_none() {
+        assert!(!recorder.has_ended(), "{:?}", recorder.finish());
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "it doesn't begin"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    recorder.stop();
+    rx.recv_timeout(Duration::from_secs(20)).expect("end");
+    let recording = recorder.finish().expect("recording");
+    assert!(recording.cut_short.is_none(), "{:?}", recording.cut_short);
+    assert_eq!((recording.width, recording.height), (640, 400));
+
+    let video = path.with_extension("mp4");
+    std::fs::rename(&recording.path, &video).expect("the file is closed");
+    let info = pixelpouch_video::info(&video).expect("info");
+    assert_eq!((info.width, info.height), (640, 400));
+    let length = info.duration.expect("duration");
+    println!(
+        "{length:?}, {} bytes",
+        video.metadata().expect("file").len()
+    );
+    assert!(length.abs_diff(recording.duration) < Duration::from_millis(100));
+    assert!(length > Duration::from_millis(1900) && length < Duration::from_secs(3));
+
+    // Nothing moves on the screen but maybe a clock or the cursor.
+    let seen = pixelpouch_capture::default_backend()
+        .capture_rect(area, &CaptureOptions::default())
+        .expect("screenshot");
+    let frame = pixelpouch_video::frame(&video).expect("frame");
+    let differing = frame
+        .enumerate_pixels()
+        .filter(|(x, y, p)| {
+            let expected = seen.image.get_pixel(*x, *y);
+            (0..3).any(|c| p[c].abs_diff(expected[c]) > 24)
+        })
+        .count();
+    println!("{differing} pixels differ");
+    assert!(differing < 640 * 400 / 20, "{differing} pixels differ");
+}

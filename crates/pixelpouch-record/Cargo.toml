@@ -1,0 +1,47 @@
+[package]
+name = "pixelpouch-record"
+description = "Records a part of the screen to a video file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pixelpouch-capture.workspace = true
+pixelpouch-core.workspace = true
+pixelpouch-cursor.workspace = true
+fast_image_resize.workspace = true
+image.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+] }
+
+[dev-dependencies]
+pixelpouch-video.workspace = true
+tempfile.workspace = true
+
+# The workspace's lints, except that `unsafe` is denied rather than forbidden:
+# the parts that talk to Windows allow it.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "warn"
+dbg_macro = "warn"

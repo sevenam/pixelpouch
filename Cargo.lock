@@ -4047,6 +4047,7 @@ dependencies = [
  "pixelpouch-editor",
  "pixelpouch-library",
  "pixelpouch-ocr",
+ "pixelpouch-record",
  "pollster",
  "rayon",
  "rfd",
@@ -4200,6 +4201,22 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-vision",
  "pixelpouch-core",
+ "tracing",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "pixelpouch-record"
+version = "0.4.0"
+dependencies = [
+ "fast_image_resize",
+ "image",
+ "pixelpouch-capture",
+ "pixelpouch-core",
+ "pixelpouch-cursor",
+ "pixelpouch-video",
+ "rayon",
+ "tempfile",
  "tracing",
  "windows 0.62.2",
 ]

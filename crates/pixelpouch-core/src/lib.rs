@@ -96,6 +96,10 @@ pub enum Error {
     #[error("video error: {0}")]
     Video(String),
 
+    /// The screen could not be recorded.
+    #[error("{0}")]
+    Recording(String),
+
     /// The annotations on a screenshot could not be read or saved.
     #[error("{0}")]
     Annotations(String),

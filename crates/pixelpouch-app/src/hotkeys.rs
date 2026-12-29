@@ -23,18 +23,33 @@ pub enum Slot {
     Window,
     FullScreen,
     LastRegion,
+    /// These also stop a recording.
+    RecordRegion,
+    RecordWindow,
+    RecordFullScreen,
     /// The Print Screen key on Windows, for a region capture.
     PrintScreen,
 }
 
 impl Slot {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Region,
         Self::Window,
         Self::FullScreen,
         Self::LastRegion,
+        Self::RecordRegion,
+        Self::RecordWindow,
+        Self::RecordFullScreen,
         Self::PrintScreen,
     ];
+
+    /// Whether this system can do what it is for.
+    pub fn is_supported(self) -> bool {
+        match self {
+            Self::PrintScreen => cfg!(windows),
+            _ => pixelpouch_record::SUPPORTED || !self.capture_kind().records(),
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -42,6 +57,9 @@ impl Slot {
             Self::Window => "Capture window",
             Self::FullScreen => "Capture full screen",
             Self::LastRegion => "Capture last region",
+            Self::RecordRegion => "Record region",
+            Self::RecordWindow => "Record window",
+            Self::RecordFullScreen => "Record full screen",
             Self::PrintScreen => "Print Screen",
         }
     }
@@ -52,6 +70,9 @@ impl Slot {
             Self::Window => CaptureKind::Window,
             Self::FullScreen => CaptureKind::FullScreen,
             Self::LastRegion => CaptureKind::LastRegion,
+            Self::RecordRegion => CaptureKind::RecordRegion,
+            Self::RecordWindow => CaptureKind::RecordWindow,
+            Self::RecordFullScreen => CaptureKind::RecordFullScreen,
         }
     }
 
@@ -61,12 +82,18 @@ impl Slot {
 
     /// The accelerator text for this slot; empty when unbound.
     fn binding(self, keys: &Hotkeys) -> &str {
+        if !self.is_supported() {
+            return "";
+        }
         match self {
             Self::Region => &keys.capture_region,
             Self::Window => &keys.capture_window,
             Self::FullScreen => &keys.capture_fullscreen,
             Self::LastRegion => &keys.capture_last_region,
-            Self::PrintScreen if cfg!(windows) && keys.print_screen => "PrintScreen",
+            Self::RecordRegion => &keys.record_region,
+            Self::RecordWindow => &keys.record_window,
+            Self::RecordFullScreen => &keys.record_fullscreen,
+            Self::PrintScreen if keys.print_screen => "PrintScreen",
             Self::PrintScreen => "",
         }
     }
@@ -104,7 +131,7 @@ impl Status {
 
 /// Parses every slot's binding. Duplicates of an earlier slot are reported
 /// rather than registered twice.
-pub fn plan(keys: &Hotkeys) -> [(Slot, Result<HotKey, Status>); 5] {
+pub fn plan(keys: &Hotkeys) -> [(Slot, Result<HotKey, Status>); 8] {
     let mut parsed: Vec<(Slot, HotKey)> = Vec::new();
     Slot::ALL.map(|slot| {
         let text = slot.binding(keys).trim();
@@ -185,7 +212,7 @@ pub struct HotkeyService {
     note: Option<Note>,
     registered: Vec<(Slot, HotKey)>,
     applied: Option<Hotkeys>,
-    status: [Status; 5],
+    status: [Status; 8],
 }
 
 /// A remark about hotkeys as a whole.
@@ -224,7 +251,7 @@ impl HotkeyService {
                     Ok(key) => Some((slot, Some(key))),
                     // Still registered, so it can be bound in the desktop's
                     // settings; only a slot the user emptied is left out.
-                    Err(Status::Unbound) if slot != Slot::LastRegion => None,
+                    Err(Status::Unbound) if !offered_unbound(slot) => None,
                     Err(_) => Some((slot, None)),
                 })
                 .collect();
@@ -286,7 +313,7 @@ impl HotkeyService {
             let wanted = match slot {
                 Slot::PrintScreen => false,
                 // Registered without a key; see `new`.
-                Slot::LastRegion => true,
+                _ if offered_unbound(slot) => true,
                 _ => suggested,
             };
             self.status[slot.index()] = match &state {
@@ -378,6 +405,11 @@ impl HotkeyService {
     }
 }
 
+/// Whether the desktop's settings list it also if there is no key for it yet.
+fn offered_unbound(slot: Slot) -> bool {
+    slot.is_supported() && (slot == Slot::LastRegion || slot.capture_kind().records())
+}
+
 /// X11 key grabs don't reach Wayland apps; say how to bind a shortcut there.
 fn wayland_note() -> Option<String> {
     DisplayServer::current().is_wayland().then(|| {
@@ -402,13 +434,15 @@ mod tests {
             capture_fullscreen: fullscreen.to_owned(),
             capture_last_region: String::new(),
             print_screen: false,
+            ..Hotkeys::default()
         }
     }
 
     #[test]
     fn defaults_parse_and_do_not_clash() {
         for (slot, result) in plan(&Hotkeys::default()) {
-            if matches!(slot, Slot::LastRegion | Slot::PrintScreen) {
+            if matches!(slot, Slot::LastRegion | Slot::PrintScreen) || slot.capture_kind().records()
+            {
                 assert_eq!(result, Err(Status::Unbound));
             } else {
                 assert!(result.is_ok(), "{slot:?}: {result:?}");
@@ -482,6 +516,16 @@ mod tests {
         keys.capture_last_region = keys.capture_region.clone();
         let (_, planned) = plan(&keys)[Slot::LastRegion.index()].clone();
         assert_eq!(planned, Err(Status::Duplicate(Slot::Region)));
+    }
+
+    #[test]
+    fn recording_can_be_bound_where_it_is_possible() {
+        let keys = Hotkeys {
+            record_region: "Ctrl+Shift+7".to_owned(),
+            ..Hotkeys::default()
+        };
+        let (_, planned) = plan(&keys)[Slot::RecordRegion.index()].clone();
+        assert_eq!(planned.is_ok(), pixelpouch_record::SUPPORTED);
     }
 
     #[test]

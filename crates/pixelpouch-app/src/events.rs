@@ -41,6 +41,9 @@ impl Request {
             Self::Capture(CaptureKind::Window) => "capture window",
             Self::Capture(CaptureKind::FullScreen) => "capture fullscreen",
             Self::Capture(CaptureKind::LastRegion) => "capture last-region",
+            Self::Capture(CaptureKind::RecordRegion) => "capture record-region",
+            Self::Capture(CaptureKind::RecordWindow) => "capture record-window",
+            Self::Capture(CaptureKind::RecordFullScreen) => "capture record-fullscreen",
             Self::Delay(seconds) => return format!("delay {seconds}"),
             Self::Show => "show",
             Self::Open(Section::Library) => "open library",
@@ -124,6 +127,10 @@ pub enum Event {
     Updates(crate::updates::Status),
     /// The user has allowed PixelPouch to record the screen (macOS).
     ScreenAllowed,
+    /// The recorder is done with its file.
+    RecordingEnded,
+    /// A recording is in the library, or why it isn't.
+    RecordingSaved(Box<crate::recording::Saved>),
     /// Moving the library to another folder got further.
     Move(Box<MoveNews>),
 }
@@ -200,6 +207,9 @@ mod tests {
             Request::Capture(CaptureKind::Window),
             Request::Capture(CaptureKind::FullScreen),
             Request::Capture(CaptureKind::LastRegion),
+            Request::Capture(CaptureKind::RecordRegion),
+            Request::Capture(CaptureKind::RecordWindow),
+            Request::Capture(CaptureKind::RecordFullScreen),
             Request::Delay(3),
             Request::Show,
             Request::Open(Section::Library),

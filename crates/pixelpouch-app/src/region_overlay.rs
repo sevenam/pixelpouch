@@ -184,6 +184,8 @@ struct State {
     /// Frozen image of each monitor, uploaded on first use.
     textures: Vec<Option<egui::TextureHandle>>,
     confirm_on_release: bool,
+    /// The area is going to be recorded.
+    recording: bool,
     /// The window (by monitor index) that started the current drag.
     drag_owner: Option<usize>,
     /// The window (by monitor index) that last asked for keyboard focus.
@@ -234,6 +236,7 @@ impl RegionOverlay {
         frozen: FrozenDesktop,
         picker: Option<WindowPicker>,
         confirm_on_release: bool,
+        recording: bool,
     ) -> Self {
         let n = frozen.monitors().len();
         let state = State {
@@ -241,6 +244,7 @@ impl RegionOverlay {
             frozen,
             textures: vec![None; n],
             confirm_on_release,
+            recording,
             drag_owner: None,
             focused: None,
             misplaced_warned: vec![false; n],
@@ -270,7 +274,7 @@ impl RegionOverlay {
     /// An overlay that only flashes `area`, for captures taken without
     /// selecting anything.
     pub fn flash_only(frozen: FrozenDesktop, area: Rect) -> Self {
-        let overlay = Self::new(frozen, None, true);
+        let overlay = Self::new(frozen, None, true, false);
         overlay.begin_flash(area, 0);
         overlay
     }
@@ -939,18 +943,15 @@ impl State {
     }
 
     fn paint_hint(&self, painter: &egui::Painter, screen: egui::Rect) {
+        let verb = if self.recording { "record" } else { "capture" };
         let text = if self.picker.is_some() {
-            "Click a window to capture it  ·  Drag to select an area  ·  Esc to cancel"
+            format!("Click a window to {verb} it  ·  Drag to select an area  ·  Esc to cancel")
         } else if self.confirm_on_release {
-            "Drag to capture an area  ·  Esc to cancel"
+            format!("Drag to {verb} an area  ·  Esc to cancel")
         } else {
-            "Drag to select an area  ·  Enter to capture  ·  Esc to cancel"
+            format!("Drag to select an area  ·  Enter to {verb}  ·  Esc to cancel")
         };
-        let galley = painter.layout_no_wrap(
-            text.to_owned(),
-            egui::FontId::proportional(15.0),
-            Color32::WHITE,
-        );
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.0), Color32::WHITE);
         let pad = vec2(10.0, 6.0);
         let size = galley.size() + 2.0 * pad;
         let min = pos2(screen.center().x - size.x / 2.0, screen.min.y + 24.0);

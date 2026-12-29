@@ -237,6 +237,12 @@ fn probe_video(file: &Path) -> Result<Probe> {
     })
 }
 
+/// The index entry for a file outside the library, as far as the file itself
+/// tells.
+pub(crate) fn describe_file(file: &Path) -> Result<Record> {
+    Ok(describe("", None, &probe(file)?, None))
+}
+
 /// The index entry for a file: from its sidecar, else what its name says,
 /// else as an image from elsewhere. Its category isn't filled in.
 fn describe(path: &str, modified: Option<i64>, probe: &Probe, sidecar: Option<&Sidecar>) -> Record {

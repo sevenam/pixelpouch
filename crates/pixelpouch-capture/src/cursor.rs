@@ -28,7 +28,7 @@ pub(crate) fn wanted(
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap
 )]
-pub(crate) fn draw(cursor: &Cursor, image: &mut RgbaImage, shown: Rect) {
+pub fn draw(cursor: &Cursor, image: &mut RgbaImage, shown: Rect) {
     if shown.is_empty() {
         return;
     }

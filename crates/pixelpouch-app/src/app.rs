@@ -5,16 +5,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use pixelpouch_capture::{
-    Capture, CaptureBackend, CaptureOptions, DisplayServer, FrozenDesktop, WindowPicker, portal,
+    Capture, CaptureBackend, CaptureOptions, CapturedWindow, DisplayServer, FrozenDesktop,
+    WindowPicker, portal,
 };
 use pixelpouch_clipboard::Clipboard;
 use pixelpouch_core::selection::{self, Select, Selected};
 use pixelpouch_core::settings::{LibraryView, Settings, SettingsStore};
 use pixelpouch_editor::Tool;
 use pixelpouch_library::{
-    CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, PageQuery,
-    RebuildReport, SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer, layout,
-    move_to_trash,
+    CaptureMode, Deleted, Error, GroupBy, ImportReport, Kind, Library, NewCapture, NewVideo,
+    PageQuery, RebuildReport, SaveResult, ScanReport, Screenshot, SortBy, ViewQuery, Writer,
+    layout, move_to_trash,
 };
 
 use crate::countdown::Countdown;
@@ -28,11 +29,12 @@ use crate::image_loader::ImageLoader;
 use crate::instance;
 use crate::last_region;
 use crate::library_actions::{self, Command, LabelAction};
-use crate::library_grid::Grid;
+use crate::library_grid::{Grid, length};
 use crate::library_labels::{Filter, LabelUi, Labels};
 use crate::library_location::{Answer, MoveNews, Mover, Prompt};
 use crate::library_search::SearchUi;
 use crate::library_upkeep::{Activity, News, Upkeep};
+use crate::recording::{self, Recording};
 use crate::region_overlay::{Outcome, RegionOverlay};
 use crate::screen_access::{self, ScreenAccess};
 use crate::settings_ui::{self, LibraryRequest, LibraryStatus};
@@ -71,9 +73,30 @@ pub enum CaptureKind {
     /// The area that was selected last, without an overlay. Where that isn't
     /// possible, the same as [`Self::Region`].
     LastRegion,
+    /// Record a video rather than take a picture. While there is a recording,
+    /// asking for any of these stops it.
+    RecordRegion,
+    RecordWindow,
+    RecordFullScreen,
 }
 
 impl CaptureKind {
+    /// Whether it is for a video.
+    #[must_use]
+    pub fn records(self) -> bool {
+        self != self.of_picture()
+    }
+
+    /// The kind that takes a picture of the same area.
+    fn of_picture(self) -> Self {
+        match self {
+            Self::RecordRegion => Self::Region,
+            Self::RecordWindow => Self::Window,
+            Self::RecordFullScreen => Self::FullScreen,
+            _ => self,
+        }
+    }
+
     /// Parses the name used on the command line.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -82,6 +105,9 @@ impl CaptureKind {
             "window" => Some(Self::Window),
             "fullscreen" | "full-screen" | "screen" => Some(Self::FullScreen),
             "last-region" => Some(Self::LastRegion),
+            "record-region" => Some(Self::RecordRegion),
+            "record-window" => Some(Self::RecordWindow),
+            "record-fullscreen" => Some(Self::RecordFullScreen),
             _ => None,
         }
     }
@@ -153,12 +179,12 @@ fn portal_capture(kind: CaptureKind) -> pixelpouch_core::Result<PortalOutcome> {
             mode,
         )?)))
     };
-    match kind {
+    match kind.of_picture() {
         CaptureKind::FullScreen => Ok(PortalOutcome::Captured(portal::whole(portal::screenshot(
             portal::Mode::Screen,
         )?))),
         CaptureKind::Window => interactive(portal::Mode::InteractiveWindow),
-        CaptureKind::Region | CaptureKind::LastRegion => {
+        _ => {
             let monitors = portal::monitors();
             if portal::overlay_fits(&monitors) {
                 Ok(PortalOutcome::Frozen(portal::freeze(&monitors)?))
@@ -813,11 +839,19 @@ fn copied(result: Result<(), String>, what: &str) -> Notice {
 fn capture_mode(kind: CaptureKind, capture: &Capture) -> CaptureMode {
     if capture.window.is_some() {
         CaptureMode::Window
-    } else if kind == CaptureKind::FullScreen {
+    } else if kind.of_picture() == CaptureKind::FullScreen {
         CaptureMode::FullScreen
     } else {
         CaptureMode::Region
     }
+}
+
+/// What is known about the window that was captured.
+fn app_and_title(window: Option<CapturedWindow>) -> (Option<String>, Option<String>) {
+    window.map_or((None, None), |w| {
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        (non_empty(w.app_name), non_empty(w.title))
+    })
 }
 
 /// Snapshots the windows on screen right after freezing, so the overlay
@@ -905,6 +939,7 @@ pub struct PixelPouchApp {
     /// The program that waits for the current capture. It gets the capture
     /// instead of the library.
     caller: Option<Caller>,
+    recording: Option<Recording>,
     window: MainWindow,
     library: LibraryState,
     /// The screenshot being edited, which stays open while other sections
@@ -959,6 +994,8 @@ struct MainWindow {
     visible: bool,
     /// How it comes back after the current capture.
     after_capture: Return,
+    /// The same for the current recording.
+    after_recording: Return,
     handle: Option<MainWindowHandle>,
     /// It was hidden without winit knowing, to show it in the same place.
     #[cfg(windows)]
@@ -1098,6 +1135,7 @@ impl PixelPouchApp {
             capture_options: CaptureOptions::default(),
             captured_at: SystemTime::now(),
             caller: None,
+            recording: None,
             window: MainWindow {
                 visible: window_visible,
                 hide_after_first_frame: !window_visible,
@@ -1155,6 +1193,16 @@ impl PixelPouchApp {
                 }
                 Event::Saved(saved) => {
                     self.capture_saved(ctx, *saved);
+                    None
+                }
+                Event::RecordingEnded => {
+                    if let Some(recording) = &mut self.recording {
+                        recording.save(&self.settings.library_dir, &self.sender);
+                    }
+                    None
+                }
+                Event::RecordingSaved(saved) => {
+                    self.recording_saved(ctx, *saved);
                     None
                 }
                 Event::Upkeep(news) => {
@@ -1853,6 +1901,10 @@ impl PixelPouchApp {
         kind: CaptureKind,
         hide_main_window: bool,
     ) -> bool {
+        if kind.records() && self.recording.is_some() {
+            self.stop_recording(ctx);
+            return false;
+        }
         if let RegionCapture::Waiting { kind: waiting, .. } = self.region {
             if waiting == kind {
                 self.stop_waiting(ctx);
@@ -1883,6 +1935,11 @@ impl PixelPouchApp {
         }
         self.capture_options.include_cursor = cursor;
         self.capture_error = None;
+        if kind.records() && !pixelpouch_record::SUPPORTED {
+            self.capture_error = Some("recording isn't possible on this system yet".to_owned());
+            self.show_main_window(ctx);
+            return false;
+        }
         // Without the permission macOS would leave every window out of the
         // picture.
         if !self.screen_access.check(&self.sender) {
@@ -1962,7 +2019,8 @@ impl PixelPouchApp {
         match FrozenDesktop::capture(&backend, &self.capture_options) {
             Ok(frozen) => {
                 tracing::debug!(elapsed = ?start.elapsed(), "desktop frozen");
-                let picker = (kind == CaptureKind::Window).then(|| list_windows(&backend, &frozen));
+                let picker = (kind.of_picture() == CaptureKind::Window)
+                    .then(|| list_windows(&backend, &frozen));
                 self.capture_or_select(frozen, picker);
             }
             Err(e) => {
@@ -1976,7 +2034,7 @@ impl PixelPouchApp {
     /// Captures what the current kind of capture asks for, or shows the
     /// overlay if that has to be selected first.
     fn capture_or_select(&mut self, frozen: FrozenDesktop, picker: Option<WindowPicker>) {
-        let area = match self.capture_kind {
+        let area = match self.capture_kind.of_picture() {
             CaptureKind::FullScreen => Some(frozen.bounds()),
             CaptureKind::LastRegion => {
                 let monitors = frozen.monitors().iter().map(|m| &m.info);
@@ -1987,22 +2045,20 @@ impl PixelPouchApp {
                 }
                 area
             }
-            CaptureKind::Region | CaptureKind::Window => None,
+            _ => None,
         };
         let Some(area) = area else {
             self.region = RegionCapture::Selecting(Box::new(RegionOverlay::new(
                 frozen,
                 picker,
                 self.settings.capture.confirm_on_release,
+                self.capture_kind.records(),
             )));
             return;
         };
         self.region = match frozen.crop(area) {
             Ok(capture) => {
-                let flash = self
-                    .settings
-                    .capture
-                    .flash
+                let flash = (self.settings.capture.flash && !self.capture_kind.records())
                     .then(|| Box::new(RegionOverlay::flash_only(frozen, capture.bounds)));
                 RegionCapture::Done(Some(capture), flash)
             }
@@ -2073,7 +2129,7 @@ impl PixelPouchApp {
                     let region = std::mem::take(&mut self.region);
                     let flash = match (&capture, region) {
                         (Some(c), RegionCapture::Selecting(overlay))
-                            if self.settings.capture.flash =>
+                            if self.settings.capture.flash && !self.capture_kind.records() =>
                         {
                             overlay.start_flash(c.bounds);
                             Some(overlay)
@@ -2143,10 +2199,11 @@ impl PixelPouchApp {
     fn finish_region_capture(
         &mut self,
         ctx: &egui::Context,
-        capture: Option<Capture>,
+        mut capture: Option<Capture>,
         flash: Option<Box<RegionOverlay>>,
     ) {
         let mut to_front = false;
+        let records = self.capture_kind.records();
         if flash.is_none() {
             self.window.leaving = Leaving::NextFrame;
         }
@@ -2157,6 +2214,10 @@ impl PixelPouchApp {
                 (None, Some(e)) => selection::Answer::Failed(e),
                 (None, None) => selection::Answer::Cancelled,
             });
+        } else if let Some(capture) = capture.take_if(|_| records) {
+            // The window stays away while recording.
+            self.window.after_recording = std::mem::take(&mut self.window.after_capture);
+            self.begin_recording(capture);
         } else if let Some(capture) = capture {
             tracing::info!(
                 bounds = ?capture.bounds,
@@ -2205,6 +2266,113 @@ impl PixelPouchApp {
         ctx.request_repaint();
     }
 
+    /// Records what `selected` shows, once PixelPouch's windows are gone.
+    fn begin_recording(&mut self, selected: Capture) {
+        let mode = capture_mode(self.capture_kind, &selected);
+        let (app, title) = app_and_title(selected.window);
+        // A window can stick out of the screen.
+        let monitors = pixelpouch_capture::default_backend().monitors();
+        let screen = monitors
+            .unwrap_or_default()
+            .iter()
+            .map(|m| m.bounds)
+            .reduce(|a, b| a.union(&b));
+        let area = screen.and_then(|s| s.intersection(&selected.bounds));
+        let video = NewVideo {
+            file: PathBuf::new(),
+            captured_at: self.captured_at,
+            mode,
+            source_app: app,
+            window_title: title,
+        };
+        self.recording = Some(Recording::new(
+            area.unwrap_or(selected.bounds),
+            self.capture_options.include_cursor,
+            video,
+        ));
+        if let Some(tray) = &self.tray {
+            tray.set_recording(true);
+        }
+    }
+
+    /// Advances the recording; runs every frame, also while the main window is
+    /// hidden.
+    fn drive_recording(&mut self, ctx: &egui::Context) {
+        let clear = matches!(self.region, RegionCapture::Idle)
+            && match self.window.leaving {
+                Leaving::Gone => true,
+                Leaving::NextFrame => false,
+                Leaving::Since(at) => at.elapsed() >= self.hide_delay(),
+            };
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        match recording.show(ctx, clear, &self.sender) {
+            Ok(true) => self.stop_recording(ctx),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "could not record");
+                self.capture_error = Some(e);
+                self.recording_over(ctx, true);
+            }
+        }
+    }
+
+    fn stop_recording(&mut self, ctx: &egui::Context) {
+        if self.recording.as_ref().is_some_and(Recording::stop) {
+            self.recording_over(ctx, false);
+        }
+        ctx.request_repaint();
+    }
+
+    /// The recording is in the library, or failed.
+    fn recording_saved(&mut self, ctx: &egui::Context, saved: recording::Saved) {
+        let mut to_front = self.settings.capture.open_editor;
+        match saved.result {
+            Ok(video) => {
+                self.library.refresh();
+                let time = length(video.duration.unwrap_or_default());
+                self.library.notice = Some(Notice::new(format!("Recorded {time}."), false));
+                self.capture_error = saved.cut_short.map(|e| {
+                    format!("the recording ended early, but what there is was saved: {e}")
+                });
+            }
+            Err(e) => self.capture_error = Some(e),
+        }
+        to_front |= self.capture_error.is_some();
+        if !self.window.visible {
+            // The only section with videos.
+            self.section = Section::Library;
+        }
+        self.recording_over(ctx, to_front);
+    }
+
+    /// Closes the recording's window and has the main window come back.
+    fn recording_over(&mut self, ctx: &egui::Context, to_front: bool) {
+        self.recording = None;
+        if let Some(tray) = &self.tray {
+            tray.set_recording(false);
+        }
+        let mut back = std::mem::take(&mut self.window.after_recording);
+        if self.window.visible {
+            // The user opened it meanwhile.
+            back = Return::No;
+        }
+        if to_front {
+            back = Return::Front;
+            self.section = Section::Library;
+        }
+        if back != Return::No {
+            self.window.after_capture = back;
+        }
+        if matches!(self.region, RegionCapture::Idle) {
+            self.window.leaving = Leaving::NextFrame;
+            self.bring_back(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint();
+    }
+
     /// Has the main window come back after a capture, if it is to.
     fn bring_back(&mut self, ctx: &egui::Context) {
         match std::mem::take(&mut self.window.after_capture) {
@@ -2235,10 +2403,7 @@ impl PixelPouchApp {
     /// Hands a capture to the library writer.
     fn save_capture(&mut self, ctx: &egui::Context, capture: Capture) {
         let mode = capture_mode(self.capture_kind, &capture);
-        let (source_app, window_title) = capture.window.map_or((None, None), |w| {
-            let non_empty = |s: String| (!s.is_empty()).then_some(s);
-            (non_empty(w.app_name), non_empty(w.title))
-        });
+        let (source_app, window_title) = app_and_title(capture.window);
         let new = NewCapture {
             image: capture.image,
             captured_at: self.captured_at,
@@ -2382,6 +2547,7 @@ impl PixelPouchApp {
                 updates::Status::Available(version) => Some(version),
                 _ => None,
             },
+            recording: self.recording.is_some(),
         };
         let delay = &mut self.settings.capture.delay;
         if let Some(kind) = top_bar::show(ui, &mut self.section, delay, &status) {
@@ -3262,12 +3428,19 @@ impl eframe::App for PixelPouchApp {
         let editing = self.section == Section::Editor && self.window.visible;
         self.save_edited(ctx, !editing);
         if let Some(text_reader) = &self.library.text_reader {
-            text_reader.set_paused(!matches!(self.region, RegionCapture::Idle));
+            let idle = matches!(self.region, RegionCapture::Idle) && self.recording.is_none();
+            text_reader.set_paused(!idle);
         }
         // Also runs instead of `ui` when the hidden main window is skipped.
         // The capture is driven from `ui` because the overlay windows need a
         // UI pass, so ask for one. They also need one to close.
-        if matches!(self.region, RegionCapture::Waiting { .. }) {
+        let waiting = matches!(self.region, RegionCapture::Waiting { .. })
+            || (matches!(self.region, RegionCapture::Idle)
+                && self
+                    .recording
+                    .as_ref()
+                    .is_some_and(Recording::needs_attention));
+        if waiting && self.window.leaving != Leaving::NextFrame {
             // For as long as ten seconds, so not all the time.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_after(COUNTDOWN_POLL);
@@ -3293,6 +3466,7 @@ impl eframe::App for PixelPouchApp {
         self.remember_size(ui.ctx());
         self.close_to_tray(ui.ctx());
         self.drive_region_capture(ui.ctx());
+        self.drive_recording(ui.ctx());
 
         egui::Panel::top("nav")
             .resizable(false)
@@ -3327,6 +3501,9 @@ impl eframe::App for PixelPouchApp {
     }
 
     fn on_exit(&mut self) {
+        if let Some(recording) = self.recording.take() {
+            recording.finish(&self.settings.library_dir);
+        }
         let ctx = egui::Context::default();
         self.save_edited(&ctx, true);
         self.remember_viewed(&ctx, true);
@@ -3397,6 +3574,7 @@ mod tests {
             capture_options: CaptureOptions::default(),
             captured_at: SystemTime::UNIX_EPOCH,
             caller: None,
+            recording: None,
             window: MainWindow::default(),
             library,
             editor: None,
@@ -3604,6 +3782,88 @@ mod tests {
         });
         assert!(asked.contains(&egui::ViewportCommand::Focus));
         wait_for_saves(&mut app, &ctx, 1);
+    }
+
+    /// Selects an area to record in an app whose window is `visible`.
+    fn record(app: &mut PixelPouchApp, ctx: &egui::Context, visible: bool) {
+        let window = egui::ViewportInfo {
+            focused: Some(true),
+            ..egui::ViewportInfo::default()
+        };
+        app.window.visible = visible;
+        app.capture_kind = CaptureKind::RecordRegion;
+        asked_of_window(ctx, window, |ctx| {
+            assert_eq!(visible && app.hide_for_capture(ctx), visible);
+            capture(app, ctx, 0);
+        });
+        assert!(app.recording.is_some() && !app.window.visible);
+        assert!(app.awaited.is_none(), "saved as a screenshot");
+    }
+
+    #[test]
+    fn a_recording_keeps_the_window_away_until_it_ends() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        for visible in [true, false] {
+            record(&mut app, &ctx, visible);
+            // Any other kind stops it as well.
+            app.handle_request(&ctx, Request::Capture(CaptureKind::RecordFullScreen));
+            assert!(app.recording.is_none());
+            assert_eq!(app.window.visible, visible);
+        }
+    }
+
+    #[test]
+    fn a_finished_recording_shows_up_or_says_why_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        app.settings.capture.open_editor = false;
+        let video = a_video();
+        let saved = |result, cut_short: Option<&str>| recording::Saved {
+            result,
+            cut_short: cut_short.map(str::to_owned),
+        };
+        record(&mut app, &ctx, false);
+        app.section = Section::Editor;
+        app.recording_saved(&ctx, saved(Ok(video.clone()), None));
+        assert!(app.recording.is_none() && !app.window.visible);
+        assert_eq!(app.section, Section::Library);
+        let notice = app.library.notice.take().expect("notice");
+        assert_eq!(notice.text, "Recorded 0:12.");
+
+        record(&mut app, &ctx, false);
+        app.recording_saved(&ctx, saved(Ok(video), Some("the disk is full")));
+        assert!(app.window.visible);
+        let error = app.capture_error.take().expect("error");
+        assert!(error.contains("the disk is full"), "{error}");
+
+        record(&mut app, &ctx, false);
+        app.recording_saved(&ctx, saved(Err("no library".to_owned()), None));
+        assert!(app.window.visible);
+        assert_eq!(app.capture_error.as_deref(), Some("no library"));
+    }
+
+    fn a_video() -> Screenshot {
+        Screenshot {
+            id: 1,
+            record: pixelpouch_library::Record {
+                path: "2026/12/a.mp4".to_owned(),
+                captured_at: SystemTime::UNIX_EPOCH,
+                width: 2,
+                height: 2,
+                file_size: 1,
+                source_app: None,
+                window_title: None,
+                mode: CaptureMode::Region,
+                content_hash: String::new(),
+                favourite: false,
+                edited_at: None,
+                category: None,
+                duration: Some(Duration::from_secs(12)),
+            },
+        }
     }
 
     /// Handles events until the writer has reported `count` more saves.
