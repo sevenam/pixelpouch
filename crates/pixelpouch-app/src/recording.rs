@@ -40,6 +40,9 @@ pub struct Recording {
     video: NewVideo,
     stage: Stage,
     bar: Bar,
+    /// So that **Stop** can be reached there too.
+    #[cfg(target_os = "macos")]
+    _over_full_screen: crate::macos::OverFullScreenApps,
 }
 
 #[derive(Debug)]
@@ -69,6 +72,8 @@ impl Recording {
             video,
             stage: Stage::Starting(Instant::now()),
             bar: Bar::new(),
+            #[cfg(target_os = "macos")]
+            _over_full_screen: crate::macos::OverFullScreenApps::new(),
         }
     }
 
@@ -129,6 +134,7 @@ impl Recording {
         let options = Options {
             area: self.area,
             cursor: self.cursor,
+            leave_out: Some(TITLE.to_owned()),
             path,
         };
         let sender = sender.clone();
@@ -322,11 +328,14 @@ impl Bar {
     }
 }
 
-/// Whether the window is left out of recordings.
+/// Whether the window is left out of recordings, or can be.
 fn keep_out_of_captures() -> bool {
     #[cfg(windows)]
     return pixelpouch_cloak::keep_out_of_captures(TITLE);
-    #[cfg(not(windows))]
+    // `pixelpouch-record` does the rest.
+    #[cfg(target_os = "macos")]
+    return crate::macos::show_everywhere(TITLE);
+    #[cfg(not(any(windows, target_os = "macos")))]
     true
 }
 

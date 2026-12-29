@@ -75,7 +75,7 @@ impl Tray {
         }
         // After the captures.
         menu.insert(&delay_menu, 4).map_err(|e| e.to_string())?;
-        let recording = if pixelpouch_record::SUPPORTED {
+        let recording = if pixelpouch_record::is_supported() {
             Some(recording_items(&menu, &mut items).map_err(|e| e.to_string())?)
         } else {
             None

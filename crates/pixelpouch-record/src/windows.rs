@@ -1,6 +1,5 @@
 //! Recording on Windows.
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -10,8 +9,9 @@ use ::windows::Win32::System::Power::{
 use image::RgbaImage;
 use pixelpouch_capture::{CaptureBackend as _, Rect};
 
+use crate::painted::{Painted, Screen};
 use crate::picture::video_size;
-use crate::run::{Encoder, Screen, run};
+use crate::run::{self, Encoder};
 use crate::{Error, Options, Recording, Result, Signals};
 use duplication::Duplication;
 use sink::Sink;
@@ -54,48 +54,21 @@ impl Drop for Thread {
 
 pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     let _thread = Thread::new();
-    let Options { area, cursor, path } = options;
-    let pixels = (area.width, area.height);
+    let Options {
+        area, cursor, path, ..
+    } = options;
     let video = video_size(area.width, area.height);
-    let mut writer = Writer::new(&path, video)?;
-    let mut source = Source::new(area);
-    let result = run(
-        &mut source,
-        &mut writer,
-        || {
-            if !cursor {
-                return None;
-            }
-            // Without it is better than not at all.
-            pixelpouch_cursor::current().unwrap_or_default()
-        },
-        area,
-        (pixels, video),
-        signals,
-    );
-    signals.stop.store(true, Ordering::Relaxed);
-    let result = result.and_then(|(duration, cut_short)| {
-        writer.sink.finish()?;
-        if let Some(e) = &cut_short {
-            tracing::warn!(error = %e, "the recording was cut short");
+    let writer = Writer::new(&path, video)?;
+    let cursor = move || {
+        if !cursor {
+            return None;
         }
-        Ok((duration, cut_short))
-    });
-    match result {
-        Ok((duration, cut_short)) => Ok(Recording {
-            path,
-            width: video.0,
-            height: video.1,
-            duration,
-            cut_short,
-        }),
-        Err(e) => {
-            // It has to be closed first.
-            drop(writer);
-            let _ = std::fs::remove_file(&path);
-            Err(e)
-        }
-    }
+        // Without it is better than not at all.
+        pixelpouch_cursor::current().unwrap_or_default()
+    };
+    let pixels = (area.width, area.height);
+    let source = Painted::new(Source::new(area), cursor, area, pixels, video);
+    run::record(source, writer, video, path, signals)
 }
 
 /// The encoder of the graphics card, or else the one that is part of Windows.
@@ -139,6 +112,10 @@ impl Encoder for Writer {
             return self.sink.write(nv12, number);
         }
         result
+    }
+
+    fn finish(&mut self, _: Duration) -> Result<()> {
+        self.sink.finish()
     }
 }
 

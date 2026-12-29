@@ -1935,7 +1935,7 @@ impl PixelPouchApp {
         }
         self.capture_options.include_cursor = cursor;
         self.capture_error = None;
-        if kind.records() && !pixelpouch_record::SUPPORTED {
+        if kind.records() && !pixelpouch_record::is_supported() {
             self.capture_error = Some("recording isn't possible on this system yet".to_owned());
             self.show_main_window(ctx);
             return false;

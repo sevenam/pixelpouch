@@ -29,6 +29,11 @@ for bin in "$APP_BIN" "$CLI_BIN"; do
   done
   lipo -create -output "$app/Contents/MacOS/$bin" "${binaries[@]}"
 done
+# macOS 12.0 to 12.2 don't have this framework.
+if otool -l "$app/Contents/MacOS/$APP_BIN" | grep -B3 ScreenCaptureKit | grep -qw LC_LOAD_DYLIB; then
+  echo "error: $APP_BIN doesn't start without ScreenCaptureKit" >&2
+  exit 1
+fi
 fill_in "$ROOT/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 cp "$ROOT/assets/icon/icon.icns" "$app/Contents/Resources/icon.icns"

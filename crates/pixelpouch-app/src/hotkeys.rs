@@ -47,7 +47,7 @@ impl Slot {
     pub fn is_supported(self) -> bool {
         match self {
             Self::PrintScreen => cfg!(windows),
-            _ => pixelpouch_record::SUPPORTED || !self.capture_kind().records(),
+            _ => pixelpouch_record::is_supported() || !self.capture_kind().records(),
         }
     }
 
@@ -525,7 +525,7 @@ mod tests {
             ..Hotkeys::default()
         };
         let (_, planned) = plan(&keys)[Slot::RecordRegion.index()].clone();
-        assert_eq!(planned.is_ok(), pixelpouch_record::SUPPORTED);
+        assert_eq!(planned.is_ok(), pixelpouch_record::is_supported());
     }
 
     #[test]

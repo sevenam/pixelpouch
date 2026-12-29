@@ -28,12 +28,68 @@ windows = { workspace = true, features = [
     "Win32_System_Power",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2.workspace = true
+objc2-av-foundation = { workspace = true, features = [
+    "AVAssetWriter",
+    "AVAssetWriterInput",
+    "AVMediaFormat",
+    "AVVideoSettings",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "CFCGTypes",
+    "CFString",
+    "objc2",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGColorSpace",
+    "CGDisplayStream",
+] }
+objc2-core-media = { workspace = true, features = [
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2-core-video",
+] }
+objc2-core-video = { workspace = true, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVPixelBufferPool",
+    "CVReturn",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSError",
+    "NSProcessInfo",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+objc2-screen-capture-kit = { workspace = true, features = [
+    "SCError",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+
 [dev-dependencies]
 pixelpouch-video.workspace = true
 tempfile.workspace = true
 
 # The workspace's lints, except that `unsafe` is denied rather than forbidden:
-# the parts that talk to Windows allow it.
+# the parts that talk to the system allow it.
 [lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
