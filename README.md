@@ -156,7 +156,7 @@ Pixelating hides what is under it in thumbnails and copies, but the original fil
 
 With **Text**, click where to write and type; `Enter` starts a new line, and `Esc` or a click elsewhere ends typing. Drag a corner to change the font size, or a side to break lines there. An outline or background keeps text readable on a busy screenshot. Latin, Greek and Cyrillic use a bundled font and look the same on every computer; other scripts and emoji use the fonts of the system. Searching the library finds screenshots by the text written on them.
 
-**Crop** shows only a part of the screenshot. Drag the sides or corners of the frame, drag in it to move it, or drag outside it to draw another one; `Enter` crops, and `Esc` leaves it as it was. Choosing another tool or screenshot crops too. Choose **Crop** again to see all of the screenshot and change the frame, or to go back to the whole screenshot. Annotations stay where they are, also those outside the frame.
+**Crop** shows only a part of the screenshot. Drag over what to keep, and it is cropped to that when you let go; `Ctrl+Z` takes it back. Choose **Crop** again to see all of the screenshot and change the frame: drag its sides or corners, drag in it to move it, or drag outside it to draw another one. **Whole screenshot** shows all of it again. `Esc` while dragging, or before it, leaves it as it was. Annotations stay where they are, also those outside the frame.
 
 Cropping doesn't change the image file, which **still has what was cropped away**: share a copy of the screenshot, not that file or the library folder, if that part is private. Searching the library doesn't find text that was cropped away. Older versions of PixelPouch can't open the annotations of a cropped screenshot, and show all of it.
 
@@ -168,13 +168,13 @@ Changes save by themselves, next to the screenshot; the image file itself is nev
 | Drag; drag a handle | Move; resize |
 | `Shift` while drawing or resizing | Keep an arrow to steps of 45°, make a box square or an ellipse round; keep the proportions of a line drawn by hand |
 | Double-click or `Enter` on text | Change what it says |
-| Arrow keys, with `Shift` | Move by 1 or 10 pixels, also the frame while cropping |
+| Arrow keys, with `Shift` | Move by 1 or 10 pixels, also the frame while cropping (then `Enter` crops) |
 | `Ctrl+C`, `Ctrl+V` | Copy what is selected, and paste it here or on another screenshot |
 | `Ctrl+A`, then `Ctrl+C` | Select the whole screenshot, and copy it with everything on it; with nothing selected, `Ctrl+C` alone does too |
 | `Ctrl+D`, `Delete` | Duplicate, delete |
 | `Ctrl+S` | Save a copy |
 | `Ctrl+]`, `Ctrl+[`, with `Shift` | Bring forward, send backward; all the way to the front or back |
-| `Enter`, `Esc` while cropping | Crop to the frame; leave it as it was |
+| `Ctrl+A`, `Esc` while cropping | Show the whole screenshot again; leave it as it was |
 | `Esc` | Cancel the drag, put the tool away, or deselect; with nothing left of these, go back to the library |
 | Mouse wheel, `+`, `-`, `0`, `1` | Zoom; fit to the window; actual size |
 | Double-click on an empty area | Go between actual size and fitting the window |

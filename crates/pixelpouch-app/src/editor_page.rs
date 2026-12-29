@@ -1172,7 +1172,7 @@ fn crop_bar(ui: &mut egui::Ui, editor: &Editor, frame: &Rect, actions: &mut Vec<
         (
             !editor.is_uncropped(),
             Face::Both(Icon::Maximize, "Whole screenshot"),
-            "Make the frame as large as the screenshot, to show all of it again",
+            "Show all of the screenshot again (Ctrl+A)",
             Action::Uncrop,
         ),
     ] {
@@ -1686,7 +1686,7 @@ fn canvas(
     );
     let per_point = shown.width() / view.image.width();
     // From here on, `view` is of the whole image.
-    let (part, view) = (view.image, whole_view(&view, &shown, open.canvas.size()));
+    let view = whole_view(&view, &shown, open.canvas.size());
     *toggle_zoom_at = pointer(ui, &response, &mut open.editor, &view, per_point, space);
     if toggle_zoom_at.is_some() {
         ui.ctx().request_repaint();
@@ -1697,6 +1697,13 @@ fn canvas(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
+    // Letting go of the frame has just cropped to it, if it isn't `shown` any
+    // more. Then that is seen where it is now, and fitted to the view next.
+    let kept = open.editor.shown();
+    if kept != shown {
+        ui.ctx().request_repaint();
+    }
+    let part = on_screen(&kept, &view, per_point);
     let within = painter.with_clip_rect(painter.clip_rect().intersect(part));
     open.canvas.paint(&within, &view, open.editor.objects());
     if open.editor.is_whole_selected() {
@@ -1727,13 +1734,15 @@ fn whole_view(view: &View, shown: &Rect, size: egui::Vec2) -> View {
     }
 }
 
+/// Where `rect` of the image is, if `view` is of all of it.
+fn on_screen(rect: &Rect, view: &View, per_point: f32) -> egui::Rect {
+    let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
+    egui::Rect::from_min_max(to_screen(rect.min), to_screen(rect.max))
+}
+
 /// Darkens what is outside the frame of the crop being chosen.
 fn crop_frame(painter: &egui::Painter, frame: &Rect, view: &View, per_point: f32) {
-    let to_screen = |p: Point| view.image.min + egui::vec2(p.x, p.y) / per_point;
-    let (all, frame) = (
-        view.image,
-        egui::Rect::from_min_max(to_screen(frame.min), to_screen(frame.max)),
-    );
+    let (all, frame) = (view.image, on_screen(frame, view, per_point));
     for outside in [
         all.with_max_y(frame.top()),
         all.with_min_y(frame.bottom()),
