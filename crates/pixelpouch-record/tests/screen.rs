@@ -1,5 +1,5 @@
-//! Records the real screen. The other systems can't yet.
-#![cfg(windows)]
+//! Records the real screen. Linux can't yet.
+#![cfg(any(windows, target_os = "macos"))]
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ fn the_video_shows_the_screen() {
     let options = Options {
         area,
         cursor: true,
+        leave_out: None,
         path: path.clone(),
     };
     let (tx, rx) = mpsc::channel();

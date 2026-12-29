@@ -429,7 +429,7 @@ fn hotkeys(ui: &mut egui::Ui, keys: &mut Hotkeys, service: &HotkeyService) {
         });
     if editable {
         ui.weak("Use a combination like Ctrl+Shift+4, then press Enter. Leave empty to disable.");
-        if pixelpouch_record::SUPPORTED {
+        if pixelpouch_record::is_supported() {
             ui.weak("While the screen is recorded, the keys for recording stop it.");
         }
     }

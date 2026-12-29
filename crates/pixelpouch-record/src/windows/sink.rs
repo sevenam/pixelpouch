@@ -23,7 +23,7 @@ use ::windows::Win32::System::LibraryLoader::{
 use ::windows::core::{HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, s, w};
 
 use super::{failed, ticks};
-use crate::run::{RATE, time_of};
+use crate::run::{RATE, bit_rate, time_of};
 
 /// The functions of Media Foundation that this uses.
 #[derive(Clone, Copy)]
@@ -257,24 +257,5 @@ unsafe fn describe(media: &IMFMediaType, (width, height): (u32, u32)) -> Result<
         media.SetUINT32(&MF_MT_YUV_MATRIX, number(MFVideoTransferMatrix_BT709.0))?;
         media.SetUINT32(&MF_MT_VIDEO_PRIMARIES, number(MFVideoPrimaries_BT709.0))?;
         media.SetUINT32(&MF_MT_TRANSFER_FUNCTION, number(MFVideoTransFunc_709.0))
-    }
-}
-
-/// Bits per second: enough for text to stay sharp while it scrolls. Pictures
-/// that don't change take far less.
-fn bit_rate((width, height): (u32, u32)) -> u32 {
-    let bits = u64::from(width) * u64::from(height) * u64::from(RATE) / 8;
-    u32::try_from(bits.clamp(1_500_000, 40_000_000)).unwrap_or(u32::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_hd_gets_eight_megabits() {
-        assert_eq!(bit_rate((1920, 1080)), 7_776_000);
-        assert_eq!(bit_rate((128, 128)), 1_500_000);
-        assert_eq!(bit_rate((4096, 2304)), 35_389_440);
     }
 }

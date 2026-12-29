@@ -1,10 +1,12 @@
 //! Window behaviour on macOS that egui has no settings for.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSScreen, NSScreenSaverWindowLevel, NSWindow,
-    NSWindowCollectionBehavior,
+    NSWindowCollectionBehavior, NSWindowSharingType,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pixelpouch_capture::Rect;
@@ -18,22 +20,29 @@ pub fn keep_windows_apart() {
     }
 }
 
-/// Lets windows of this app show over another app in full screen, until it is
-/// dropped. macOS refuses that to apps with a Dock icon, so the icon is gone
+/// How many [`OverFullScreenApps`] there are.
+static OVER_FULL_SCREEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Lets windows of this app show over another app in full screen, until the
+/// last one is dropped. macOS refuses that to apps with a Dock icon, so the icon is gone
 /// for as long.
 #[derive(Debug)]
 pub struct OverFullScreenApps(());
 
 impl OverFullScreenApps {
     pub fn new() -> Self {
-        set_activation_policy(NSApplicationActivationPolicy::Accessory);
+        if OVER_FULL_SCREEN.fetch_add(1, Ordering::Relaxed) == 0 {
+            set_activation_policy(NSApplicationActivationPolicy::Accessory);
+        }
         Self(())
     }
 }
 
 impl Drop for OverFullScreenApps {
     fn drop(&mut self) {
-        set_activation_policy(NSApplicationActivationPolicy::Regular);
+        if OVER_FULL_SCREEN.fetch_sub(1, Ordering::Relaxed) == 1 {
+            set_activation_policy(NSApplicationActivationPolicy::Regular);
+        }
     }
 }
 
@@ -74,6 +83,23 @@ pub fn cover_monitor(title: &str, bounds: Rect) -> bool {
     window.setFrame_display(frame, true);
     window.orderFrontRegardless();
     true
+}
+
+/// Has the window with this title stay on screen whichever Space is shown,
+/// also that of an app in full screen with [`OverFullScreenApps`], and leaves
+/// it out of screenshots, which newer versions of macOS ignore. Returns
+/// whether there is such a window yet.
+pub fn show_everywhere(title: &str) -> bool {
+    let Some(window) = find_window(title) else {
+        return false;
+    };
+    window.setSharingType(NSWindowSharingType::None);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary,
+    );
+    window.isVisible()
 }
 
 /// Shows the hidden window with this title behind all others, without giving

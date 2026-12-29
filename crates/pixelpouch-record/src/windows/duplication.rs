@@ -65,7 +65,7 @@ impl Duplication {
         })
     }
 
-    /// See [`crate::run::Screen::update`]. While a monitor can't be read, it
+    /// See [`crate::painted::Screen::update`]. While a monitor can't be read, it
     /// stays as it was.
     pub fn update(&mut self, image: &mut RgbaImage) -> bool {
         if let Some(at) = self.retry {

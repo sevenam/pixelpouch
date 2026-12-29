@@ -10,11 +10,13 @@ use crate::icons::{self, Icon, icon};
 use crate::{library_actions, logo, updates};
 
 /// What the menu beside **Capture** has.
-const MENU_NAME: &str = if pixelpouch_record::SUPPORTED {
-    "More captures, recording and the delay"
-} else {
-    "More captures and the delay"
-};
+fn menu_name() -> &'static str {
+    if pixelpouch_record::is_supported() {
+        "More captures, recording and the delay"
+    } else {
+        "More captures and the delay"
+    }
+}
 const ICON_SIZE: f32 = 18.0;
 const TEXT_SIZE: f32 = 15.0;
 /// Between **Capture** and the arrow beside it.
@@ -160,8 +162,8 @@ fn capture_buttons(
             ui.set_style(style);
             asked = capture_menu(ui, delay, recording);
         });
-    icons::name(&arrow, MENU_NAME);
-    arrow.on_hover_text(MENU_NAME);
+    icons::name(&arrow, menu_name());
+    arrow.on_hover_text(menu_name());
     ui.spacing_mut().button_padding.x = padding;
 
     let image = icon(Icon::SquareDashed).size(ICON_SIZE);
@@ -200,7 +202,7 @@ fn capture_menu(ui: &mut egui::Ui, delay: &mut u32, recording: bool) -> Option<C
             asked = Some(kind);
         }
     }
-    if pixelpouch_record::SUPPORTED {
+    if pixelpouch_record::is_supported() {
         ui.separator();
         asked = asked.or(recording_entries(ui, recording));
     }

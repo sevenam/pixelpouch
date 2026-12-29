@@ -1,7 +1,8 @@
 //! Records a part of the screen to an MP4 file (H.264), without sound.
 //!
-//! Only on Windows for now: Desktop Duplication gives the pictures and Media
-//! Foundation, which has the encoder, writes the file.
+//! On Windows Desktop Duplication gives the pictures and Media Foundation,
+//! which has the encoder, writes the file. On macOS those are `ScreenCaptureKit`
+//! and `AVFoundation`. Linux isn't there yet.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,16 +13,29 @@ use std::time::{Duration, Instant};
 use pixelpouch_capture::Rect;
 pub use pixelpouch_core::{Error, Result};
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos;
+#[cfg(any(windows, test))]
+mod painted;
+#[cfg(any(target_os = "macos", test))]
+mod parts;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod picture;
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 mod run;
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod system;
+mod windows;
 
-/// Whether this system can be recorded.
-pub const SUPPORTED: bool = cfg!(windows);
+/// Whether this system can be recorded. macOS can from 12.3 on.
+#[must_use]
+pub fn is_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::is_supported();
+    #[cfg(not(target_os = "macos"))]
+    cfg!(windows)
+}
 
 /// What to record, and where to.
 #[derive(Debug, Clone)]
@@ -30,6 +44,9 @@ pub struct Options {
     pub area: Rect,
     /// With the mouse cursor.
     pub cursor: bool,
+    /// The title of a window of this process that macOS leaves out of the
+    /// video. On Windows, `pixelpouch-cloak` does that for a window.
+    pub leave_out: Option<String>,
     /// The file to write; one that is there is replaced.
     pub path: PathBuf,
 }
@@ -65,7 +82,7 @@ impl Recorder {
     /// Starts to record. Calls `on_end` from another thread when the file is
     /// complete, or recording failed.
     pub fn start(options: Options, on_end: impl FnOnce() + Send + 'static) -> Result<Self> {
-        if !SUPPORTED {
+        if !is_supported() {
             return Err(Error::Unsupported("recording the screen"));
         }
         let signals = Arc::new(Signals::default());
@@ -128,10 +145,15 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
 
 #[cfg(windows)]
 fn record(options: Options, signals: &Signals) -> Result<Recording> {
-    system::record(options, signals)
+    windows::record(options, signals)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn record(options: Options, signals: &Signals) -> Result<Recording> {
+    macos::record(options, signals)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn record(_: Options, _: &Signals) -> Result<Recording> {
     Err(Error::Unsupported("recording the screen"))
 }
