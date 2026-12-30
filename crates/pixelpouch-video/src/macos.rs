@@ -6,15 +6,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage, imageops};
 use objc2::AnyThread as _;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
 use objc2_av_foundation::{
-    AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderVideoCompositionOutput,
-    AVMediaTypeVideo, AVMutableVideoComposition, AVURLAsset,
+    AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
+    AVMediaTypeVideo, AVURLAsset,
 };
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_foundation::{CFRetained, CFString, CGAffineTransform};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeRange};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
@@ -70,6 +70,15 @@ fn png(path: &Path, at: Duration, exact: bool) -> Result<Vec<u8>, String> {
 pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
     autoreleasepool(|_| {
         let reader = Reader::open(path, cut)?;
+        let read = |picture: &_| {
+            let image = read(picture)?;
+            Ok(match reader.turn {
+                90 => imageops::rotate90(&image),
+                180 => imageops::rotate180(&image),
+                270 => imageops::rotate270(&image),
+                _ => image,
+            })
+        };
         let mut sampler = Sampler::new(cut, &read, take);
         // What a picture leaves behind goes away before the next one.
         while autoreleasepool(|_| match reader.next()? {
@@ -82,8 +91,23 @@ pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
 
 /// Reads a video from its start to its end.
 struct Reader {
-    reader: Retained<AVAssetReader>,
-    output: Retained<AVAssetReaderVideoCompositionOutput>,
+    source: Retained<AVAssetReader>,
+    output: Retained<AVAssetReaderTrackOutput>,
+    /// How far the pictures have to be turned clockwise, in degrees.
+    turn: u32,
+}
+
+/// How far this turns something clockwise, in degrees, if in steps of 90.
+fn turn(transform: &CGAffineTransform) -> u32 {
+    if transform.b > 0.5 {
+        90
+    } else if transform.b < -0.5 {
+        270
+    } else if transform.a < -0.5 {
+        180
+    } else {
+        0
+    }
 }
 
 fn time(at: Duration) -> CMTime {
@@ -95,45 +119,40 @@ impl Reader {
     fn open(path: &Path, cut: &Cut) -> Result<Self, String> {
         let describe = |e: Retained<NSError>| e.localizedDescription().to_string();
         let asset = asset(path)?;
-        let rate = i32::try_from(cut.rate).unwrap_or(i32::MAX);
         // SAFETY: the settings are of the types they should have, and nothing
         // is changed any more once reading has started.
         unsafe {
             let video = AVMediaTypeVideo.ok_or("macOS knows no videos")?;
             let tracks = asset.tracksWithMediaType(video);
-            if tracks.is_empty() {
-                return Err("there is no video in it".to_owned());
-            }
+            let track = tracks.firstObject().ok_or("there is no video in it")?;
+            let turn = turn(&track.preferredTransform());
             let reader = AVAssetReader::assetReaderWithAsset_error(&asset).map_err(describe)?;
             let format: &CFString = kCVPixelBufferPixelFormatTypeKey;
             let format: &NSString = format.as_ref();
             let number = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
             let settings = NSDictionary::from_slices(&[format], &[number.as_ref()]);
-            let output = AVAssetReaderVideoCompositionOutput::assetReaderVideoCompositionOutputWithVideoTracks_videoSettings(
-                &tracks,
+            let output = AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                &track,
                 Some(&settings),
             );
-            // Turns the pictures the way they are shown.
-            let composition =
-                AVMutableVideoComposition::videoCompositionWithPropertiesOfAsset(&asset);
-            composition.setFrameDuration(CMTime::new(1, rate));
-            output.setVideoComposition(Some(&composition));
             output.setAlwaysCopiesSampleData(false);
             if !reader.canAddOutput(&output) {
                 return Err("macOS can't read its pictures".to_owned());
             }
             reader.addOutput(&output);
-            // From a bit before, for what is shown at the start.
-            let start = cut
-                .start
-                .saturating_sub(Duration::from_secs(1) / cut.rate.max(1));
+            // From a bit before, for what is still shown at the start.
+            let start = cut.start.saturating_sub(Duration::from_secs(2));
             let end = cut.end.unwrap_or(Duration::from_secs(1_000_000));
             reader.setTimeRange(CMTimeRange {
                 start: time(start),
                 duration: time(end.saturating_sub(start)),
             });
-            let this = Self { reader, output };
-            if !this.reader.startReading() {
+            let this = Self {
+                source: reader,
+                output,
+                turn,
+            };
+            if !this.source.startReading() {
                 return Err(this.error());
             }
             Ok(this)
@@ -142,7 +161,7 @@ impl Reader {
 
     fn error(&self) -> String {
         // SAFETY: only reads a property.
-        let error = unsafe { self.reader.error() };
+        let error = unsafe { self.source.error() };
         error.map_or_else(
             || "no reason given".to_owned(),
             |e| e.localizedDescription().to_string(),
@@ -155,7 +174,7 @@ impl Reader {
             // SAFETY: reading has started, and the buffer isn't written to.
             unsafe {
                 let Some(sample) = self.output.copyNextSampleBuffer() else {
-                    return if self.reader.status() == AVAssetReaderStatus::Failed {
+                    return if self.source.status() == AVAssetReaderStatus::Failed {
                         Err(self.error())
                     } else {
                         Ok(None)
@@ -175,7 +194,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         // SAFETY: may be called at any time.
-        unsafe { self.reader.cancelReading() };
+        unsafe { self.source.cancelReading() };
     }
 }
 
