@@ -30,7 +30,7 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     } = options;
     // Before the desktop asks the user what to share.
     let gstreamer = GStreamer::load(sounds != Sounds::default())?;
-    let sound = || Sound::start(sounds);
+    let sound = || Sound::start(sounds, signals);
     match target {
         Target::Area(area) => {
             let screen = Desktop::new(area)?;

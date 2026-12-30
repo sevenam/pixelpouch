@@ -3,7 +3,9 @@
 
 use std::any::Any;
 use std::ptr::{NonNull, null_mut};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -34,10 +36,10 @@ use objc2_screen_capture_kit::{
 use super::streams::{content, wait};
 use super::{describe, failed};
 use crate::sound::{CHANNELS, SAMPLE_RATE, Track};
-use crate::{Error, Result};
+use crate::{Error, Result, Signals};
 
-/// How long the user may take to allow the microphone.
-const PATIENCE: Duration = Duration::from_mins(2);
+/// How often to look whether the user stopped it instead of answering.
+const LOOK: Duration = Duration::from_millis(50);
 /// More channels than this are not expected.
 const MOST_CHANNELS: usize = 8;
 
@@ -134,14 +136,14 @@ impl Drop for Microphone {
 }
 
 /// Records the microphone to `track`. Asks the user if it may at first.
-pub fn microphone(track: Arc<Track>) -> Result<Box<dyn Any>> {
+pub fn microphone(track: Arc<Track>, signals: &Signals) -> Result<Box<dyn Any>> {
     let none = || Error::Recording("there is none".to_owned());
     // SAFETY: the settings are ones that are documented. The session is only
     // used on this thread, and the output on its queue.
     unsafe {
         let audio = AVMediaTypeAudio.ok_or_else(none)?;
         let device = AVCaptureDevice::defaultDeviceWithMediaType(audio).ok_or_else(none)?;
-        allow(audio)?;
+        allow(audio, signals)?;
         let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
             .map_err(failed("macOS doesn't open it"))?;
         let samples = AVCaptureAudioDataOutput::new();
@@ -169,7 +171,7 @@ pub fn microphone(track: Arc<Track>) -> Result<Box<dyn Any>> {
 }
 
 /// Fails unless the user allows the microphone.
-fn allow(audio: &AVMediaType) -> Result<()> {
+fn allow(audio: &AVMediaType, signals: &Signals) -> Result<()> {
     // SAFETY: it is the type of a microphone, and the block takes what the
     // method gives.
     let allowed = unsafe {
@@ -181,7 +183,17 @@ fn allow(audio: &AVMediaType) -> Result<()> {
                     let _ = tx.send(yes.as_bool());
                 });
                 AVCaptureDevice::requestAccessForMediaType_completionHandler(audio, &answer);
-                rx.recv_timeout(PATIENCE).unwrap_or(false)
+                loop {
+                    match rx.recv_timeout(LOOK) {
+                        Ok(yes) => break yes,
+                        Err(RecvTimeoutError::Disconnected) => break false,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if signals.stop.load(Ordering::Relaxed) {
+                                return Err(Error::Cancelled);
+                            }
+                        }
+                    }
+                }
             }
             _ => false,
         }

@@ -74,7 +74,7 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     };
     let pixels = (area.width, area.height);
     let source = Painted::new(Source::new(area), cursor, area, pixels, video);
-    let sound = Sound::start(sounds)?;
+    let sound = Sound::start(sounds, signals)?;
     run::record(source, sound, writer, video, path, signals)
 }
 

@@ -71,7 +71,7 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
             options.sounds != Sounds::default(),
         )?;
         let streams = Streams::new(&layout, options.cursor, options.leave_out.as_deref())?;
-        let sound = Sound::start(options.sounds)?;
+        let sound = Sound::start(options.sounds, signals)?;
         run::record(streams, sound, writer, layout.video, options.path, signals)
     })
 }

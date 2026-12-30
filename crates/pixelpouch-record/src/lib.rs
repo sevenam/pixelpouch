@@ -210,12 +210,13 @@ fn computer_sound(track: Arc<Track>) -> Result<Box<dyn Any>> {
     Err(Error::Unsupported("recording sound"))
 }
 
-/// The same for the microphone.
-fn microphone(track: Arc<Track>) -> Result<Box<dyn Any>> {
+/// The same for the microphone. macOS may ask the user about it first.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn microphone(track: Arc<Track>, signals: &Signals) -> Result<Box<dyn Any>> {
     #[cfg(windows)]
     return windows::sound::listen(track, false);
     #[cfg(target_os = "macos")]
-    return macos::sound::microphone(track);
+    return macos::sound::microphone(track, signals);
     #[cfg(target_os = "linux")]
     return linux::sound::listen(track, false);
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]

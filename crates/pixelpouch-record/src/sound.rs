@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::{Error, Result};
+use crate::{Error, Result, Signals};
 
 /// Samples in a second, for each channel.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -138,15 +138,15 @@ pub struct Sound {
 }
 
 impl Sound {
-    /// Starts to record. `None` if it is to be silent.
-    pub fn start(sounds: Sounds) -> Result<Option<Self>> {
+    /// Starts to record, unless stopped before the user allows it. `None` if it is to be silent.
+    pub fn start(sounds: Sounds, signals: &Signals) -> Result<Option<Self>> {
         if sounds == Sounds::default() {
             return Ok(None);
         }
         let mut sound = Self::new(Instant::now());
         // What asks the user for something first.
         if sounds.microphone {
-            let source = crate::microphone(sound.track())
+            let source = crate::microphone(sound.track(), signals)
                 .map_err(could_not("the microphone", "Turn off \"Microphone\""))?;
             sound.sources.push(source);
         }
