@@ -71,8 +71,15 @@ fn render(
     })?;
     let composition = MediaComposition::new()?;
     composition.Clips()?.Append(&clip)?;
-    let rendering = composition
-        .RenderToFileWithTrimmingPreferenceAsync(&open(to)?, MediaTrimmingPreference::Precise)?;
+    let (to, precise) = (open(to)?, MediaTrimmingPreference::Precise);
+    let rendering = if part.sound {
+        composition.RenderToFileWithTrimmingPreferenceAsync(&to, precise)?
+    } else {
+        // It would add silence.
+        let profile = composition.CreateDefaultEncodingProfile()?;
+        profile.SetAudio(None)?;
+        composition.RenderToFileWithProfileAsync(&to, precise, &profile)?
+    };
     let percent = Arc::new(AtomicU64::new(0));
     {
         let percent = Arc::clone(&percent);

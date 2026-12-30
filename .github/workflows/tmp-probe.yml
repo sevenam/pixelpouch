@@ -16,4 +16,8 @@ jobs:
         with: { cache-on-failure: true, shared-key: "tmp-154-${{ matrix.os }}" }
       - run: cargo test --locked -p pixelpouch-video --test real_files trimming -- --nocapture --test-threads=1
       - if: always()
-        run: cargo run --locked -p pixelpouch-video --example tmp_trim -- tmp-probe/film.mp4 out.mp4 && base64 < out.mp4 | tr -d '\n' | fold -w 3000 | sed 's/^/B64 /'
+        run: |
+          for f in film silent; do
+            cargo run --locked -p pixelpouch-video --example tmp_trim -- "$PWD/tmp-probe/$f.mp4" "$PWD/$f-out.mp4"
+            base64 < $f-out.mp4 | tr -d '\n' | fold -w 3000 | sed "s/^/B64$f /"; echo
+          done

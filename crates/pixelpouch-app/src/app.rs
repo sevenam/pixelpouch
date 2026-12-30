@@ -47,6 +47,7 @@ use crate::thumbnails::{self, Thumbnails};
 use crate::top_bar;
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
+use crate::video_trim::{self, Trimmer};
 use crate::window_order::MainWindowHandle;
 use crate::window_size;
 use crate::{autostart, settings_ui::SystemStatus};
@@ -991,6 +992,9 @@ pub struct PixelPouchApp {
     /// Asking how to save a video as a GIF, and doing it.
     gif_dialog: Option<gif_export::Dialog>,
     gif_saver: Option<Saver>,
+    /// Asking how to trim a video, and doing it.
+    trim_dialog: Option<video_trim::Dialog>,
+    trimmer: Option<Trimmer>,
     /// Hotkeys, the tray, other instances and the library writer report here.
     events: mpsc::Receiver<Event>,
     sender: EventSender,
@@ -1194,6 +1198,8 @@ impl PixelPouchApp {
             mover: None,
             gif_dialog: None,
             gif_saver: None,
+            trim_dialog: None,
+            trimmer: None,
             events,
             sender,
             tray,
@@ -1255,6 +1261,11 @@ impl PixelPouchApp {
                 }
                 Event::GifSaved(saved) => {
                     self.gif_saved(saved);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::Trimmed(trimmed) => {
+                    self.video_trimmed(ctx, *trimmed);
                     ctx.request_repaint();
                     None
                 }
@@ -1528,6 +1539,8 @@ impl PixelPouchApp {
             || self.mover.is_some()
             || self.gif_dialog.is_some()
             || self.gif_saver.is_some()
+            || self.trim_dialog.is_some()
+            || self.trimmer.is_some()
             || self.screen_access.guide.is_some()
     }
 
@@ -2917,6 +2930,16 @@ impl PixelPouchApp {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
                 self.share(share, items, Instant::now());
             }
+            Command::Trim(video) => {
+                let file = reader.file_path(&video);
+                self.trim_dialog = video_trim::Dialog::new(file, video);
+                if self.trim_dialog.is_none() {
+                    let text =
+                        "This video can't be trimmed, as its file doesn't say how long it is.";
+                    self.library.notice = Some(Notice::new(text, true));
+                }
+                self.pause_video();
+            }
             Command::SaveGif(video) => {
                 let file = reader.file_path(&video);
                 self.gif_dialog = Some(gif_export::Dialog::new(file, &video));
@@ -3143,6 +3166,44 @@ impl PixelPouchApp {
                 Notice::new(format!("Could not save the GIF: {error}"), true)
             }
         });
+    }
+
+    /// The dialogs about trimming a video.
+    fn trim_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(trimmer) = &self.trimmer {
+            trimmer.show(ctx);
+        }
+        let answer = self.trim_dialog.as_mut().and_then(|d| d.show(ctx));
+        let Some(dialog) = answer.and_then(|_| self.trim_dialog.take()) else {
+            return;
+        };
+        if answer == Some(video_trim::Answer::Save) {
+            match dialog.save(&self.sender, self.settings.library_dir.clone()) {
+                Ok(trimmer) => self.trimmer = Some(trimmer),
+                Err(e) => self.video_trimmed(ctx, Err(e.to_string())),
+            }
+        }
+    }
+
+    fn video_trimmed(&mut self, ctx: &egui::Context, trimmed: video_trim::Trimmed) {
+        self.trimmer = None;
+        let notice = match trimmed {
+            Ok(Some(video)) => {
+                self.library.refresh();
+                if self.section == Section::Editor {
+                    self.open_in_editor(ctx, video.id);
+                }
+                let time = length(video.duration.unwrap_or_default());
+                Notice::new(format!("Saved the trimmed video ({time})."), false)
+            }
+            Ok(None) => Notice::new("The video was not trimmed.", false),
+            Err(error) => {
+                tracing::warn!("could not trim a video");
+                tracing::debug!(error, "in full");
+                Notice::new(format!("Could not trim the video: {error}"), true)
+            }
+        };
+        self.library.notice = Some(notice);
     }
 
     /// The screenshot in the editor as it is now, saved or not.
@@ -3718,6 +3779,7 @@ impl eframe::App for PixelPouchApp {
 
         self.location_dialogs(ui.ctx());
         self.gif_dialogs(ui.ctx());
+        self.trim_dialogs(ui.ctx());
         self.screen_access_dialog(ui.ctx());
         self.remember_viewed(ui.ctx(), false);
         self.apply_changes(ui.ctx());
@@ -3827,6 +3889,8 @@ mod tests {
             mover: None,
             gif_dialog: None,
             gif_saver: None,
+            trim_dialog: None,
+            trimmer: None,
             events,
             tray: None,
             tray_error: None,

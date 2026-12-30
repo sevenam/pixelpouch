@@ -27,6 +27,8 @@ pub enum Command {
     PlayElsewhere(Screenshot),
     /// Copy them, or save copies.
     Share(Share, Vec<Screenshot>),
+    /// Ask which part of this video to keep, in a new one.
+    Trim(Screenshot),
     /// Ask how to save this video as a GIF.
     SaveGif(Screenshot),
     /// Copy the text recognised in the screenshot with this id.
@@ -79,6 +81,7 @@ pub enum MenuItem {
     Open,
     PlayElsewhere,
     Share(Share),
+    Trim,
     SaveGif,
     Reveal,
     Favourite,
@@ -97,6 +100,7 @@ impl MenuItem {
             Self::Open => Command::Open(clicked.id),
             Self::PlayElsewhere => Command::PlayElsewhere(clicked.clone()),
             Self::Share(share) => Command::Share(share, selected),
+            Self::Trim => Command::Trim(clicked.clone()),
             Self::SaveGif => Command::SaveGif(clicked.clone()),
             Self::Reveal => Command::Reveal(selected),
             Self::Delete => Command::Delete(selected),
@@ -133,6 +137,9 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
     }
     if clicked.is_video() && entry(ui, Icon::ExternalLink, PLAY_ELSEWHERE, "") {
         picked = Some(MenuItem::PlayElsewhere);
+    }
+    if clicked.is_video() && entry(ui, Icon::Scissors, "Trim…", "") {
+        picked = Some(MenuItem::Trim);
     }
     ui.separator();
     for (label, shortcut, share) in [

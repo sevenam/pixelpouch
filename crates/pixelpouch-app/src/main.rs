@@ -42,6 +42,8 @@ mod thumbnails;
 mod top_bar;
 mod tray;
 mod updates;
+mod video_part;
+mod video_trim;
 mod window_order;
 mod window_size;
 mod zoom;

@@ -1057,6 +1057,12 @@ fn video_bar(ui: &mut egui::Ui, video: &Screenshot, actions: &mut Vec<Action>) {
     let mut button = tool_button(actions);
     for (image, text, hint, command) in [
         (
+            Icon::Scissors,
+            "Trim…",
+            "Cut off its start and end, and save that as a new video",
+            Command::Trim(video.clone()),
+        ),
+        (
             Icon::Film,
             "Save as GIF…",
             "Save it or a part of it as a GIF, for places that don't take videos",
