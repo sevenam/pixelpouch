@@ -25,15 +25,18 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
     SCStreamErrorCode, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
-use pixelpouch_capture::Rect;
+use pixelpouch_capture::{CaptureBackend as _, CaptureOptions, Rect};
 
 use super::{describe, failed};
 use crate::parts::{Layout, Part};
+use crate::picture::to_nv12;
 use crate::run::{RATE, Source};
 use crate::{Error, Result};
 
 /// How long macOS may take for an answer or the first picture.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long to wait for the first picture before taking a screenshot instead.
+const SOON: Duration = Duration::from_millis(500);
 
 /// The streams, which run until this is dropped.
 pub struct Streams {
@@ -43,6 +46,9 @@ pub struct Streams {
     /// The last picture that was returned.
     picture: Vec<u8>,
     was_stopped: bool,
+    /// What the whole picture shows, in desktop units.
+    area: Rect,
+    cursor: bool,
 }
 
 /// What the streams write to, from threads of their own.
@@ -74,12 +80,22 @@ impl Shared {
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Waits up to `time` for the parts that have no picture yet.
+    fn wait_for_all(&self, time: Duration) -> MutexGuard<'_, Now> {
+        self.news
+            .wait_timeout_while(self.now(), time, |now| {
+                now.ended.is_none() && now.missing.contains(&true)
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
 }
 
 impl Streams {
-    /// Starts them. The window of this process that has the title `leave_out`
+    /// Starts them, to show `area`. The window of this process that has the title `leave_out`
     /// isn't in the pictures.
-    pub fn new(layout: &Layout, cursor: bool, leave_out: Option<&str>) -> Result<Self> {
+    pub fn new(layout: &Layout, area: Rect, cursor: bool, leave_out: Option<&str>) -> Result<Self> {
         let content = content()?;
         let left_out = leave_out.map_or_else(NSArray::new, |title| own_windows(&content, title));
         tracing::debug!(windows = left_out.count(), "left out of the recording");
@@ -102,6 +118,8 @@ impl Streams {
             }),
             picture: Vec::new(),
             was_stopped: false,
+            area,
+            cursor,
         };
         for (index, part) in layout.parts.iter().enumerate() {
             let output = Output::new(Ivars {
@@ -119,21 +137,38 @@ impl Streams {
         }
         Ok(streams)
     }
+
+    /// Has a screenshot be the first picture. macOS may give none until
+    /// something changes on that part of the screen.
+    fn start_with_screenshot(&self) -> Result<()> {
+        let options = CaptureOptions {
+            include_cursor: self.cursor,
+        };
+        let shot = pixelpouch_capture::default_backend().capture_rect(self.area, &options)?;
+        let mut picture = Vec::new();
+        let (width, height) = self.shared.now().size;
+        to_nv12(&shot.image, width, height, &mut picture);
+        let mut now = self.shared.now();
+        if now.missing.contains(&true) {
+            tracing::debug!("nothing changes yet; starting with a screenshot");
+            now.picture = picture;
+            now.changed = true;
+            now.missing.fill(false);
+        }
+        Ok(())
+    }
 }
 
 impl Source for Streams {
     fn next(&mut self) -> Result<Option<&[u8]>> {
-        let mut now = self.shared.now();
-        if now.missing.contains(&true) {
-            now = self
-                .shared
-                .news
-                .wait_timeout_while(now, PATIENCE, |now| {
-                    now.ended.is_none() && now.missing.contains(&true)
-                })
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+        let late = {
+            let now = self.shared.wait_for_all(SOON);
+            now.ended.is_none() && now.missing.contains(&true)
+        };
+        if late && let Err(e) = self.start_with_screenshot() {
+            tracing::warn!(error = %e, "no screenshot to start with");
         }
+        let mut now = self.shared.wait_for_all(PATIENCE);
         if let Some(end) = &now.ended {
             self.was_stopped = end.by_user;
             return Err(Error::Recording(end.why.clone()));

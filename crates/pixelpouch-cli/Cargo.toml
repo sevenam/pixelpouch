@@ -1,6 +1,6 @@
 [package]
 name = "pixelpouch-cli"
-description = "Takes screenshots from the terminal."
+description = "Takes screenshots and records the screen from the terminal."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,20 +16,20 @@ pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
 pixelpouch-library.workspace = true
 pixelpouch-clipboard.workspace = true
+pixelpouch-record.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+ctrlc.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -202,8 +202,8 @@ fn allow(audio: &AVMediaType, signals: &Signals) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Recording(
-            "macOS doesn't let PixelPouch use it. Allow it in System Settings, under Privacy & \
-             Security > Microphone"
+            "macOS doesn't allow it. Turn it on for PixelPouch, or for the terminal if you record \
+             from there, in System Settings, under Privacy & Security > Microphone"
                 .to_owned(),
         ))
     }

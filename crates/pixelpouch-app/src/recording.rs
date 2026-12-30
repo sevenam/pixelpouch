@@ -254,13 +254,10 @@ fn finish(recorder: Recorder, mut video: NewVideo, root: &Path) -> Saved {
     Saved { result, cut_short }
 }
 
-/// A file to record to. It isn't in the library's folder, which may be slow or
-/// synchronised with other computers. Removes what a crash left behind.
+/// A file to record to. Removes what a crash left behind.
 fn new_file() -> std::io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let folder = directories::ProjectDirs::from("", "", pixelpouch_core::APP_NAME)
-        .map_or_else(std::env::temp_dir, |dirs| dirs.data_local_dir().to_owned())
-        .join("recordings");
+    let folder = pixelpouch_core::recorder::folder();
     std::fs::create_dir_all(&folder)?;
     for left in std::fs::read_dir(&folder)?.flatten() {
         if left.path().extension().is_some_and(|e| e == "part") {

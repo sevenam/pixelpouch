@@ -958,6 +958,8 @@ pub struct PixelPouchApp {
     /// The program that waits for the current capture. It gets the capture
     /// instead of the library.
     caller: Option<Caller>,
+    /// Another program that records what was selected.
+    other_recording: Option<OtherRecording>,
     recording: Option<Recording>,
     /// How large the screenshot was that a region is selected on (Wayland).
     frozen_size: (u32, u32),
@@ -1066,6 +1068,15 @@ impl Return {
     }
 }
 
+/// A recording by another program, which PixelPouch's windows stay away for.
+#[derive(Debug)]
+struct OtherRecording {
+    /// Its [`Caller::id`].
+    id: u64,
+    /// What to tell it once the windows are gone.
+    answer: Option<(Caller, selection::Answer)>,
+}
+
 /// Whether the main window at the start, or a capture's overlay, may still be
 /// on the screen after it was done with.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1099,12 +1110,11 @@ impl PixelPouchApp {
         if let Some(primary) = startup.instance {
             primary.serve(sender.clone());
         }
-        let (tray, tray_error) = match Tray::create(settings.capture.delay) {
+        let tray = Tray::create(settings.capture.delay)
+            .inspect_err(|e| tracing::warn!(error = %e, "no tray icon"));
+        let (tray, tray_error) = match tray {
             Ok(tray) => (Some(tray), None),
-            Err(e) => {
-                tracing::warn!(error = %e, "no tray icon");
-                (None, Some(e))
-            }
+            Err(e) => (None, Some(e)),
         };
         let wayland = DisplayServer::current().is_wayland();
         if wayland {
@@ -1159,6 +1169,7 @@ impl PixelPouchApp {
             capture_options: CaptureOptions::default(),
             captured_at: SystemTime::now(),
             caller: None,
+            other_recording: None,
             recording: None,
             frozen_size: (0, 0),
             window: MainWindow {
@@ -1696,10 +1707,24 @@ impl PixelPouchApp {
 
     /// Has the user select something for another program.
     fn select_for(&mut self, ctx: &egui::Context, request: selection::Request, caller: Caller) {
-        let kind = match request.what {
-            Select::Region => CaptureKind::Region,
-            Select::Window => CaptureKind::Window,
+        let kind = match (request.what, request.to_record) {
+            (Select::Region, false) => CaptureKind::Region,
+            (Select::Window, false) => CaptureKind::Window,
+            (Select::Region, true) => CaptureKind::RecordRegion,
+            (Select::Window, true) => CaptureKind::RecordWindow,
         };
+        if request.to_record && self.recording.is_some() {
+            caller.answer(selection::Answer::Failed(
+                "PixelPouch is recording already".to_owned(),
+            ));
+            return;
+        }
+        if self.wayland && kind == CaptureKind::RecordWindow {
+            caller.answer(selection::Answer::Failed(
+                "on Wayland, the desktop has you select the window to record".to_owned(),
+            ));
+            return;
+        }
         let cursor = request
             .cursor
             .unwrap_or(self.settings.capture.include_cursor);
@@ -1717,12 +1742,18 @@ impl PixelPouchApp {
         }
     }
 
-    /// Stops the current capture if it was for the program with this id.
+    /// Stops the current capture if it was for the program with this id, or
+    /// comes back after its recording.
     fn caller_gone(&mut self, ctx: &egui::Context, id: u64) {
         if self.caller.take_if(|c| c.id() == id).is_some() {
             tracing::info!("nobody waits for the selection any more");
             self.capture_error = None;
             self.finish_region_capture(ctx, None, None);
+        } else if self.other_recording.take_if(|r| r.id == id).is_some() {
+            tracing::info!("the recording by another program is over");
+            if self.recording.is_none() {
+                self.recording_over(ctx, false);
+            }
         }
     }
 
@@ -2189,7 +2220,7 @@ impl PixelPouchApp {
                 let target = Target::Shared(*shared);
                 self.region = RegionCapture::Idle;
                 self.window.leaving = Leaving::NextFrame;
-                self.window.after_recording = std::mem::take(&mut self.window.after_capture);
+                self.stay_away_for_recording();
                 let mode = if self.capture_kind == CaptureKind::RecordWindow {
                     CaptureMode::Window
                 } else {
@@ -2269,14 +2300,23 @@ impl PixelPouchApp {
         }
         self.region = flash.map_or(RegionCapture::Idle, RegionCapture::Flashing);
         if let Some(caller) = self.caller.take() {
-            caller.answer(match (capture, self.capture_error.take()) {
-                (Some(capture), _) => selection::Answer::Captured(self.selected(capture)),
-                (None, Some(e)) => selection::Answer::Failed(e),
-                (None, None) => selection::Answer::Cancelled,
-            });
+            match (capture, self.capture_error.take()) {
+                (Some(capture), _) if records => {
+                    self.stay_away_for_recording();
+                    let answer = selection::Answer::Captured(self.selected(capture));
+                    self.other_recording = Some(OtherRecording {
+                        id: caller.id(),
+                        answer: Some((caller, answer)),
+                    });
+                }
+                (Some(capture), _) => {
+                    caller.answer(selection::Answer::Captured(self.selected(capture)));
+                }
+                (None, Some(e)) => caller.answer(selection::Answer::Failed(e)),
+                (None, None) => caller.answer(selection::Answer::Cancelled),
+            }
         } else if let Some(capture) = capture.take_if(|_| records) {
-            // The window stays away while recording.
-            self.window.after_recording = std::mem::take(&mut self.window.after_capture);
+            self.stay_away_for_recording();
             self.record_selected(capture);
         } else if let Some(capture) = capture {
             tracing::info!(
@@ -2324,6 +2364,15 @@ impl PixelPouchApp {
             self.bring_back(ctx);
         }
         ctx.request_repaint();
+    }
+
+    /// Has the main window come back only after the recording.
+    fn stay_away_for_recording(&mut self) {
+        let back = std::mem::take(&mut self.window.after_capture);
+        // Otherwise another recording may still keep it away.
+        if back != Return::No {
+            self.window.after_recording = back;
+        }
     }
 
     /// Records what `selected` shows.
@@ -2388,6 +2437,12 @@ impl PixelPouchApp {
                 Leaving::NextFrame => false,
                 Leaving::Since(at) => at.elapsed() >= self.hide_delay(),
             };
+        if clear
+            && let Some(other) = &mut self.other_recording
+            && let Some((caller, answer)) = other.answer.take()
+        {
+            caller.answer(answer);
+        }
         let Some(recording) = &mut self.recording else {
             return;
         };
@@ -2493,6 +2548,7 @@ impl PixelPouchApp {
             width: capture.image.width(),
             height: capture.image.height(),
             bounds: (b.x, b.y, b.width, b.height),
+            of: self.wayland.then_some(self.frozen_size),
             window: capture.window.map(|w| (w.app_name, w.title)),
             captured_at: self.captured_at,
             pixels: capture.image.into_raw(),
@@ -3596,7 +3652,9 @@ impl eframe::App for PixelPouchApp {
             self.pause_video();
         }
         if let Some(text_reader) = &self.library.text_reader {
-            let idle = matches!(self.region, RegionCapture::Idle) && self.recording.is_none();
+            let idle = matches!(self.region, RegionCapture::Idle)
+                && self.recording.is_none()
+                && self.other_recording.is_none();
             text_reader.set_paused(!idle);
         }
         // Also runs instead of `ui` when the hidden main window is skipped.
@@ -3604,10 +3662,14 @@ impl eframe::App for PixelPouchApp {
         // UI pass, so ask for one. They also need one to close.
         let waiting = matches!(self.region, RegionCapture::Waiting { .. })
             || (matches!(self.region, RegionCapture::Idle)
-                && self
+                && (self
                     .recording
                     .as_ref()
-                    .is_some_and(Recording::needs_attention));
+                    .is_some_and(Recording::needs_attention)
+                    || self
+                        .other_recording
+                        .as_ref()
+                        .is_some_and(|r| r.answer.is_some())));
         if waiting && self.window.leaving != Leaving::NextFrame {
             // For as long as ten seconds, so not all the time.
             self.paint_while_hidden(ctx);
@@ -3747,6 +3809,7 @@ mod tests {
             capture_options: CaptureOptions::default(),
             captured_at: SystemTime::UNIX_EPOCH,
             caller: None,
+            other_recording: None,
             recording: None,
             frozen_size: (0, 0),
             window: MainWindow::default(),
@@ -3986,6 +4049,39 @@ mod tests {
             // Any other kind stops it as well.
             app.handle_request(&ctx, Request::Capture(CaptureKind::RecordFullScreen));
             assert!(app.recording.is_none());
+            assert_eq!(app.window.visible, visible);
+        }
+    }
+
+    #[test]
+    fn the_window_stays_away_while_another_program_records() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        for visible in [true, false] {
+            let window = egui::ViewportInfo {
+                focused: Some(true),
+                ..egui::ViewportInfo::default()
+            };
+            let (caller, answers) = Caller::new();
+            let id = caller.id();
+            app.caller = Some(caller);
+            app.window.visible = visible;
+            app.capture_kind = CaptureKind::RecordRegion;
+            asked_of_window(&ctx, window, |ctx| {
+                assert_eq!(visible && app.hide_for_capture(ctx), visible);
+                capture(&mut app, ctx, 0);
+                app.drive_recording(ctx);
+                assert!(answers.try_recv().is_err(), "the overlay is still there");
+                app.window.leaving = Leaving::Gone;
+                app.drive_recording(ctx);
+            });
+            let answer = answers.try_recv().expect("answer");
+            assert!(matches!(answer, selection::Answer::Captured(_)));
+            assert!(app.recording.is_none() && app.awaited.is_none());
+            assert!(!app.window.visible);
+            app.caller_gone(&ctx, id);
+            assert!(app.other_recording.is_none());
             assert_eq!(app.window.visible, visible);
         }
     }

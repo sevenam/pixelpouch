@@ -1,4 +1,4 @@
-//! `pixelpouch-cli`: screenshots from the terminal.
+//! `pixelpouch-cli`: screenshots and videos from the terminal.
 //!
 //! It captures by itself, so the app doesn't have to be running, and saves
 //! into the same library. Only what was asked for goes to stdout; everything
@@ -7,6 +7,7 @@
 mod args;
 mod clipboard;
 mod programs;
+mod record;
 mod screen;
 mod select;
 
@@ -21,7 +22,7 @@ use clap::{CommandFactory as _, Parser as _};
 use pixelpouch_capture::{Capture, CaptureOptions, CapturedWindow, MonitorInfo, Rect};
 use pixelpouch_core::instance;
 use pixelpouch_core::selection::{Request, Select};
-use pixelpouch_core::settings::{ImageFormat, Settings, SettingsStore};
+use pixelpouch_core::settings::{self, ImageFormat, Settings, SettingsStore};
 use pixelpouch_library::{CaptureMode, Library, NewCapture, layout};
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
@@ -29,11 +30,13 @@ use tracing_subscriber::EnvFilter;
 use crate::args::{Cli, Command, Options};
 use crate::screen::Target;
 
-/// The user cancelled the selection.
+/// The user cancelled, such as while selecting.
 const CANCELLED: u8 = 3;
 
 fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("error"));
+    // On some Wayland desktops, that one has hundreds of errors that aren't.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("error,libwayshot_xcap=off"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
@@ -103,6 +106,7 @@ fn run(command: Command) -> anyhow::Result<ExitCode> {
             }
             take(&Target::Window(window), CaptureMode::Window, &options)?;
         }
+        Command::Record(what) => return record::run(what),
         Command::Windows { json } => {
             // Without it, macOS leaves out the titles.
             screen::check_permission()?;
@@ -158,12 +162,13 @@ impl From<Rect> for Bounds {
 
 fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result<()> {
     check_output(options);
-    screen::check_cursor(options.include_cursor())?;
+    screen::check_cursor(options.cursor.include())?;
     screen::check_permission()?;
     // Before the wait, so mistakes show at once.
     let destination = Destination::new(options)?;
     let capture_options = CaptureOptions {
-        include_cursor: options.include_cursor().unwrap_or_else(cursor_setting),
+        include_cursor: (options.cursor.include())
+            .unwrap_or_else(|| capture_settings().include_cursor),
     };
 
     std::thread::sleep(options.delay);
@@ -179,7 +184,7 @@ fn take(target: &Target, mode: CaptureMode, options: &Options) -> anyhow::Result
 /// Has the user select something in the app's overlay.
 fn take_by_hand(what: Select, options: &Options) -> anyhow::Result<ExitCode> {
     check_output(options);
-    screen::check_cursor(options.include_cursor())?;
+    screen::check_cursor(options.cursor.include())?;
     let destination = Destination::new(options)?;
     // Before the wait too, as it can take a moment.
     select::start_app()?;
@@ -187,12 +192,14 @@ fn take_by_hand(what: Select, options: &Options) -> anyhow::Result<ExitCode> {
     std::thread::sleep(options.delay);
     let request = Request {
         what,
-        cursor: options.include_cursor(),
+        cursor: options.cursor.include(),
+        to_record: false,
     };
-    let Some((capture, captured_at)) = select::select(request)? else {
+    let Some(selection) = select::select(request)? else {
         eprintln!("pixelpouch-cli: cancelled");
         return Ok(ExitCode::from(CANCELLED));
     };
+    let (capture, captured_at) = (selection.capture, selection.captured_at);
     // Selecting a window can also give an area.
     let mode = if capture.window.is_some() {
         CaptureMode::Window
@@ -327,12 +334,13 @@ fn load_settings() -> anyhow::Result<Settings> {
         .context("could not read PixelPouch's settings")
 }
 
-/// Whether the settings want the mouse cursor in the picture. Only the
-/// library needs settings that can be read.
-fn cursor_setting() -> bool {
+/// The settings for what isn't said. Only the library needs settings that can
+/// be read.
+fn capture_settings() -> settings::CaptureOptions {
     load_settings()
         .inspect_err(|e| tracing::warn!("{e:#}"))
-        .is_ok_and(|s| s.capture.include_cursor)
+        .unwrap_or_default()
+        .capture
 }
 
 /// Opens the library the settings name. Like the app, it doesn't make a new
@@ -355,12 +363,17 @@ fn save(
     let saved = library
         .save(capture, format)
         .context("could not save to the library")?;
-    let told = instance::socket_name()
-        .and_then(|name| instance::send(&name, &instance::saved_line(saved.id)));
+    tell_app(saved.id);
+    Ok((library.file_path(&saved.record), saved.id))
+}
+
+/// Has PixelPouch show what was added to the library, if it is running.
+fn tell_app(id: i64) {
+    let told =
+        instance::socket_name().and_then(|name| instance::send(&name, &instance::saved_line(id)));
     if let Err(e) = told {
         tracing::debug!(error = %e, "no running PixelPouch to tell");
     }
-    Ok((library.file_path(&saved.record), saved.id))
 }
 
 #[derive(Debug, Serialize)]
