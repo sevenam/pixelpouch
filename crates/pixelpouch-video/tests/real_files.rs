@@ -297,7 +297,8 @@ fn trimming_others() {
     };
     for name in names {
         let path = file(name);
-        let to = dir.path().join("trimmed");
+        // Each to its own file, as macOS doesn't write over another one.
+        let to = dir.path().join(format!("trimmed {name}"));
         let to = to.with_extension(pixelpouch_video::trimmed_extension(&path));
         let whole = pixelpouch_video::info(&path).expect("info").duration;
         let quarter = whole.expect("a length") / 4;
