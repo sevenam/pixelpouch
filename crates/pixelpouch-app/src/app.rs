@@ -47,6 +47,7 @@ use crate::thumbnails::{self, Thumbnails};
 use crate::top_bar;
 use crate::tray::Tray;
 use crate::updates::{self, UpdateChecker};
+use crate::video_trim::{self, Trimmer};
 use crate::window_order::MainWindowHandle;
 use crate::window_size;
 use crate::{autostart, settings_ui::SystemStatus};
@@ -369,6 +370,24 @@ fn screenshots(n: usize) -> String {
         "1 screenshot".to_owned()
     } else {
         format!("{n} screenshots")
+    }
+}
+
+/// Asking how to turn a video into something else, and doing it.
+#[derive(Debug, Default)]
+struct VideoDialogs {
+    gif_dialog: Option<gif_export::Dialog>,
+    gif_saver: Option<Saver>,
+    trim_dialog: Option<video_trim::Dialog>,
+    trimmer: Option<Trimmer>,
+}
+
+impl VideoDialogs {
+    fn is_open(&self) -> bool {
+        self.gif_dialog.is_some()
+            || self.gif_saver.is_some()
+            || self.trim_dialog.is_some()
+            || self.trimmer.is_some()
     }
 }
 
@@ -988,9 +1007,8 @@ pub struct PixelPouchApp {
     location_prompt: Option<Prompt>,
     /// The library is being moved.
     mover: Option<Mover>,
-    /// Asking how to save a video as a GIF, and doing it.
-    gif_dialog: Option<gif_export::Dialog>,
-    gif_saver: Option<Saver>,
+    /// What is asked or done about a video.
+    video: VideoDialogs,
     /// Hotkeys, the tray, other instances and the library writer report here.
     events: mpsc::Receiver<Event>,
     sender: EventSender,
@@ -1192,8 +1210,7 @@ impl PixelPouchApp {
             unsaved: Vec::new(),
             location_prompt: None,
             mover: None,
-            gif_dialog: None,
-            gif_saver: None,
+            video: VideoDialogs::default(),
             events,
             sender,
             tray,
@@ -1255,6 +1272,11 @@ impl PixelPouchApp {
                 }
                 Event::GifSaved(saved) => {
                     self.gif_saved(saved);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::Trimmed(trimmed) => {
+                    self.video_trimmed(ctx, *trimmed);
                     ctx.request_repaint();
                     None
                 }
@@ -1526,8 +1548,7 @@ impl PixelPouchApp {
         self.library.has_dialog()
             || self.location_prompt.is_some()
             || self.mover.is_some()
-            || self.gif_dialog.is_some()
-            || self.gif_saver.is_some()
+            || self.video.is_open()
             || self.screen_access.guide.is_some()
     }
 
@@ -2917,9 +2938,19 @@ impl PixelPouchApp {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
                 self.share(share, items, Instant::now());
             }
+            Command::Trim(video) => {
+                let file = reader.file_path(&video);
+                self.video.trim_dialog = video_trim::Dialog::new(file, video);
+                if self.video.trim_dialog.is_none() {
+                    let text =
+                        "This video can't be trimmed, as its file doesn't say how long it is.";
+                    self.library.notice = Some(Notice::new(text, true));
+                }
+                self.pause_video();
+            }
             Command::SaveGif(video) => {
                 let file = reader.file_path(&video);
-                self.gif_dialog = Some(gif_export::Dialog::new(file, &video));
+                self.video.gif_dialog = Some(gif_export::Dialog::new(file, &video));
                 self.pause_video();
             }
             Command::CopyText(id) => {
@@ -3107,21 +3138,21 @@ impl PixelPouchApp {
 
     /// The dialogs about saving a video as a GIF.
     fn gif_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(saver) = &self.gif_saver {
+        if let Some(saver) = &self.video.gif_saver {
             saver.show(ctx);
         }
-        let Some(dialog) = &mut self.gif_dialog else {
+        let Some(dialog) = &mut self.video.gif_dialog else {
             return;
         };
         match dialog.show(ctx, &mut self.settings.gif) {
             None => {}
-            Some(gif_export::Answer::Cancel) => self.gif_dialog = None,
+            Some(gif_export::Answer::Cancel) => self.video.gif_dialog = None,
             Some(gif_export::Answer::Save) => {
                 // Stays if no file was picked.
                 if let Some(started) = dialog.save(&self.sender, self.settings.gif) {
-                    self.gif_dialog = None;
+                    self.video.gif_dialog = None;
                     match started {
-                        Ok(saver) => self.gif_saver = Some(saver),
+                        Ok(saver) => self.video.gif_saver = Some(saver),
                         Err(e) => self.gif_saved(Err(e.to_string())),
                     }
                 }
@@ -3130,7 +3161,7 @@ impl PixelPouchApp {
     }
 
     fn gif_saved(&mut self, saved: gif_export::Saved) {
-        self.gif_saver = None;
+        self.video.gif_saver = None;
         self.library.notice = Some(match saved {
             Ok(Some((path, bytes))) => {
                 let size = gif_export::megabytes(bytes);
@@ -3143,6 +3174,44 @@ impl PixelPouchApp {
                 Notice::new(format!("Could not save the GIF: {error}"), true)
             }
         });
+    }
+
+    /// The dialogs about trimming a video.
+    fn trim_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(trimmer) = &self.video.trimmer {
+            trimmer.show(ctx);
+        }
+        let answer = self.video.trim_dialog.as_mut().and_then(|d| d.show(ctx));
+        let Some(dialog) = answer.and_then(|_| self.video.trim_dialog.take()) else {
+            return;
+        };
+        if answer == Some(video_trim::Answer::Save) {
+            match dialog.save(&self.sender, self.settings.library_dir.clone()) {
+                Ok(trimmer) => self.video.trimmer = Some(trimmer),
+                Err(e) => self.video_trimmed(ctx, Err(e.to_string())),
+            }
+        }
+    }
+
+    fn video_trimmed(&mut self, ctx: &egui::Context, trimmed: video_trim::Trimmed) {
+        self.video.trimmer = None;
+        let notice = match trimmed {
+            Ok(Some(video)) => {
+                self.library.refresh();
+                if self.section == Section::Editor {
+                    self.open_in_editor(ctx, video.id);
+                }
+                let time = length(video.duration.unwrap_or_default());
+                Notice::new(format!("Saved the trimmed video ({time})."), false)
+            }
+            Ok(None) => Notice::new("The video was not trimmed.", false),
+            Err(error) => {
+                tracing::warn!("could not trim a video");
+                tracing::debug!(error, "in full");
+                Notice::new(format!("Could not trim the video: {error}"), true)
+            }
+        };
+        self.library.notice = Some(notice);
     }
 
     /// The screenshot in the editor as it is now, saved or not.
@@ -3718,6 +3787,7 @@ impl eframe::App for PixelPouchApp {
 
         self.location_dialogs(ui.ctx());
         self.gif_dialogs(ui.ctx());
+        self.trim_dialogs(ui.ctx());
         self.screen_access_dialog(ui.ctx());
         self.remember_viewed(ui.ctx(), false);
         self.apply_changes(ui.ctx());
@@ -3825,8 +3895,7 @@ mod tests {
             unsaved: Vec::new(),
             location_prompt: None,
             mover: None,
-            gif_dialog: None,
-            gif_saver: None,
+            video: VideoDialogs::default(),
             events,
             tray: None,
             tray_error: None,
@@ -4286,6 +4355,46 @@ mod tests {
         delete(&mut app, &video);
         assert_eq!(opened(&app), None);
         assert_eq!(app.section, Section::Library);
+    }
+
+    #[test]
+    fn a_trimmed_video_opens_where_the_original_was() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx, dir.path());
+        let video = add_video(&mut app);
+        app.open_in_editor(&ctx, video.id);
+        app.run_library_command(&ctx, Command::Trim(video.clone()));
+        assert!(app.video.trim_dialog.is_some() && app.has_dialog());
+        app.video.trim_dialog = None;
+
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../pixelpouch-video/tests/files/beep.mp4");
+        let trim = |app: &mut PixelPouchApp| {
+            let reader = app.library.reader.as_mut().expect("a library");
+            let start = Duration::from_secs(1);
+            let trimmed = reader.save_trimmed(&file, video.id, start).expect("save");
+            app.video_trimmed(&ctx, Ok(Some(trimmed.clone())));
+            trimmed.id
+        };
+        let first = trim(&mut app);
+        assert_eq!(opened(&app), Some(first));
+        // From the library it stays there.
+        app.section = Section::Library;
+        trim(&mut app);
+        assert_eq!(opened(&app), Some(first));
+        assert_eq!(app.section, Section::Library);
+        let notice = app.library.notice.take().expect("notice");
+        assert_eq!(notice.text, "Saved the trimmed video (0:02).");
+
+        app.video_trimmed(&ctx, Err("no codec".to_owned()));
+        let notice = app.library.notice.take().expect("notice");
+        assert!(notice.text.contains("no codec"));
+
+        let mut unknown = video.clone();
+        unknown.record.duration = Some(Duration::ZERO);
+        app.run_library_command(&ctx, Command::Trim(unknown));
+        assert!(app.video.trim_dialog.is_none() && app.library.notice.is_some());
     }
 
     #[test]

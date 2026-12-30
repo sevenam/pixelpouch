@@ -126,6 +126,8 @@ pub enum Event {
     Shared(Done),
     /// A GIF was made from a video, or that failed or was cancelled.
     GifSaved(crate::gif_export::Saved),
+    /// The same for trimming a video.
+    Trimmed(Box<crate::video_trim::Trimmed>),
     /// Looking for a newer version got further.
     Updates(crate::updates::Status),
     /// The user has allowed PixelPouch to record the screen (macOS).

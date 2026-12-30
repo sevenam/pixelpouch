@@ -456,3 +456,53 @@ fn a_recording_is_saved_like_a_capture() {
     assert!(lib.save_video(&video(None)).is_err());
     assert_eq!(lib.count().expect("count"), 2);
 }
+
+#[test]
+fn a_trimmed_video_is_put_next_to_the_original() {
+    let (_dir, mut lib) = library();
+    let files =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pixelpouch-video/tests/files");
+    let original = lib
+        .save_video(&NewVideo {
+            file: files.join("colours.mp4"),
+            captured_at: at(1_790_000_000),
+            mode: CaptureMode::Window,
+            source_app: Some("Player".to_owned()),
+            window_title: Some("A film".to_owned()),
+        })
+        .expect("save");
+    let category = lib
+        .create_label(Kind::Category, "Talks", None)
+        .expect("category");
+    let tag = lib.create_label(Kind::Tag, "short", None).expect("tag");
+    lib.set_category(&[original.id], Some(category))
+        .expect("set");
+    lib.add_tags(&[original.id], &[tag]).expect("tag it");
+    lib.set_note(original.id, "for Monday").expect("note");
+
+    let start = Duration::from_millis(1500);
+    let trimmed = files.join("red-blue.mp4");
+    let saved = lib
+        .save_trimmed(&trimmed, original.id, start)
+        .expect("save");
+    let stem = original.path.strip_suffix(".mp4").expect("an MP4");
+    assert_eq!(saved.path, format!("{stem}-trimmed.mp4"));
+    assert_eq!(saved.captured_at, original.captured_at + start);
+    assert_eq!(saved.duration, Some(Duration::from_secs(2)));
+    assert_eq!(saved.window_title.as_deref(), Some("A film"));
+    assert_eq!(saved.category, Some(category));
+    assert_eq!(lib.tags_of(&[saved.id]).expect("tags")[&saved.id], [tag]);
+    assert_eq!(
+        lib.note(saved.id).expect("note").as_deref(),
+        Some("for Monday")
+    );
+
+    let again = lib
+        .save_trimmed(&trimmed, original.id, start)
+        .expect("save");
+    assert_eq!(again.path, format!("{stem}-trimmed-2.mp4"));
+    assert_eq!(lib.count().expect("count"), 3);
+    assert!(lib.file_path(&original).exists());
+    assert!(lib.scan(&Task::QUIET).expect("scan").is_unchanged());
+    assert!(lib.save_trimmed(&trimmed, 999, start).is_err());
+}

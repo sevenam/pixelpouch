@@ -45,7 +45,7 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
 | `pixelpouch-record` | Recording the screen to a video |
-| `pixelpouch-video` | Size, length, pictures and sound of videos in the library, and saving them as GIF |
+| `pixelpouch-video` | Size, length, pictures and sound of videos in the library, trimming them, and saving them as GIF |
 | `pixelpouch-play` | Playing videos: what to show when, and their sound |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
@@ -259,7 +259,7 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 
 ### Videos
 
-MP4 and WebM videos in the library folder are in the library too, marked with their length. They can have a category, tags and a star, are searched like screenshots, and are copied, saved and deleted the same way. They can't be edited, and text in them isn't read.
+MP4 and WebM videos in the library folder are in the library too, marked with their length. They can have a category, tags and a star, are searched like screenshots, and are copied, saved and deleted the same way. Apart from [trimming](#trimming-a-video) they can't be edited, and text in them isn't read.
 
 `Enter` or a double-click plays a video in the editor. Below it are play and pause, a timeline to click or drag, and the volume, which PixelPouch remembers. On the right you can write a note, as for screenshots. **Open in another player** in the toolbar and in the context menu starts your system's video player instead.
 
@@ -270,11 +270,21 @@ MP4 and WebM videos in the library folder are in the library too, marked with th
 | `M` | Sound off or on |
 | `Page Up` / `Page Down` | Previous or next in the library |
 
+#### Trimming a video
+
+**Trim…** in the toolbar of the editor and in the context menu of a video cuts off its start and end, such as the seconds before you begin and those until you reach **Stop**. Two pictures show where it will start and end; drag the sliders below them, or click a time to type one.
+
+The result is a new video in the library, next to the original and with its category, tags and note. The original stays as it is until you delete it. The new video is encoded again, so it starts and ends exactly where you chose, and has nothing in it of what was cut off.
+
+#### Saving a video as a GIF
+
 **Save as GIF…** in the context menu of a video makes a GIF of it, or of a part, for places that don't take videos. Two pictures show where the part starts and ends. Choose how large the GIF should be and how many pictures a second it has: 800 pixels wide and 10 a second at first, and after that what you chose last. The file is saved where you say, not in the library, and has no sound.
 
 GIFs are much larger than videos if a lot moves in them. As only what changes is stored, one of a window where little happens stays small. PixelPouch warns before it makes one that may become large, and shows the size so far while it does, so that you can cancel. A GIF has at most 256 colours for what changes from one picture to the next, so photos and films in it look a little coarser.
 
-Their thumbnails are made by the system, which also reads the videos to play them and for GIFs. Where it can't decode a video, there is a film icon instead, and PixelPouch can neither play it nor make a GIF of it: on macOS that is so for WebM, on Windows for formats without an installed codec, and on Linux without the program `ffmpeg` (package `ffmpeg`), which the `.deb` recommends. Sound on Linux takes PipeWire; without it videos play silently.
+#### What the system has to be able to do
+
+The thumbnails of videos are made by the system, which also reads the videos to play them, to trim them and for GIFs. Where it can't decode a video, there is a film icon instead, and PixelPouch can't play it, trim it or make a GIF of it: on macOS that is so for WebM, on Windows for formats without an installed codec, and on Linux without the program `ffmpeg` (package `ffmpeg`), which the `.deb` recommends. Sound on Linux takes PipeWire; without it videos play silently.
 
 ### macOS permission
 

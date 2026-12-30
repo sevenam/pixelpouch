@@ -187,6 +187,21 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(dirs.cache_dir().join("copies"))
 }
 
+/// Makes a new, empty folder there, to remove once it isn't needed any more.
+/// [`clean_up`] removes what a crash leaves behind.
+pub fn cache_folder() -> io::Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let cache = cache_dir().ok_or_else(|| io::Error::other("there is no cache folder"))?;
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let folder = cache.join(format!("{}-{n}", std::process::id()));
+    if folder.exists() {
+        // Of an earlier process with this number.
+        fs::remove_dir_all(&folder)?;
+    }
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
 /// Removes the copies nobody is likely to need any more, in the background.
 pub fn clean_up() {
     let Some(cache) = cache_dir() else {

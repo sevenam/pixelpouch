@@ -513,6 +513,46 @@ impl Library {
         self.index_new(record)
     }
 
+    /// Copies what was made of the video with this id by trimming it into the
+    /// library folder, next to that one, and indexes it. It started at
+    /// `start` of the other one, and gets its category, tags and note.
+    pub fn save_trimmed(&mut self, file: &Path, of: i64, start: Duration) -> Result<Screenshot> {
+        self.check_available()?;
+        let original = self.get(of)?;
+        let note = self.note(of)?;
+        let tags = self.tags_of(&[of])?.remove(&of).unwrap_or_default();
+        let mut record = scan::describe_file(file)?;
+        let extension = file
+            .extension()
+            .map_or("mp4".into(), |e| e.to_string_lossy().to_ascii_lowercase());
+        let stem = original
+            .path
+            .rsplit_once('.')
+            .map_or(original.path.as_str(), |(stem, _)| stem);
+        record.path = self.write_free_name(
+            |path| layout::copy_new(path, file),
+            |n| match n {
+                1 => format!("{stem}-trimmed.{extension}"),
+                n => format!("{stem}-trimmed-{n}.{extension}"),
+            },
+        )?;
+        // So it is also next to that one if sorted by time.
+        record.captured_at = original.captured_at + start;
+        record.mode = original.mode;
+        record.source_app.clone_from(&original.source_app);
+        record.window_title.clone_from(&original.window_title);
+        record.category = original.category;
+        let saved = self.index_new(record)?;
+        // The video is there, whatever becomes of these.
+        let labelled = self
+            .add_tags(&[saved.id], &tags)
+            .and_then(|()| note.map_or(Ok(()), |note| self.set_note(saved.id, &note)));
+        if let Err(e) = labelled {
+            tracing::warn!(error = %e, id = saved.id, "could not copy the tags and the note");
+        }
+        Ok(saved)
+    }
+
     /// Writes `bytes` under the first free name for this second and returns
     /// its relative path.
     fn write_unique(

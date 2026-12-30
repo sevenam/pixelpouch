@@ -1,6 +1,6 @@
 //! What the library needs to know about a video: how large and how long it
 //! is ([`info`]), and what it looks like ([`frame`]). Also turns videos into
-//! GIFs ([`save_gif`]), and hands over their pictures ([`pictures`]) and sound
+//! GIFs ([`save_gif`]), cuts off their start and end ([`trim`]), and hands over their pictures ([`pictures`]) and sound
 //! ([`sound`]) one after the other, to play them.
 //!
 //! The first is read from the file itself, for MP4 and `WebM`. Decoding is left
@@ -26,12 +26,14 @@ mod macos;
 mod media_foundation;
 mod pictures;
 mod sound;
+mod trim;
 #[cfg(windows)]
 mod windows_media;
 
 pub use gif::{Progress, save_gif};
 pub use pictures::{Cut, Take, pictures};
 pub use sound::{SAMPLE_RATE, sound};
+pub use trim::{trim, trimmed_extension};
 
 /// The extensions of the videos this can read.
 pub const EXTENSIONS: [&str; 2] = ["mp4", "webm"];
