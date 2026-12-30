@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -4233,7 +4233,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-capture"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "image",
@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4274,7 +4274,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-clipboard"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -4288,14 +4288,14 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-cloak"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "pixelpouch-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "directories",
  "interprocess",
@@ -4309,7 +4309,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-cursor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "objc2 0.6.5",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-editor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-library"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -4363,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-ocr"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "objc2 0.6.5",
@@ -4376,7 +4376,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-play"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cpal",
  "image",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-record"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "pixelpouch-video"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "block2 0.6.2",
  "color_quant",
