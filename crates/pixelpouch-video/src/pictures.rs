@@ -30,11 +30,11 @@ impl Cut {
 }
 
 /// Takes a picture, to be shown this many times, and says whether to go on.
-pub(crate) type Take<'a> = &'a mut dyn FnMut(&RgbaImage, u32) -> bool;
+pub type Take<'a> = &'a mut dyn FnMut(&RgbaImage, u32) -> bool;
 
 /// Hands the pictures of `cut` to `take`. There may be fewer than
 /// [`Cut::count`] if the last one stays until the end.
-pub(crate) fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<()> {
+pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<()> {
     #[cfg(windows)]
     let result = crate::media_foundation::pictures(path, cut, take);
     #[cfg(target_os = "macos")]

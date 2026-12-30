@@ -153,3 +153,57 @@ fn a_gif() {
         assert!(matches!(stopped, Err(pixelpouch_video::Error::Cancelled)));
     }
 }
+
+/// Its sound is silent for the first second and has a tone after that, on one
+/// channel at 44.1 kHz.
+#[test]
+fn the_sound() {
+    let path = file("beep.mp4");
+    assert!(pixelpouch_video::info(&path).expect("info").sound);
+    let silent = file("red-blue.mp4");
+    assert!(!pixelpouch_video::info(&silent).expect("info").sound);
+    assert!(pixelpouch_video::sound(&silent, Duration::ZERO, &mut |_| true).is_err());
+
+    for start in [0, 700, 1300] {
+        let mut heard = Vec::new();
+        let read = pixelpouch_video::sound(&path, Duration::from_millis(start), &mut |piece| {
+            heard.extend(piece);
+            true
+        });
+        match read {
+            Ok(()) => {}
+            Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        // The loudest in each 10 ms.
+        let loudness: Vec<f32> = heard
+            .chunks(480)
+            .map(|c| c.iter().flatten().fold(0.0, |most, s| s.abs().max(most)))
+            .collect();
+        let start = usize::try_from(start / 10).expect("small");
+        // Codecs work with pieces, so it can go on a bit.
+        let length = loudness.len();
+        assert!((195..=212).contains(&(start + length)), "{start}: {length}");
+        for (i, loudness) in loudness.iter().enumerate() {
+            match start + i {
+                ..95 => assert!(*loudness < 0.01, "{start}: {i} {loudness}"),
+                105..190 => assert!(*loudness > 0.05, "{start}: {i} {loudness}"),
+                _ => {}
+            }
+        }
+        // Both sides hear it.
+        assert!(heard.iter().all(|[l, r]| (l - r).abs() < 0.001));
+    }
+
+    // Stops when told to.
+    let mut pieces = 0;
+    let stopped = pixelpouch_video::sound(&path, Duration::ZERO, &mut |_| {
+        pieces += 1;
+        false
+    });
+    assert!(stopped.is_ok());
+    assert_eq!(pieces, 1);
+}

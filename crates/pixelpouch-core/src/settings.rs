@@ -267,6 +267,36 @@ impl Default for GifOptions {
     }
 }
 
+/// How videos are played, as last chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackOptions {
+    /// How loud they are, in percent; see [`PlaybackOptions::loudness`].
+    pub volume: u8,
+    pub muted: bool,
+}
+
+impl PlaybackOptions {
+    /// How loud they are to be now, from 0 to 1.
+    #[must_use]
+    pub fn loudness(&self) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        // Ears notice changes less the louder it is.
+        (f32::from(self.volume.min(100)) / 100.0).powi(2)
+    }
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+        }
+    }
+}
+
 /// What the library grid is ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -510,6 +540,9 @@ pub struct Settings {
     /// What GIFs are like.
     #[serde(deserialize_with = "known_or_default")]
     pub gif: GifOptions,
+    /// How videos are played.
+    #[serde(deserialize_with = "known_or_default")]
+    pub playback: PlaybackOptions,
 }
 
 impl Default for Settings {
@@ -532,6 +565,7 @@ impl Default for Settings {
             library: LibraryView::default(),
             annotations: AnnotationLooks::default(),
             gif: GifOptions::default(),
+            playback: PlaybackOptions::default(),
         }
     }
 }
@@ -831,6 +865,16 @@ mod tests {
         assert_eq!(settings.library.thumbnail_size(), 384);
         assert!(settings.library.show_details);
         assert!(settings.library.show_recent);
+    }
+
+    #[test]
+    fn videos_are_as_loud_as_chosen() {
+        let playback = PlaybackOptions::default();
+        assert!((playback.loudness() - 1.0).abs() < 1e-6);
+        let loudness = |volume, muted| PlaybackOptions { volume, muted }.loudness();
+        assert!((loudness(50, false) - 0.25).abs() < 1e-6);
+        assert!((loudness(250, false) - 1.0).abs() < 1e-6, "never louder");
+        assert!(loudness(100, true) < 1e-6 && loudness(0, false) < 1e-6);
     }
 
     #[test]

@@ -18,6 +18,7 @@ pixelpouch-cursor = { path = "crates/pixelpouch-cursor" }
 pixelpouch-cloak = { path = "crates/pixelpouch-cloak" }
 pixelpouch-library = { path = "crates/pixelpouch-library" }
 pixelpouch-ocr = { path = "crates/pixelpouch-ocr" }
+pixelpouch-play = { path = "crates/pixelpouch-play" }
 pixelpouch-record = { path = "crates/pixelpouch-record" }
 pixelpouch-video = { path = "crates/pixelpouch-video" }
 pixelpouch-editor = { path = "crates/pixelpouch-editor" }
@@ -59,6 +60,8 @@ bytemuck = "1"
 ashpd = { version = "0.14", default-features = false, features = ["async-io"] }
 pollster = "1"
 pipewire = "0.10"
+# Plays sound on Windows and macOS.
+cpal = "0.18"
 libloading = "0.8"
 memmap2 = "0.9"
 futures-util = { version = "0.3", default-features = false }

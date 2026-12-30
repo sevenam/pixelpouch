@@ -14,12 +14,17 @@ use crate::share::Share;
 pub const UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
 
+/// What opening a video in the system's player is called.
+pub const PLAY_ELSEWHERE: &str = "Open in another player";
+
 /// Something the user asked of one or more screenshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Open the screenshot with this id in the editor, or the video in the
-    /// system's player.
+    /// Open the screenshot or video with this id in the editor. From the
+    /// library, a video starts to play.
     Open(i64),
+    /// Open this video in the system's player.
+    PlayElsewhere(Screenshot),
     /// Copy them, or save copies.
     Share(Share, Vec<Screenshot>),
     /// Ask how to save this video as a GIF.
@@ -72,6 +77,7 @@ pub enum LabelAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
     Open,
+    PlayElsewhere,
     Share(Share),
     SaveGif,
     Reveal,
@@ -89,6 +95,7 @@ impl MenuItem {
     pub fn command(self, clicked: &Screenshot, selected: Vec<Screenshot>) -> Command {
         match self {
             Self::Open => Command::Open(clicked.id),
+            Self::PlayElsewhere => Command::PlayElsewhere(clicked.clone()),
             Self::Share(share) => Command::Share(share, selected),
             Self::SaveGif => Command::SaveGif(clicked.clone()),
             Self::Reveal => Command::Reveal(selected),
@@ -123,6 +130,9 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
     };
     if entry(ui, image, open, "Enter") {
         picked = Some(MenuItem::Open);
+    }
+    if clicked.is_video() && entry(ui, Icon::ExternalLink, PLAY_ELSEWHERE, "") {
+        picked = Some(MenuItem::PlayElsewhere);
     }
     ui.separator();
     for (label, shortcut, share) in [

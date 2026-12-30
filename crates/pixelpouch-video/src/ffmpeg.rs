@@ -4,12 +4,13 @@
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use image::{ImageFormat, RgbaImage};
 
 use crate::pictures::{Cut, Take};
+use crate::sound::{Frame, Hear, PIECE, SAMPLE_RATE};
 
 pub fn frame(path: &Path, at: Duration) -> Result<RgbaImage, String> {
     // Not taken for another protocol, whatever it is called.
@@ -41,28 +42,29 @@ fn not_started(error: &std::io::Error) -> String {
     }
 }
 
-/// See [`crate::pictures::pictures`].
-pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
+/// `ffmpeg`, reading the video at `path` from this time on.
+fn reading(path: &Path, start: Duration, end: Option<Duration>) -> Command {
     let mut file = OsString::from("file:");
     file.push(path);
-    let (width, height) = cut.size;
     let mut command = Command::new("ffmpeg");
     command
         .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file"])
-        .args(["-ss", &format!("{:.3}", cut.start.as_secs_f64())]);
-    if let Some(end) = cut.end {
-        let length = end.saturating_sub(cut.start).as_secs_f64();
+        .args(["-ss", &format!("{:.3}", start.as_secs_f64())]);
+    if let Some(end) = end {
+        let length = end.saturating_sub(start).as_secs_f64();
         command.args(["-t", &format!("{length:.3}")]);
     }
+    command.arg("-i").arg(file);
+    command
+}
+
+/// Runs `command` until `read` has read enough of what it writes, which it
+/// says by returning `false`, or there is no more.
+fn run(
+    mut command: Command,
+    mut read: impl FnMut(&mut ChildStdout) -> std::io::Result<bool>,
+) -> Result<(), String> {
     let mut child = command
-        .arg("-i")
-        .arg(file)
-        .args(["-map", "0:v:0", "-vf"])
-        .arg(format!(
-            "fps={},scale={width}:{height}:flags=lanczos",
-            cut.rate
-        ))
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -77,20 +79,11 @@ pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
         })
     });
     let mut output = child.stdout.take().ok_or("ffmpeg has no output")?;
-    let mut picture = RgbaImage::new(width, height);
-    let count = cut.count().unwrap_or(u32::MAX);
-    let mut done = 0;
     let enough = loop {
-        // It may round to one more at the end.
-        if done == count {
-            break true;
-        }
-        if output.read_exact(&mut picture).is_err() {
-            break false;
-        }
-        done += 1;
-        if !take(&picture, 1) {
-            break true;
+        match read(&mut output) {
+            Ok(true) => {}
+            Ok(false) => break true,
+            Err(_) => break false,
         }
     };
     drop(output);
@@ -104,4 +97,59 @@ pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
     } else {
         Err(format!("ffmpeg: {status}: {message}"))
     }
+}
+
+/// See [`crate::pictures::pictures`].
+pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
+    let (width, height) = cut.size;
+    let mut command = reading(path, cut.start, cut.end);
+    command
+        .args(["-map", "0:v:0", "-vf"])
+        .arg(format!(
+            "fps={}:start_time=0,scale={width}:{height}:flags=lanczos",
+            cut.rate
+        ))
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    let mut picture = RgbaImage::new(width, height);
+    // It may round to one more at the end.
+    let mut left = cut.count().unwrap_or(u32::MAX);
+    run(command, |output| {
+        output.read_exact(&mut picture)?;
+        left -= 1;
+        Ok(take(&picture, 1) && left > 0)
+    })
+}
+
+/// See [`crate::sound::sound`].
+pub fn sound(path: &Path, start: Duration, take: Hear<'_>) -> Result<(), String> {
+    let mut command = reading(path, start, None);
+    command
+        .args(["-map", "0:a:0", "-ac", "2", "-af"])
+        // Silence where there is none, also at the start.
+        .arg(format!("aresample={SAMPLE_RATE}:async=1:first_pts=0"))
+        .args(["-f", "f32le", "-"]);
+    let mut bytes = vec![0; PIECE * size_of::<Frame>()];
+    run(command, |output| {
+        // The last piece may be shorter.
+        let mut length = 0;
+        while length < bytes.len() {
+            match output.read(&mut bytes[length..])? {
+                0 => break,
+                read => length += read,
+            }
+        }
+        let frames: Vec<Frame> = bytes[..length]
+            .chunks_exact(size_of::<Frame>())
+            .map(|b| {
+                [
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                ]
+            })
+            .collect();
+        if frames.is_empty() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(take(frames))
+    })
 }

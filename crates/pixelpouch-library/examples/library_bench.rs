@@ -108,7 +108,6 @@ fn main() -> pixelpouch_library::Result<()> {
     let mut query = PageQuery {
         after: None,
         limit: 100,
-        images_only: false,
     };
     let mut worst = Duration::ZERO;
     let mut pages = 0;

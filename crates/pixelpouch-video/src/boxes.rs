@@ -71,17 +71,22 @@ pub fn info<R: Read + Seek>(file: &mut R) -> io::Result<Info> {
         Some(header) => duration(file, header)?,
         None => None,
     };
+    let (mut size, mut sound) = (None, false);
     for track in movie.iter().filter(|p| p.name == *b"trak") {
         let track = parts(file, track.start, track.end)?;
-        if let Some((width, height)) = picture_size(file, &track)? {
-            return Ok(Info {
-                width,
-                height,
-                duration,
-            });
+        match kind(file, &track)? {
+            Some(kind) if kind == *b"soun" => sound = true,
+            Some(kind) if kind == *b"vide" && size.is_none() => size = picture_size(file, &track)?,
+            _ => {}
         }
     }
-    Err(invalid("there is no video in it"))
+    let (width, height) = size.ok_or_else(|| invalid("there is no video in it"))?;
+    Ok(Info {
+        width,
+        height,
+        duration,
+        sound,
+    })
 }
 
 fn named(parts: &[Part], name: [u8; 4]) -> Option<Part> {
@@ -108,18 +113,23 @@ fn duration<R: Read + Seek>(file: &mut R, header: Part) -> io::Result<Option<Dur
     Ok(u64::try_from(millis).ok().map(Duration::from_millis))
 }
 
-/// The size a track is shown at; `None` if it isn't video.
-fn picture_size<R: Read + Seek>(file: &mut R, track: &[Part]) -> io::Result<Option<(u32, u32)>> {
-    let (Some(header), Some(media)) = (named(track, *b"tkhd"), named(track, *b"mdia")) else {
+/// What is in a track, in four letters.
+fn kind<R: Read + Seek>(file: &mut R, track: &[Part]) -> io::Result<Option<[u8; 4]>> {
+    let Some(media) = named(track, *b"mdia") else {
         return Ok(None);
     };
     let media = parts(file, media.start, media.end)?;
     let Some(handler) = named(&media, *b"hdlr") else {
         return Ok(None);
     };
-    if number(file, handler, 8)?.to_be_bytes() != *b"vide" {
+    Ok(Some(number(file, handler, 8)?.to_be_bytes()))
+}
+
+/// The size a track of video is shown at.
+fn picture_size<R: Read + Seek>(file: &mut R, track: &[Part]) -> io::Result<Option<(u32, u32)>> {
+    let Some(header) = named(track, *b"tkhd") else {
         return Ok(None);
-    }
+    };
     let longer = if number(file, header, 0)? >> 24 == 1 {
         12
     } else {
@@ -181,12 +191,14 @@ mod tests {
         let info = info(&mut Cursor::new(film)).expect("info");
         assert_eq!((info.width, info.height), (640, 360));
         assert_eq!(info.duration, Some(Duration::from_millis(2500)));
+        assert!(info.sound);
     }
 
     #[test]
     fn one_on_its_side_is_turned() {
         let info = info(&mut Cursor::new(film(&[track(*b"vide", [0, 0])]))).expect("info");
         assert_eq!((info.width, info.height), (360, 640));
+        assert!(!info.sound);
     }
 
     #[test]

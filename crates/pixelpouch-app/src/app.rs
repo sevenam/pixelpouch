@@ -21,7 +21,7 @@ use pixelpouch_record::{Shared, Sounds, Target};
 
 use crate::countdown::Countdown;
 use crate::editor_details;
-use crate::editor_page::{Around, Asked, EditorPage};
+use crate::editor_page::{Around, Asked, EditorPage, Kept};
 use crate::editor_recent::Recent;
 use crate::events::{self, Caller, Event, EventSender, Request};
 use crate::gif_export::{self, Saver};
@@ -303,7 +303,6 @@ fn to_open(library: &Library, last_viewed: Option<&str>) -> Option<i64> {
         let query = PageQuery {
             after: None,
             limit: 1,
-            images_only: true,
         };
         let page = library
             .page(&query)
@@ -1415,6 +1414,9 @@ impl PixelPouchApp {
         let sender = self.sender.clone();
         let from = self.settings.library_dir.clone();
         tracing::info!(from = %from.display(), to = %to.display(), "moving the library");
+        if let Some(editor) = &mut self.editor {
+            editor.release_file();
+        }
         // What it stored in the old index from now on would be lost.
         self.library.text_reader = None;
         match Mover::copy(from, to, move |news| {
@@ -2837,16 +2839,23 @@ impl PixelPouchApp {
         };
         match command {
             Command::Open(id) => {
-                if let Some(video) = reader.get(id).ok().filter(|s| s.is_video()) {
-                    let sender = self.sender.clone();
-                    library_actions::play(reader.file_path(&video), move |error| {
-                        let error = format!("Could not open the video: {error}");
-                        sender.send(Event::Shared(Done::Failed(error)));
-                    });
-                } else {
-                    self.awaited = None;
-                    self.open_in_editor(ctx, id);
+                // Not when stepping from one to the next.
+                let play = self.section == Section::Library;
+                self.awaited = None;
+                self.open_in_editor(ctx, id);
+                if let Some(editor) = self.editor.as_mut().filter(|e| e.screenshot().id == id)
+                    && play
+                {
+                    editor.play();
                 }
+            }
+            Command::PlayElsewhere(video) => {
+                let sender = self.sender.clone();
+                library_actions::play(reader.file_path(&video), move |error| {
+                    let error = format!("Could not open the video: {error}");
+                    sender.send(Event::Shared(Done::Failed(error)));
+                });
+                self.pause_video();
             }
             Command::Share(share, items) => {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
@@ -2855,6 +2864,7 @@ impl PixelPouchApp {
             Command::SaveGif(video) => {
                 let file = reader.file_path(&video);
                 self.gif_dialog = Some(gif_export::Dialog::new(file, &video));
+                self.pause_video();
             }
             Command::CopyText(id) => {
                 let notice = match reader.visible_text(id) {
@@ -2875,6 +2885,7 @@ impl PixelPouchApp {
                     items,
                     no_trash: None,
                 });
+                self.pause_video();
             }
             Command::UndoDelete => self.undo_delete(),
             Command::Favourite(items, star) => {
@@ -2909,6 +2920,13 @@ impl PixelPouchApp {
             editor.refresh(reader);
         }
         ctx.request_repaint();
+    }
+
+    /// Pauses the video in the editor, if there is one.
+    fn pause_video(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.pause();
+        }
     }
 
     /// Has the settings remember what is in the editor, once it was there for
@@ -3076,6 +3094,9 @@ impl PixelPouchApp {
         let editor = self.editor.as_ref()?;
         let path = &editor.screenshot().path;
         let file = layout::absolute(&self.settings.library_dir, path);
+        if editor.screenshot().is_video() {
+            return Some(Item::unedited(file));
+        }
         let image = editor.flattened()?;
         Some(Item::edited(file, editor.is_annotated(), image))
     }
@@ -3312,6 +3333,11 @@ impl PixelPouchApp {
             let revision = self.library.grid.revision();
             self.library.recent.beside(reader, revision, id, &ids)
         });
+        if let Some(editor) = &mut self.editor
+            && ids.contains(&editor.screenshot().id)
+        {
+            editor.release_file();
+        }
         let mut gone = Vec::new();
         let mut errors = Vec::new();
         if no_trash.is_some() {
@@ -3392,13 +3418,7 @@ impl PixelPouchApp {
         let mut next = beside;
         if let (Some(index), Some(reader)) = (place, &self.library.reader) {
             let grid = &mut self.library.grid;
-            let index = if self.section == Section::Editor {
-                // It can't open videos.
-                grid.image_from(reader, index, true)
-                    .or_else(|| grid.image_from(reader, index, false))
-            } else {
-                grid.len(reader).checked_sub(1).map(|last| index.min(last))
-            };
+            let index = grid.len(reader).checked_sub(1).map(|last| index.min(last));
             if let Some(id) = index.and_then(|i| grid.get(reader, i)).map(|s| s.id) {
                 grid.select_only(id);
                 next = Some(id);
@@ -3487,10 +3507,13 @@ impl PixelPouchApp {
         let asked = editor.show(
             ui,
             around,
-            &mut self.settings.library,
             keys,
-            &mut self.settings.annotations,
-            &mut self.tool,
+            Kept {
+                view: &mut self.settings.library,
+                looks: &mut self.settings.annotations,
+                tool: &mut self.tool,
+                playback: &mut self.settings.playback,
+            },
         );
         self.library.thumbs.end_frame();
         let mut command = None;
@@ -3568,6 +3591,10 @@ impl eframe::App for PixelPouchApp {
         theme::keep_title_bar(ctx);
         let editing = self.section == Section::Editor && self.window.visible;
         self.save_edited(ctx, !editing);
+        if !editing || !matches!(self.region, RegionCapture::Idle) {
+            // Nobody sees it.
+            self.pause_video();
+        }
         if let Some(text_reader) = &self.library.text_reader {
             let idle = matches!(self.region, RegionCapture::Idle) && self.recording.is_none();
             text_reader.set_paused(!idle);
@@ -4090,7 +4117,6 @@ mod tests {
         let query = PageQuery {
             after: None,
             limit: 10,
-            images_only: false,
         };
         let all = reader.page(&query).expect("page").items;
         // For good, to leave the trash alone.
@@ -4122,34 +4148,48 @@ mod tests {
         assert_eq!(app.section, Section::Library);
     }
 
+    /// Adds a video of 2 seconds with sound, newer than the captures.
+    fn add_video(app: &mut PixelPouchApp) -> Screenshot {
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../pixelpouch-video/tests/files/beep.mp4");
+        let folder = &app.settings.library_dir;
+        std::fs::copy(file, folder.join("talk.mp4")).expect("copy");
+        let reader = app.library.reader.as_mut().expect("a library");
+        reader.scan(&pixelpouch_library::Task::QUIET).expect("scan");
+        let video = reader.find("talk.mp4").expect("find").expect("a video");
+        app.library.refresh();
+        video
+    }
+
     #[test]
-    fn the_editor_passes_over_videos() {
+    fn videos_open_in_the_editor_too() {
         let dir = tempfile::tempdir().expect("temp dir");
         let ctx = egui::Context::default();
         let mut app = app(&ctx, dir.path());
         capture(&mut app, &ctx, 0);
         wait_for_saves(&mut app, &ctx, 1);
-        let saved = last_saved(&app);
         let reader = app.library.reader.as_ref().expect("a library");
-        let image = reader.get(saved).expect("get");
-        let mut video = image.record.clone();
-        video.path = "talk.mp4".into();
-        video.captured_at += Duration::from_mins(1);
-        video.duration = Some(Duration::from_secs(5));
-        reader.insert(&video).expect("insert");
-        assert_eq!(to_open(reader, None), Some(image.id), "the video is newer");
-        app.library.refresh();
+        let image = reader.get(last_saved(&app)).expect("get");
+        let video = add_video(&mut app);
+        let reader = app.library.reader.as_ref().expect("a library");
+        assert_eq!(to_open(reader, None), Some(video.id), "it is newer");
         assert_eq!(app.library.contents(), "2 screenshots and videos");
 
         app.open_in_editor(&ctx, image.id);
-        let pending = PendingDelete {
-            items: vec![image],
-            no_trash: Some(String::new()),
+        let delete = |app: &mut PixelPouchApp, item: &Screenshot| {
+            let pending = PendingDelete {
+                items: vec![item.clone()],
+                no_trash: Some(String::new()),
+            };
+            app.delete_screenshots(&ctx, pending);
         };
-        app.delete_screenshots(&ctx, pending);
+        delete(&mut app, &image);
+        assert_eq!(opened(&app), Some(video.id));
+        assert_eq!(app.section, Section::Editor);
+        assert!(app.edited_item().is_some_and(|item| item.is_video()));
+        delete(&mut app, &video);
         assert_eq!(opened(&app), None);
         assert_eq!(app.section, Section::Library);
-        assert_eq!(app.library.contents(), "1 video");
     }
 
     #[test]

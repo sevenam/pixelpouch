@@ -406,18 +406,6 @@ impl Grid {
         self.loaded(index)
     }
 
-    /// The first screenshot from `index` on, or before `index` if not
-    /// `forward`, that isn't a video.
-    pub fn image_from(&mut self, library: &Library, index: usize, forward: bool) -> Option<usize> {
-        let count = self.len(library);
-        let mut is_image = |i: &usize| self.get(library, *i).is_some_and(|s| !s.is_video());
-        if forward {
-            (index..count).find(&mut is_image)
-        } else {
-            (0..index.min(count)).rev().find(&mut is_image)
-        }
-    }
-
     /// The screenshot at `index` if it has been read.
     pub fn loaded(&self, index: usize) -> Option<&Screenshot> {
         let id = self.order.as_ref()?.ids.get(index)?;
@@ -1182,7 +1170,7 @@ pub fn length(duration: Duration) -> String {
 }
 
 /// Marks a video in its cell's corner, with its length if that is known.
-fn paint_video(painter: &egui::Painter, cell: egui::Rect, duration: Duration) {
+pub fn paint_video(painter: &egui::Painter, cell: egui::Rect, duration: Duration) {
     let color = egui::Color32::WHITE;
     let play = painter.layout_no_wrap(Icon::Play.unicode().into(), icons::font(11.0), color);
     let text = if duration.is_zero() {
@@ -1347,23 +1335,6 @@ mod tests {
         assert_eq!(of(7000), "0:07");
         assert_eq!(of(754_000), "12:34");
         assert_eq!(of(3_723_000), "1:02:03");
-    }
-
-    #[test]
-    fn videos_are_passed_over_for_the_editor() {
-        // Newest first: a video, two images, a video.
-        let mut records: Vec<Record> = (0..4).map(|i| record(i, 0)).collect();
-        for i in [0, 3] {
-            records[i].duration = Some(Duration::from_secs(1));
-        }
-        let (_dir, library, mut grid) = with(&records);
-        let mut from = |index, forward| grid.image_from(&library, index, forward);
-        assert_eq!(from(0, true), Some(1));
-        assert_eq!(from(2, true), Some(2));
-        assert_eq!(from(3, true), None);
-        assert_eq!(from(4, false), Some(2));
-        assert_eq!(from(9, false), Some(2));
-        assert_eq!(from(1, false), None);
     }
 
     const CTRL: egui::Modifiers = egui::Modifiers::COMMAND;
