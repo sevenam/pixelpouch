@@ -42,6 +42,9 @@ jiff = "1"
 flate2 = "1"
 crc32fast = "1"
 simd-adler32 = "0.3"
+gif = "0.14"
+# Picks the colours of GIFs.
+color_quant = "1.1"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 xcap = "0.9"
 # Draws annotations, on screen and into copies alike.

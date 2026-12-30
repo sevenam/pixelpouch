@@ -48,3 +48,108 @@ fn a_frame() {
         assert!(r < 70 && b > 180 && a == 255, "{name}: {r} {b}");
     }
 }
+
+/// The first picture in a GIF of this video.
+fn first_picture(path: &Path, size: (u32, u32)) -> pixelpouch_video::Result<image::RgbaImage> {
+    let cut = pixelpouch_video::Cut {
+        start: Duration::ZERO,
+        end: None,
+        rate: 5,
+        size,
+    };
+    let mut gif = Vec::new();
+    pixelpouch_video::save_gif(path, &cut, &mut gif, &mut |_| true)?;
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options.read_info(&gif[..]).expect("a GIF");
+    let frame = decoder.read_next_frame().expect("read").expect("a frame");
+    let (width, height) = (u32::from(frame.width), u32::from(frame.height));
+    Ok(image::RgbaImage::from_raw(width, height, frame.buffer.to_vec()).expect("pixels"))
+}
+
+/// Phones store videos lying on their side, and say so.
+#[test]
+fn a_gif_is_the_right_way_up() {
+    let path = file("turned.mp4");
+    let info = pixelpouch_video::info(&path).expect("info");
+    assert_eq!((info.width, info.height), (320, 240));
+    match first_picture(&path, (320, 240)) {
+        Ok(picture) => {
+            let [r, _, b, _] = picture.get_pixel(40, 120).0;
+            assert!(r > 180 && b < 70, "{r} {b}");
+            let [r, _, b, _] = picture.get_pixel(280, 120).0;
+            assert!(r < 70 && b > 180, "{r} {b}");
+        }
+        Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The same for turning them into a GIF.
+#[test]
+fn a_gif() {
+    let names: &[&str] = if cfg!(any(windows, target_os = "macos")) {
+        &["red-blue.mp4"]
+    } else {
+        &["red-blue.mp4", "red-blue.webm"]
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    for name in names {
+        let path = dir.path().join(format!("å, 100% #1 {name}"));
+        std::fs::copy(file(name), &path).expect("copy");
+        for (start, end, count) in [(0, None, None), (500, Some(1700), Some(12))] {
+            let cut = pixelpouch_video::Cut {
+                start: Duration::from_millis(start),
+                end: end.map(Duration::from_millis),
+                rate: 10,
+                size: (160, 120),
+            };
+            assert_eq!(cut.count(), count);
+            let mut gif = Vec::new();
+            let mut pictures = 0;
+            let saved = pixelpouch_video::save_gif(&path, &cut, &mut gif, &mut |progress| {
+                pictures = progress.pictures;
+                true
+            });
+            match saved {
+                Ok(()) => {}
+                Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => {
+                    eprintln!("skipped: {e}");
+                    return;
+                }
+                Err(e) => panic!("{name}: {e}"),
+            }
+            assert!(count.map_or(pictures.abs_diff(20) <= 1, |c| pictures <= c));
+
+            let mut options = gif::DecodeOptions::new();
+            options.set_color_output(gif::ColorOutput::RGBA);
+            let mut decoder = options.read_info(&gif[..]).expect("a GIF");
+            assert_eq!((decoder.width(), decoder.height()), (160, 120));
+            let first = decoder.read_next_frame().expect("read").expect("a frame");
+            let mut length = u32::from(first.delay);
+            let pixel = |x: usize| {
+                let at = (60 * 160 + x) * 4;
+                <[u8; 4]>::try_from(&first.buffer[at..at + 4]).expect("a pixel")
+            };
+            let [r, _, b, a] = pixel(20);
+            assert!(r > 180 && b < 70 && a == 255, "{name}: {r} {b}");
+            let [r, _, b, a] = pixel(140);
+            assert!(r < 70 && b > 180 && a == 255, "{name}: {r} {b}");
+            while let Some(frame) = decoder.read_next_frame().expect("read") {
+                length += u32::from(frame.delay);
+            }
+            let expected = count.unwrap_or(20) * 10;
+            assert!(length.abs_diff(expected) <= 10, "{name}: {length}");
+        }
+
+        // Stops when told to.
+        let cut = pixelpouch_video::Cut {
+            start: Duration::ZERO,
+            end: None,
+            rate: 25,
+            size: (320, 240),
+        };
+        let stopped = pixelpouch_video::save_gif(&path, &cut, Vec::new(), &mut |_| false);
+        assert!(matches!(stopped, Err(pixelpouch_video::Error::Cancelled)));
+    }
+}

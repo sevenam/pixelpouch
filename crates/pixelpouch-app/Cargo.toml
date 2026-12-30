@@ -20,6 +20,7 @@ pixelpouch-core.workspace = true
 pixelpouch-capture.workspace = true
 pixelpouch-library.workspace = true
 pixelpouch-record.workspace = true
+pixelpouch-video.workspace = true
 pixelpouch-clipboard.workspace = true
 pixelpouch-ocr.workspace = true
 pixelpouch-editor.workspace = true

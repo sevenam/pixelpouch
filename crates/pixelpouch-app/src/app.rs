@@ -24,6 +24,7 @@ use crate::editor_details;
 use crate::editor_page::{Around, Asked, EditorPage};
 use crate::editor_recent::Recent;
 use crate::events::{self, Caller, Event, EventSender, Request};
+use crate::gif_export::{self, Saver};
 use crate::hotkeys::HotkeyService;
 use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
@@ -986,6 +987,9 @@ pub struct PixelPouchApp {
     location_prompt: Option<Prompt>,
     /// The library is being moved.
     mover: Option<Mover>,
+    /// Asking how to save a video as a GIF, and doing it.
+    gif_dialog: Option<gif_export::Dialog>,
+    gif_saver: Option<Saver>,
     /// Hotkeys, the tray, other instances and the library writer report here.
     events: mpsc::Receiver<Event>,
     sender: EventSender,
@@ -1178,6 +1182,8 @@ impl PixelPouchApp {
             unsaved: Vec::new(),
             location_prompt: None,
             mover: None,
+            gif_dialog: None,
+            gif_saver: None,
             events,
             sender,
             tray,
@@ -1234,6 +1240,11 @@ impl PixelPouchApp {
                 }
                 Event::Shared(done) => {
                     self.shared(done);
+                    ctx.request_repaint();
+                    None
+                }
+                Event::GifSaved(saved) => {
+                    self.gif_saved(saved);
                     ctx.request_repaint();
                     None
                 }
@@ -1502,6 +1513,8 @@ impl PixelPouchApp {
         self.library.has_dialog()
             || self.location_prompt.is_some()
             || self.mover.is_some()
+            || self.gif_dialog.is_some()
+            || self.gif_saver.is_some()
             || self.screen_access.guide.is_some()
     }
 
@@ -2839,6 +2852,10 @@ impl PixelPouchApp {
                 let items = items.iter().map(|s| Item::new(reader, s)).collect();
                 self.share(share, items, Instant::now());
             }
+            Command::SaveGif(video) => {
+                let file = reader.file_path(&video);
+                self.gif_dialog = Some(gif_export::Dialog::new(file, &video));
+            }
             Command::CopyText(id) => {
                 let notice = match reader.visible_text(id) {
                     Ok(Some(text)) if !text.is_empty() => match self.clipboard.copy_text(text) {
@@ -3010,6 +3027,46 @@ impl PixelPouchApp {
                 tracing::warn!("could not share");
                 tracing::debug!(error, "in full");
                 Notice::new(error, true)
+            }
+        });
+    }
+
+    /// The dialogs about saving a video as a GIF.
+    fn gif_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(saver) = &self.gif_saver {
+            saver.show(ctx);
+        }
+        let Some(dialog) = &mut self.gif_dialog else {
+            return;
+        };
+        match dialog.show(ctx, &mut self.settings.gif) {
+            None => {}
+            Some(gif_export::Answer::Cancel) => self.gif_dialog = None,
+            Some(gif_export::Answer::Save) => {
+                // Stays if no file was picked.
+                if let Some(started) = dialog.save(&self.sender, self.settings.gif) {
+                    self.gif_dialog = None;
+                    match started {
+                        Ok(saver) => self.gif_saver = Some(saver),
+                        Err(e) => self.gif_saved(Err(e.to_string())),
+                    }
+                }
+            }
+        }
+    }
+
+    fn gif_saved(&mut self, saved: gif_export::Saved) {
+        self.gif_saver = None;
+        self.library.notice = Some(match saved {
+            Ok(Some((path, bytes))) => {
+                let size = gif_export::megabytes(bytes);
+                Notice::new(format!("Saved {}, {size}.", path.display()), false)
+            }
+            Ok(None) => Notice::new("The GIF was not saved.", false),
+            Err(error) => {
+                tracing::warn!("could not save a GIF");
+                tracing::debug!(error, "in full");
+                Notice::new(format!("Could not save the GIF: {error}"), true)
             }
         });
     }
@@ -3571,6 +3628,7 @@ impl eframe::App for PixelPouchApp {
         });
 
         self.location_dialogs(ui.ctx());
+        self.gif_dialogs(ui.ctx());
         self.screen_access_dialog(ui.ctx());
         self.remember_viewed(ui.ctx(), false);
         self.apply_changes(ui.ctx());
@@ -3677,6 +3735,8 @@ mod tests {
             unsaved: Vec::new(),
             location_prompt: None,
             mover: None,
+            gif_dialog: None,
+            gif_saver: None,
             events,
             tray: None,
             tray_error: None,

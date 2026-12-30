@@ -1,5 +1,6 @@
 //! What the library needs to know about a video: how large and how long it
-//! is ([`info`]), and what it looks like ([`frame`]).
+//! is ([`info`]), and what it looks like ([`frame`]). Also turns videos into
+//! GIFs ([`save_gif`]).
 //!
 //! The first is read from the file itself, for MP4 and `WebM`. Decoding is left
 //! to the system: Windows and macOS can do it, and on Linux it takes the
@@ -15,11 +16,19 @@ mod boxes;
 mod ebml;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod ffmpeg;
+mod gif;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+mod media_foundation;
+mod pictures;
+#[cfg(windows)]
 mod windows_media;
+
+pub use gif::{Progress, save_gif};
+pub use pictures::Cut;
 
 /// The extensions of the videos this can read.
 pub const EXTENSIONS: [&str; 2] = ["mp4", "webm"];
@@ -60,10 +69,21 @@ pub fn frame(path: &Path) -> Result<RgbaImage> {
     let at = info
         .duration
         .map_or(Duration::ZERO, |d| (d / 10).min(Duration::from_secs(1)));
+    decode(path, &info, at, false)
+}
+
+/// The picture the video at `path` shows at this time.
+pub fn frame_at(path: &Path, at: Duration) -> Result<RgbaImage> {
+    decode(path, &info(path)?, at, true)
+}
+
+/// A picture from this time, or if not `exact` near it.
+#[allow(unused_variables)] // each system needs others
+fn decode(path: &Path, info: &Info, at: Duration, exact: bool) -> Result<RgbaImage> {
     #[cfg(windows)]
-    let frame = windows_media::frame(path, &info, at);
+    let frame = windows_media::frame(path, info, at);
     #[cfg(target_os = "macos")]
-    let frame = macos::frame(path, at);
+    let frame = macos::frame(path, at, exact);
     #[cfg(not(any(windows, target_os = "macos")))]
     let frame = ffmpeg::frame(path, at);
     frame.map_err(Error::Video)

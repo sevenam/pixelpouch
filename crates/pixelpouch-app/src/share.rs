@@ -159,7 +159,7 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// [`write`], where `make` makes the file.
-fn write_with(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+pub fn write_with(path: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
@@ -343,7 +343,7 @@ fn format_of(path: &Path) -> Option<ImageFormat> {
 /// `path` with an extension at its end, also if it seems to have another.
 /// The dialog didn't ask about replacing that file, so it is one that
 /// doesn't exist yet.
-fn with_extension(path: &Path, extension: &str) -> PathBuf {
+pub fn with_extension(path: &Path, extension: &str) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
