@@ -307,7 +307,8 @@ impl Video {
             .trailing_fill(true);
         let slider = ui.add(slider);
         slider.widget_info(|| egui::WidgetInfo::slider(true, f64::from(volume), "Volume"));
-        if slider.changed() {
+        // Also at the same value: whoever reaches for it wants to hear it.
+        if slider.changed() || slider.is_pointer_button_down_on() {
             self.volume = Some(volume);
             options.muted = false;
         }
