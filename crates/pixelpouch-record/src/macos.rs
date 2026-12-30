@@ -61,7 +61,8 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     autoreleasepool(|_| {
         let _awake = Awake::new();
         let monitors = pixelpouch_capture::default_backend().monitors()?;
-        let layout = layout(&monitors, crate::area(options.target)?);
+        let area = crate::area(options.target)?;
+        let layout = layout(&monitors, area);
         if layout.parts.is_empty() {
             return Err(Error::RegionOutsideDesktop);
         }
@@ -70,7 +71,7 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
             layout.video,
             options.sounds != Sounds::default(),
         )?;
-        let streams = Streams::new(&layout, options.cursor, options.leave_out.as_deref())?;
+        let streams = Streams::new(&layout, area, options.cursor, options.leave_out.as_deref())?;
         let sound = Sound::start(options.sounds, signals)?;
         run::record(streams, sound, writer, layout.video, options.path, signals)
     })
