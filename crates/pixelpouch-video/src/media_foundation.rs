@@ -150,7 +150,7 @@ struct Layout {
 
 struct Reader<'a> {
     /// Goes first.
-    reader: IMFSourceReader,
+    source: IMFSourceReader,
     layout: Layout,
     turn: u32,
     _platform: &'a Platform,
@@ -185,7 +185,7 @@ impl<'a> Reader<'a> {
             }
             Ok(Self {
                 layout: layout(&reader, turn)?,
-                reader,
+                source: reader,
                 turn,
                 _platform: platform,
             })
@@ -198,7 +198,7 @@ impl<'a> Reader<'a> {
             let (mut flags, mut ticks, mut sample) = (0, 0, None);
             // SAFETY: the pointers are valid.
             unsafe {
-                self.reader.ReadSample(
+                self.source.ReadSample(
                     VIDEO,
                     0,
                     None,
@@ -209,7 +209,7 @@ impl<'a> Reader<'a> {
             }
             let has = |flag: i32| flags & flag.cast_unsigned() != 0;
             if has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) {
-                self.layout = layout(&self.reader, self.turn)?;
+                self.layout = layout(&self.source, self.turn)?;
             }
             if let Some(sample) = sample {
                 let nanos = u64::try_from(ticks).unwrap_or_default() * 100;
