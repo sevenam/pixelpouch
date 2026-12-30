@@ -123,6 +123,8 @@ pub enum Event {
     Upkeep(News),
     /// Copying or saving screenshots in the background is done.
     Shared(Done),
+    /// A GIF was made from a video, or that failed or was cancelled.
+    GifSaved(crate::gif_export::Saved),
     /// Looking for a newer version got further.
     Updates(crate::updates::Status),
     /// The user has allowed PixelPouch to record the screen (macOS).

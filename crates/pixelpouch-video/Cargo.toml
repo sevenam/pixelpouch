@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 pixelpouch-core.workspace = true
+color_quant.workspace = true
+gif.workspace = true
 image.workspace = true
 tracing.workspace = true
 
@@ -16,6 +18,7 @@ tracing.workspace = true
 image = { workspace = true, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]
+fast_image_resize.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
@@ -23,9 +26,15 @@ windows = { workspace = true, features = [
     "Media_Editing",
     "Storage",
     "Storage_Streams",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+fast_image_resize.workspace = true
 image = { workspace = true, features = ["png"] }
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
@@ -36,21 +45,41 @@ objc2-app-kit = { workspace = true, features = [
 objc2-av-foundation = { workspace = true, features = [
     "AVAsset",
     "AVAssetImageGenerator",
+    "AVAssetReader",
+    "AVAssetReaderOutput",
+    "AVAssetTrack",
+    "AVMediaFormat",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-core-media",
 ] }
 objc2-core-graphics = { workspace = true, features = ["CGImage"] }
-objc2-core-media = { workspace = true, features = ["CMTime"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFString", "objc2"] }
+objc2-core-media = { workspace = true, features = [
+    "CMSampleBuffer",
+    "CMTime",
+    "CMTimeRange",
+    "objc2-core-video",
+] }
+objc2-core-video = { workspace = true, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+] }
 objc2-foundation = { workspace = true, features = [
     "NSData",
     "NSDictionary",
+    "NSArray",
     "NSError",
     "NSString",
+    "NSValue",
     "NSURL",
 ] }
 
 [dev-dependencies]
+fast_image_resize.workspace = true
 tempfile.workspace = true
 
 # The workspace's lints, except that `unsafe` is denied rather than forbidden:

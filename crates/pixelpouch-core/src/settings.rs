@@ -222,6 +222,51 @@ impl Default for CaptureOptions {
     }
 }
 
+/// What GIFs made from videos are like, as last chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GifOptions {
+    /// Their width in pixels, unless the video is smaller; 0 for the size of
+    /// the video.
+    pub width: u32,
+    /// Pictures a second; see [`GifOptions::rate`].
+    pub rate: u32,
+}
+
+impl GifOptions {
+    /// The widths to choose from, besides that of the video.
+    pub const WIDTHS: [u32; 7] = [1920, 1280, 960, 800, 640, 480, 320];
+    /// How many pictures a second to choose from. Some programs show GIFs
+    /// with more than 25 too slowly.
+    pub const RATES: [u32; 5] = [5, 10, 15, 20, 25];
+
+    /// Pictures a second, brought into the range of [`GifOptions::RATES`].
+    #[must_use]
+    pub fn rate(&self) -> u32 {
+        self.rate.clamp(5, 25)
+    }
+
+    /// The size of a GIF of a video that has this one.
+    #[must_use]
+    pub fn size(&self, (width, height): (u32, u32)) -> (u32, u32) {
+        if self.width == 0 || self.width >= width {
+            return (width, height);
+        }
+        let scaled = u64::from(height) * u64::from(self.width) + u64::from(width) / 2;
+        let height = u32::try_from(scaled / u64::from(width)).unwrap_or(u32::MAX);
+        (self.width, height.max(1))
+    }
+}
+
+impl Default for GifOptions {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            rate: 10,
+        }
+    }
+}
+
 /// What the library grid is ordered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -462,6 +507,9 @@ pub struct Settings {
     pub library: LibraryView,
     /// How new annotations look.
     pub annotations: AnnotationLooks,
+    /// What GIFs are like.
+    #[serde(deserialize_with = "known_or_default")]
+    pub gif: GifOptions,
 }
 
 impl Default for Settings {
@@ -483,6 +531,7 @@ impl Default for Settings {
             capture: CaptureOptions::default(),
             library: LibraryView::default(),
             annotations: AnnotationLooks::default(),
+            gif: GifOptions::default(),
         }
     }
 }
@@ -782,6 +831,17 @@ mod tests {
         assert_eq!(settings.library.thumbnail_size(), 384);
         assert!(settings.library.show_details);
         assert!(settings.library.show_recent);
+    }
+
+    #[test]
+    fn gifs_keep_the_shape_of_the_video() {
+        let gif = GifOptions::default();
+        assert_eq!(gif.size((1920, 1080)), (800, 450));
+        assert_eq!(gif.size((640, 480)), (640, 480), "never larger");
+        assert_eq!(gif.size((3000, 1)), (800, 1));
+        let own = GifOptions { width: 0, rate: 90 };
+        assert_eq!(own.size((1920, 1080)), (1920, 1080));
+        assert_eq!(own.rate(), 25);
     }
 
     #[test]

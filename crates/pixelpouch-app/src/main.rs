@@ -13,6 +13,7 @@ mod editor_recent;
 mod events;
 #[cfg(target_os = "linux")]
 mod frames;
+mod gif_export;
 mod hotkeys;
 mod icons;
 mod image_loader;

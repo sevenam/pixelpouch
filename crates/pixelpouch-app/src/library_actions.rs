@@ -22,6 +22,8 @@ pub enum Command {
     Open(i64),
     /// Copy them, or save copies.
     Share(Share, Vec<Screenshot>),
+    /// Ask how to save this video as a GIF.
+    SaveGif(Screenshot),
     /// Copy the text recognised in the screenshot with this id.
     CopyText(i64),
     Reveal(Vec<Screenshot>),
@@ -71,6 +73,7 @@ pub enum LabelAction {
 pub enum MenuItem {
     Open,
     Share(Share),
+    SaveGif,
     Reveal,
     Favourite,
     /// Put them in this category, or none.
@@ -87,6 +90,7 @@ impl MenuItem {
         match self {
             Self::Open => Command::Open(clicked.id),
             Self::Share(share) => Command::Share(share, selected),
+            Self::SaveGif => Command::SaveGif(clicked.clone()),
             Self::Reveal => Command::Reveal(selected),
             Self::Delete => Command::Delete(selected),
             // As the entry says, which goes by the one clicked.
@@ -134,6 +138,9 @@ pub fn menu(ui: &mut egui::Ui, clicked: &Screenshot, labels: &Labels) -> Option<
         if entry(ui, share.icon(), label, shortcut) {
             picked = Some(MenuItem::Share(share));
         }
+    }
+    if clicked.is_video() && entry(ui, Icon::Film, "Save as GIF…", "") {
+        picked = Some(MenuItem::SaveGif);
     }
     if entry(ui, Icon::FolderOpen, reveal_label(), "") {
         picked = Some(MenuItem::Reveal);
