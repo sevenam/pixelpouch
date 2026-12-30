@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use eframe::egui;
 use pixelpouch_library::{CategoryFilter, Kind, Label, Library, PALETTE, Rgb, Rule};
 
+use crate::gif_export::above_dialog;
 use crate::icons::{self, Icon, icon};
 use crate::library_actions::{Command, LabelAction};
 
@@ -829,6 +830,7 @@ impl LabelUi {
                         .width(140.0)
                         .selected_text(if d.app.is_empty() { "an app" } else { d.app.as_str() })
                         .show_ui(ui, |ui| {
+                            above_dialog(ui);
                             for app in &d.apps {
                                 ui.selectable_value(&mut d.app, app.clone(), app);
                             }
@@ -843,6 +845,7 @@ impl LabelUi {
                         .width(120.0)
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
+                            above_dialog(ui);
                             for c in &labels.categories {
                                 ui.selectable_value(&mut d.category, Some(c.id), &c.name);
                             }

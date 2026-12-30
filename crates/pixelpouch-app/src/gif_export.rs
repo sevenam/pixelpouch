@@ -197,6 +197,7 @@ impl Dialog {
                 egui::ComboBox::from_id_salt("gif-rate")
                     .selected_text(options.rate().to_string())
                     .show_ui(ui, |ui| {
+                        above_dialog(ui);
                         for rate in GifOptions::RATES {
                             ui.selectable_value(&mut options.rate, rate, rate.to_string());
                         }
@@ -286,12 +287,19 @@ impl Dialog {
     }
 }
 
+/// Keeps an open list, whose `ui` this is, in front of the dialog it belongs
+/// to. A click in the dialog moves that above lists that were open before.
+pub fn above_dialog(ui: &egui::Ui) {
+    ui.ctx().move_to_top(ui.layer_id());
+}
+
 fn size_ui(ui: &mut egui::Ui, options: &mut GifOptions, own: (u32, u32)) {
     let label = |(width, height)| format!("{width} × {height}");
     let chosen = options.size(own);
     egui::ComboBox::from_id_salt("gif-size")
         .selected_text(label(chosen))
         .show_ui(ui, |ui| {
+            above_dialog(ui);
             let smaller = GifOptions::WIDTHS.into_iter().filter(|w| *w < own.0);
             for width in std::iter::once(0).chain(smaller) {
                 let size = GifOptions { width, ..*options }.size(own);
@@ -351,11 +359,11 @@ fn warning(cut: &Cut) -> Option<String> {
 
 /// A file size, such as `3.4 MB` or `120 MB`.
 pub fn megabytes(bytes: u64) -> String {
-    let tenths = bytes.div_ceil(100_000);
-    if tenths < 100 {
+    if bytes < 9_950_000 {
+        let tenths = bytes.div_ceil(100_000);
         format!("{}.{} MB", tenths / 10, tenths % 10)
     } else {
-        format!("{} MB", (tenths + 5) / 10)
+        format!("{} MB", (bytes + 500_000) / 1_000_000)
     }
 }
 
