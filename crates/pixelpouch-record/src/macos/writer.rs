@@ -9,15 +9,22 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread as _, Message};
 use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus,
-    AVFileTypeMPEG4, AVMediaTypeVideo, AVVideoAverageBitRateKey, AVVideoCodecKey,
+    AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAverageBitRateKey, AVVideoCodecKey,
     AVVideoCodecTypeH264, AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPrimariesKey,
     AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey,
     AVVideoHeightKey, AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey,
     AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey,
     AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
 };
+use objc2_core_audio_types::{
+    AudioStreamBasicDescription, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
+    kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
+};
 use objc2_core_foundation::{CFRetained, CFString};
-use objc2_core_media::CMTime;
+use objc2_core_media::{
+    CMAudioFormatDescriptionCreate, CMBlockBuffer, CMFormatDescription, CMSampleBuffer,
+    CMSampleTimingInfo, CMTime, kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
@@ -28,6 +35,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 use super::{describe, failed};
 use crate::run::{Encoder, RATE, bit_rate};
+use crate::sound::{BIT_RATE, CHANNELS, SAMPLE_RATE};
 use crate::{Error, Result};
 
 /// How long the encoder may take before it has room for another picture, or is
@@ -38,7 +46,20 @@ pub struct Writer {
     file: Retained<AVAssetWriter>,
     input: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
+    sound: Option<SoundInput>,
+    /// The last picture and its number.
+    last: Option<(CFRetained<CVPixelBuffer>, u64)>,
     size: (u32, u32),
+}
+
+/// Where the sound goes.
+struct SoundInput {
+    input: Retained<AVAssetWriterInput>,
+    format: CFRetained<CMFormatDescription>,
+    /// How many samples it was given, for each channel.
+    written: i64,
+    /// What it had no room for yet.
+    waiting: Vec<i16>,
 }
 
 type Settings = Retained<NSDictionary<NSString, AnyObject>>;
@@ -62,7 +83,7 @@ fn text(text: Option<&'static NSString>) -> Retained<AnyObject> {
 }
 
 impl Writer {
-    pub fn new(path: &Path, size: (u32, u32)) -> Result<Self> {
+    pub fn new(path: &Path, size: (u32, u32), sound: bool) -> Result<Self> {
         let could_not = |why: &str| {
             Error::Recording(format!(
                 "could not start a video of {} × {}: {why}",
@@ -142,10 +163,22 @@ impl Writer {
                 return Err(could_not("macOS doesn't take the pictures"));
             }
             writer.addInput(&input);
+            let sound = if sound {
+                let sound = SoundInput::new().map_err(|e| could_not(&e.to_string()))?;
+                if !writer.canAddInput(&sound.input) {
+                    return Err(could_not("macOS doesn't take the sound"));
+                }
+                writer.addInput(&sound.input);
+                Some(sound)
+            } else {
+                None
+            };
             let writer = Self {
                 file: writer,
                 input,
                 adaptor,
+                sound,
+                last: None,
                 size,
             };
             if !writer.file.startWriting() {
@@ -161,6 +194,14 @@ impl Writer {
         let why = unsafe { self.file.error() };
         let why = why.map_or_else(|| "no reason given".to_owned(), |e| describe(&e));
         Error::Recording(format!("{what}: {why}"))
+    }
+
+    fn flush_sound(&mut self) -> Result<()> {
+        if self.sound.as_mut().is_none_or(SoundInput::flush) {
+            Ok(())
+        } else {
+            Err(self.failed("could not write the sound"))
+        }
     }
 
     /// A buffer of the encoder's, with this picture.
@@ -208,10 +249,138 @@ impl Writer {
     }
 }
 
+impl SoundInput {
+    fn new() -> Result<Self> {
+        let failed = || Error::Recording("macOS can't encode the sound".to_owned());
+        // The names of these constants are also their values.
+        let settings = [
+            ("AVFormatIDKey", kAudioFormatMPEG4AAC),
+            ("AVSampleRateKey", SAMPLE_RATE),
+            ("AVNumberOfChannelsKey", CHANNELS),
+            ("AVEncoderBitRateKey", BIT_RATE),
+        ];
+        let keys = settings.map(|(key, _)| NSString::from_str(key));
+        let values = settings.map(|(_, value)| number(value));
+        let settings: Settings =
+            NSDictionary::from_retained_objects(&keys.each_ref().map(|k| &**k), &values);
+        let frame = CHANNELS * 2;
+        let mut samples = AudioStreamBasicDescription {
+            mSampleRate: SAMPLE_RATE.into(),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: frame,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: frame,
+            mChannelsPerFrame: CHANNELS,
+            mBitsPerChannel: 16,
+            mReserved: 0,
+        };
+        let mut format = std::ptr::null();
+        // SAFETY: the settings are ones an encoder of macOS has, the pointers
+        // are valid, and the format is created for us.
+        unsafe {
+            let input = AVAssetWriterInput::initWithMediaType_outputSettings(
+                AVAssetWriterInput::alloc(),
+                AVMediaTypeAudio.ok_or_else(failed)?,
+                Some(&settings),
+            );
+            input.setExpectsMediaDataInRealTime(true);
+            CMAudioFormatDescriptionCreate(
+                None,
+                NonNull::from(&mut samples),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                None,
+                NonNull::from(&mut format),
+            );
+            let format = NonNull::new(format.cast_mut()).ok_or_else(failed)?;
+            Ok(Self {
+                input,
+                format: CFRetained::from_raw(format),
+                written: 0,
+                waiting: Vec::new(),
+            })
+        }
+    }
+
+    /// Hands over what waits, if there is room. Returns false if that fails.
+    fn flush(&mut self) -> bool {
+        // SAFETY: only used on this thread, and only given sound when it is
+        // ready for that.
+        unsafe {
+            if self.waiting.is_empty() || !self.input.isReadyForMoreMediaData() {
+                return true;
+            }
+            let Some(buffer) = self.buffer() else {
+                return false;
+            };
+            self.written += buffer.num_samples() as i64;
+            self.waiting.clear();
+            self.input.appendSampleBuffer(&buffer)
+        }
+    }
+
+    /// What waits, for the encoder.
+    fn buffer(&self) -> Option<CFRetained<CMSampleBuffer>> {
+        let bytes = size_of_val(&self.waiting[..]);
+        let frame = CHANNELS as usize * 2;
+        #[allow(clippy::cast_possible_wrap)]
+        // SAFETY: only makes times.
+        let timing = unsafe {
+            CMSampleTimingInfo {
+                duration: CMTime::new(1, SAMPLE_RATE as i32),
+                presentationTimeStamp: CMTime::new(self.written, SAMPLE_RATE as i32),
+                decodeTimeStamp: kCMTimeInvalid,
+            }
+        };
+        let (mut block, mut sample) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the pointers are valid, the block has room for these bytes,
+        // and both objects are created for us.
+        unsafe {
+            CMBlockBuffer::create_with_memory_block(
+                None,
+                std::ptr::null_mut(),
+                bytes,
+                None,
+                std::ptr::null(),
+                0,
+                bytes,
+                kCMBlockBufferAssureMemoryNowFlag,
+                NonNull::from(&mut block),
+            );
+            let block = CFRetained::from_raw(NonNull::new(block)?);
+            let from = NonNull::from(&self.waiting[..]).cast();
+            if CMBlockBuffer::replace_data_bytes(from, &block, 0, bytes) != 0 {
+                return None;
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            CMSampleBuffer::create_ready(
+                None,
+                Some(&block),
+                Some(&self.format),
+                (bytes / frame) as isize,
+                1,
+                &raw const timing,
+                1,
+                &raw const frame,
+                NonNull::from(&mut sample),
+            );
+            Some(CFRetained::from_raw(NonNull::new(sample)?))
+        }
+    }
+}
+
 impl Encoder for Writer {
     fn write(&mut self, nv12: Option<&[u8]>, number: u64) -> Result<()> {
-        // The last picture is shown until there is another.
-        let Some(nv12) = nv12 else { return Ok(()) };
+        // The last picture is shown until there is another. But the sound has
+        // to wait for the pictures, so there it comes again after a while.
+        let again = self.sound.is_some()
+            && (self.last.as_ref()).is_some_and(|(_, last)| number >= last + u64::from(RATE) / 4);
+        if nv12.is_none() && !again {
+            return Ok(());
+        }
         autoreleasepool(|_| {
             let start = Instant::now();
             // SAFETY: only used on this thread, and only given a picture when
@@ -223,21 +392,34 @@ impl Encoder for Writer {
                     {
                         return Err(self.failed("could not write the video"));
                     }
+                    self.flush_sound()?;
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                let buffer = self.buffer(nv12)?;
+                let buffer = match (nv12, self.last.take()) {
+                    (Some(nv12), _) => self.buffer(nv12)?,
+                    (None, Some((last, _))) => last,
+                    (None, None) => return Ok(()),
+                };
                 #[allow(clippy::cast_possible_wrap)]
                 let time = CMTime::new(number as i64, RATE as i32);
                 if self
                     .adaptor
                     .appendPixelBuffer_withPresentationTime(&buffer, time)
                 {
+                    self.last = Some((buffer, number));
                     Ok(())
                 } else {
                     Err(self.failed("could not write the video"))
                 }
             }
         })
+    }
+
+    fn write_sound(&mut self, samples: &[i16]) -> Result<()> {
+        if let Some(sound) = &mut self.sound {
+            sound.waiting.extend_from_slice(samples);
+        }
+        autoreleasepool(|_| self.flush_sound())
     }
 
     fn finish(&mut self, length: Duration) -> Result<()> {
@@ -247,6 +429,17 @@ impl Encoder for Writer {
                 return Err(self.failed("could not write the video"));
             }
             self.input.markAsFinished();
+            let start = Instant::now();
+            while self.sound.as_ref().is_some_and(|s| !s.waiting.is_empty()) {
+                self.flush_sound()?;
+                if start.elapsed() > PATIENCE {
+                    return Err(self.failed("the encoder is stuck"));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(sound) = &self.sound {
+                sound.input.markAsFinished();
+            }
             let end = i64::try_from(length.as_micros()).unwrap_or(i64::MAX);
             self.file
                 .endSessionAtSourceTime(CMTime::new(end, 1_000_000));
@@ -291,7 +484,7 @@ mod tests {
             (2304, 4096),
         ] {
             let path = dir.path().join(format!("{}.mp4", size.0));
-            let mut writer = Writer::new(&path, size).expect("writer");
+            let mut writer = Writer::new(&path, size, false).expect("writer");
             let start = Instant::now();
             let mut nv12 = Vec::new();
             for i in 0..4_u8 {
@@ -307,5 +500,30 @@ mod tests {
             let length = info.duration.expect("duration").as_millis();
             assert!((300..=400).contains(&length), "{size:?}: {length} ms");
         }
+    }
+
+    /// With pictures that stay the same, and sound that comes later than them.
+    #[test]
+    fn pictures_and_sound_wait_for_each_other() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("sound.mp4");
+        let mut writer = Writer::new(&path, (640, 480), true).expect("writer");
+        let start = Instant::now();
+        let picture = vec![100; 640 * 480 * 3 / 2];
+        for i in 0..300 {
+            writer
+                .write((i < 60).then_some(&picture[..]), i)
+                .expect("write");
+            if i >= 8 {
+                writer.write_sound(&[1000; 3200]).expect("sound");
+            }
+        }
+        for _ in 0..8 {
+            writer.write_sound(&[1000; 3200]).expect("sound");
+        }
+        writer.finish(time_of(300)).expect("finish");
+        println!("{:?}", start.elapsed());
+        let info = pixelpouch_video::info(&path).expect("info");
+        assert_eq!(info.duration.expect("duration").as_millis(), 10_000);
     }
 }

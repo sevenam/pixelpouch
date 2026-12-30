@@ -1,10 +1,13 @@
 //! Records the real screen. On Linux that takes an X server.
+//!
+//! `PIXELPOUCH_TEST_SOUND` can be `computer`, `microphone` or both, where there
+//! is such a device, and `PIXELPOUCH_TEST_KEEP` a folder to keep the video in.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use pixelpouch_capture::{CaptureBackend as _, CaptureOptions, Rect};
-use pixelpouch_record::{Options, Recorder, Target};
+use pixelpouch_record::{Options, Recorder, Sounds, Target};
 
 #[test]
 fn the_video_shows_the_screen() {
@@ -12,6 +15,11 @@ fn the_video_shows_the_screen() {
         eprintln!("skipped: PIXELPOUCH_TEST_X11 isn't set");
         return;
     }
+    let wanted = std::env::var("PIXELPOUCH_TEST_SOUND").unwrap_or_default();
+    let sounds = Sounds {
+        computer: wanted.contains("computer"),
+        microphone: wanted.contains("microphone"),
+    };
     let dir = tempfile::tempdir().expect("dir");
     let area = Rect::new(20, 10, 641, 401);
     let path = dir.path().join("recording.part");
@@ -19,6 +27,7 @@ fn the_video_shows_the_screen() {
         target: Target::Area(area),
         cursor: true,
         leave_out: None,
+        sounds,
         path: path.clone(),
     };
     let (tx, rx) = mpsc::channel();
@@ -41,6 +50,10 @@ fn the_video_shows_the_screen() {
 
     let video = path.with_extension(recording.extension);
     std::fs::rename(&recording.path, &video).expect("the file is closed");
+    if let Some(keep) = std::env::var_os("PIXELPOUCH_TEST_KEEP") {
+        let to = std::path::Path::new(&keep).join(video.file_name().expect("name"));
+        std::fs::copy(&video, to).expect("copy");
+    }
     let info = pixelpouch_video::info(&video).expect("info");
     assert_eq!((info.width, info.height), (640, 400));
     let length = info.duration.expect("duration");

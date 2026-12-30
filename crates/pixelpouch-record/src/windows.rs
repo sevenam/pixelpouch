@@ -12,12 +12,14 @@ use pixelpouch_capture::{CaptureBackend as _, Rect};
 use crate::painted::{Painted, Screen};
 use crate::picture::video_size;
 use crate::run::{self, Encoder};
+use crate::sound::{Sound, Sounds};
 use crate::{Error, Options, Recording, Result, Signals};
 use duplication::Duplication;
 use sink::Sink;
 
 mod duplication;
 mod sink;
+pub mod sound;
 
 fn failed(what: &str) -> impl Fn(::windows::core::Error) -> Error {
     move |e| Error::Recording(format!("{what}: {e}"))
@@ -55,9 +57,14 @@ impl Drop for Thread {
 pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     let _thread = Thread::new();
     let area = crate::area(options.target)?;
-    let Options { cursor, path, .. } = options;
+    let Options {
+        cursor,
+        sounds,
+        path,
+        ..
+    } = options;
     let video = video_size(area.width, area.height);
-    let writer = Writer::new(&path, video)?;
+    let writer = Writer::new(&path, video, sounds != Sounds::default())?;
     let cursor = move || {
         if !cursor {
             return None;
@@ -67,29 +74,32 @@ pub fn record(options: Options, signals: &Signals) -> Result<Recording> {
     };
     let pixels = (area.width, area.height);
     let source = Painted::new(Source::new(area), cursor, area, pixels, video);
-    run::record(source, writer, video, path, signals)
+    let sound = Sound::start(sounds, signals)?;
+    run::record(source, sound, writer, video, path, signals)
 }
 
 /// The encoder of the graphics card, or else the one that is part of Windows.
 struct Writer {
     path: std::path::PathBuf,
     size: (u32, u32),
+    sound: bool,
     sink: Sink,
     by_card: bool,
 }
 
 impl Writer {
-    fn new(path: &std::path::Path, size: (u32, u32)) -> Result<Self> {
-        let (sink, by_card) = match Sink::new(path, size, true) {
+    fn new(path: &std::path::Path, size: (u32, u32), sound: bool) -> Result<Self> {
+        let (sink, by_card) = match Sink::new(path, size, sound, true) {
             Ok(sink) => (sink, true),
             Err(e) => {
                 tracing::info!(error = %e, "not encoding with the graphics card");
-                (Sink::new(path, size, false)?, false)
+                (Sink::new(path, size, sound, false)?, false)
             }
         };
         Ok(Self {
             path: path.to_owned(),
             size,
+            sound,
             sink,
             by_card,
         })
@@ -107,10 +117,14 @@ impl Encoder for Writer {
             tracing::info!(error = %e, "the graphics card can't encode this");
             self.by_card = false;
             self.sink.close();
-            self.sink = Sink::new(&self.path, self.size, false)?;
+            self.sink = Sink::new(&self.path, self.size, self.sound, false)?;
             return self.sink.write(nv12, number);
         }
         result
+    }
+
+    fn write_sound(&mut self, samples: &[i16]) -> Result<()> {
+        self.sink.write_sound(samples)
     }
 
     fn finish(&mut self, _: Duration) -> Result<()> {
@@ -180,7 +194,7 @@ mod tests {
             (2304, 4096),
         ] {
             let path = dir.path().join(format!("{}.mp4", size.0));
-            let mut sink = Sink::new(&path, size, false).expect("sink");
+            let mut sink = Sink::new(&path, size, false, false).expect("sink");
             let start = Instant::now();
             let mut nv12 = Vec::new();
             for i in 0..4_u8 {
@@ -196,5 +210,31 @@ mod tests {
             let length = info.duration.expect("duration").as_millis();
             assert!((300..=400).contains(&length), "{size:?}: {length} ms");
         }
+    }
+
+    /// The pictures don't wait for the sound, which comes later.
+    #[test]
+    fn windows_encodes_sound() {
+        let _thread = Thread::new();
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("sound.mp4");
+        let mut sink = Sink::new(&path, (640, 480), true, false).expect("sink");
+        let start = Instant::now();
+        let picture = vec![100; 640 * 480 * 3 / 2];
+        for i in 0..300 {
+            let picture = (i < 60).then_some(&picture[..]);
+            sink.write(picture, i).expect("write");
+            if i >= 8 {
+                sink.write_sound(&[1000; 3200]).expect("sound");
+            }
+        }
+        for _ in 0..8 {
+            sink.write_sound(&[1000; 3200]).expect("sound");
+        }
+        sink.finish().expect("finish");
+        println!("{:?}", start.elapsed());
+        let info = pixelpouch_video::info(&path).expect("info");
+        let length = info.duration.expect("duration").as_millis();
+        assert!((10_000..10_100).contains(&length), "{length} ms");
     }
 }

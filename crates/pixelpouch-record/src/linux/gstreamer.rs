@@ -3,6 +3,7 @@
 //! It is looked up at run time, as the app would otherwise not start without.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use libloading::Library;
 
 use crate::run::{Encoder, RATE, bit_rate, time_of};
+use crate::sound::{BIT_RATE, CHANNELS, SAMPLE_RATE};
 use crate::{Error, Result};
 
 /// How long the encoder may take before it has room for another picture, or is
@@ -23,17 +25,22 @@ const STATE_CHANGE_FAILURE: c_int = 0;
 const MESSAGE_EOS: c_uint = 1 << 0;
 const MESSAGE_ERROR: c_uint = 1 << 1;
 const FLOW_OK: c_int = 0;
+/// The sound comes a bit later than the pictures, which wait here for it, and
+/// the other way round when no new pictures come.
+const QUEUE: &str = "queue max-size-buffers=0 max-size-bytes=0 max-size-time=0";
 
 /// The ways to encode, best first, and what the file is then.
 const ENCODERS: [Kind; 3] = [
     Kind {
-        elements: &["x264enc", "mp4mux"],
+        elements: &["x264enc"],
+        muxer: "mp4mux",
+        sound: &MP4_SOUND,
         extension: "mp4",
         // Constant quality, which is what text needs.
         encoder: |size, _| {
             format!(
                 "x264enc pass=qual quantizer=20 bframes=0 speed-preset=veryfast key-int-max={} bitrate={} \
-                 ! video/x-h264,profile=high ! mp4mux",
+                 ! video/x-h264,profile=high",
                 RATE * 10,
                 // It is the most there may be.
                 bit_rate(size) * 2 / 1000,
@@ -41,23 +48,27 @@ const ENCODERS: [Kind; 3] = [
         },
     },
     Kind {
-        elements: &["openh264enc", "h264parse", "mp4mux"],
+        elements: &["openh264enc", "h264parse"],
+        muxer: "mp4mux",
+        sound: &MP4_SOUND,
         extension: "mp4",
         encoder: |size, _| {
             format!(
-                "openh264enc bitrate={} gop-size={} ! h264parse ! mp4mux",
+                "openh264enc bitrate={} gop-size={} ! h264parse",
                 bit_rate(size),
                 RATE * 10,
             )
         },
     },
     Kind {
-        elements: &["vp8enc", "webmmux"],
+        elements: &["vp8enc"],
+        muxer: "webmmux",
+        sound: &WEBM_SOUND,
         extension: "webm",
         encoder: |size, threads| {
             format!(
                 "vp8enc deadline=1 cpu-used=8 end-usage=vbr target-bitrate={} threads={threads} \
-                 keyframe-max-dist={} ! webmmux",
+                 keyframe-max-dist={}",
                 bit_rate(size),
                 RATE * 10,
             )
@@ -65,11 +76,24 @@ const ENCODERS: [Kind; 3] = [
     },
 ];
 
+/// The elements to encode sound with, best first. The last ones come with the
+/// "good" plugins.
+const MP4_SOUND: [&str; 5] = [
+    "fdkaacenc",
+    "avenc_aac",
+    "voaacenc",
+    "faac",
+    "lamemp3enc target=bitrate cbr=true",
+];
+const WEBM_SOUND: [&str; 2] = ["opusenc", "vorbisenc"];
+
 struct Kind {
     elements: &'static [&'static str],
+    muxer: &'static str,
+    sound: &'static [&'static str],
     extension: &'static str,
-    /// The part of the pipeline from the encoder on, for a video of this size
-    /// and with this many threads.
+    /// The part of the pipeline that encodes a video of this size with this
+    /// many threads.
     encoder: fn((u32, u32), usize) -> String,
 }
 
@@ -157,7 +181,8 @@ fn missing(what: &str) -> Error {
 }
 
 impl GStreamer {
-    pub fn load() -> Result<Self> {
+    /// Fails if there is nothing to encode with, also for sound if asked for.
+    pub fn load(sound: bool) -> Result<Self> {
         // It can't be unloaded once it has threads.
         let library = |name: &str| {
             // SAFETY: loading GStreamer has no side effects that matter.
@@ -184,7 +209,7 @@ impl GStreamer {
                 this.take(error)
             )));
         }
-        this.kind()?;
+        this.kind(sound)?;
         Ok(this)
     }
 
@@ -202,18 +227,30 @@ impl GStreamer {
         }
     }
 
+    fn has_all(self, kind: &Kind) -> bool {
+        self.has(kind.muxer) && kind.elements.iter().all(|e| self.has(e))
+    }
+
+    /// What encodes sound for this kind of file.
+    fn sound_encoder(self, kind: &Kind) -> Option<&'static str> {
+        let has = |e: &&str| e.split(' ').next().is_some_and(|name| self.has(name));
+        kind.sound.iter().copied().find(has)
+    }
+
     /// The first way of encoding there is everything for.
-    fn kind(self) -> Result<&'static Kind> {
-        if !["appsrc", "videoconvert", "filesink"]
-            .iter()
-            .all(|e| self.has(e))
-        {
+    fn kind(self, sound: bool) -> Result<&'static Kind> {
+        let base = ["appsrc", "videoconvert", "filesink", "queue"];
+        let for_sound = ["audioconvert", "audioresample"];
+        if !base.iter().all(|e| self.has(e)) || sound && !for_sound.iter().all(|e| self.has(e)) {
             return Err(missing("GStreamer's \"base\" plugins aren't installed"));
         }
-        let kind = ENCODERS
-            .iter()
-            .find(|k| k.elements.iter().all(|e| self.has(e)))
-            .ok_or_else(|| missing("GStreamer has nothing to encode videos with"))?;
+        let mut kinds = ENCODERS.iter().filter(|k| self.has_all(k)).peekable();
+        if kinds.peek().is_none() {
+            return Err(missing("GStreamer has nothing to encode videos with"));
+        }
+        let kind = kinds
+            .find(|k| !sound || self.sound_encoder(k).is_some())
+            .ok_or_else(|| missing("GStreamer has nothing to encode sound with"))?;
         tracing::debug!(encoder = kind.elements[0], "encoding with GStreamer");
         Ok(kind)
     }
@@ -233,11 +270,11 @@ impl GStreamer {
         }
     }
 
-    pub fn writer(self, path: &Path, size: (u32, u32)) -> Result<Writer> {
-        self.writer_of(self.kind()?, path, size)
+    pub fn writer(self, path: &Path, size: (u32, u32), sound: bool) -> Result<Writer> {
+        self.writer_of(self.kind(sound)?, path, size, sound)
     }
 
-    fn writer_of(self, kind: &Kind, path: &Path, size: (u32, u32)) -> Result<Writer> {
+    fn writer_of(self, kind: &Kind, path: &Path, size: (u32, u32), sound: bool) -> Result<Writer> {
         let path = path
             .to_str()
             .ok_or_else(|| Error::Recording("the video's path isn't Unicode".to_owned()))?
@@ -245,13 +282,28 @@ impl GStreamer {
             .replace('"', "\\\"");
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let (width, height) = size;
-        let pipeline = format!(
-            "appsrc name=src format=time max-bytes=0 caps=\"video/x-raw,format=NV12,\
+        let mut pipeline = format!(
+            "{muxer} name=mux ! filesink location=\"{path}\" \
+             appsrc name=src format=time max-bytes=0 caps=\"video/x-raw,format=NV12,\
              width={width},height={height},framerate={RATE}/1,interlace-mode=progressive,\
-             pixel-aspect-ratio=1/1,colorimetry=bt709\" ! videoconvert ! {} ! \
-             filesink location=\"{path}\"",
-            (kind.encoder)(size, threads.min(16)),
+             pixel-aspect-ratio=1/1,colorimetry=bt709\" ! videoconvert ! {encoder} ! {QUEUE} ! mux.",
+            muxer = kind.muxer,
+            encoder = (kind.encoder)(size, threads.min(16)),
         );
+        if let Some(encoder) = self.sound_encoder(kind).filter(|_| sound) {
+            // It counts in thousands.
+            let bit_rate = if encoder.starts_with("lame") {
+                BIT_RATE / 1000
+            } else {
+                BIT_RATE
+            };
+            let _ = write!(
+                pipeline,
+                " appsrc name=sound format=time max-bytes=0 caps=\"audio/x-raw,format=S16LE,\
+                 rate={SAMPLE_RATE},channels={CHANNELS},layout=interleaved\" ! audioconvert \
+                 ! audioresample ! {encoder} bitrate={bit_rate} ! {QUEUE} ! mux.",
+            );
+        }
         let pipeline = CString::new(pipeline)
             .map_err(|_| Error::Recording("the video's path has a null in it".to_owned()))?;
         let mut error = null_mut();
@@ -272,6 +324,12 @@ impl GStreamer {
                 gst: self,
                 pipeline,
                 source: (self.0.gst_bin_get_by_name)(pipeline, c"src".as_ptr()),
+                sound: if sound {
+                    (self.0.gst_bin_get_by_name)(pipeline, c"sound".as_ptr())
+                } else {
+                    null_mut()
+                },
+                samples: 0,
                 bus: (self.0.gst_element_get_bus)(pipeline),
                 size,
                 extension: kind.extension,
@@ -292,6 +350,10 @@ pub struct Writer {
     /// These are ours, and stay until this is dropped.
     pipeline: *mut c_void,
     source: *mut c_void,
+    /// Null without sound.
+    sound: *mut c_void,
+    /// How many samples of sound there were, for each channel.
+    samples: u64,
     bus: *mut c_void,
     size: (u32, u32),
     extension: &'static str,
@@ -366,19 +428,26 @@ impl Writer {
             std::thread::sleep(Duration::from_millis(2));
         }
         let nanos = |n| u64::try_from(time_of(n).as_nanos()).unwrap_or(u64::MAX);
-        // SAFETY: the buffer has room for the picture, is only ours until it
-        // is pushed, and starts as declared above.
+        self.last_number = number;
+        self.hand_over(self.source, &self.last, nanos(number), nanos(number + 1))
+    }
+
+    /// Gives a source what is to be shown or heard between these times, in
+    /// nanoseconds.
+    fn hand_over(&self, source: *mut c_void, bytes: &[u8], from: u64, to: u64) -> Result<()> {
+        let f = self.gst.0;
+        // SAFETY: the source is valid. The buffer has room for the bytes, is
+        // only ours until it is pushed, and starts as declared above.
         let result = unsafe {
-            let buffer = (f.gst_buffer_new_allocate)(null_mut(), self.last.len(), null_mut());
+            let buffer = (f.gst_buffer_new_allocate)(null_mut(), bytes.len(), null_mut());
             if buffer.is_null() {
                 return Err(Error::Recording("no room for a picture".to_owned()));
             }
-            (f.gst_buffer_fill)(buffer, 0, self.last.as_ptr().cast(), self.last.len());
-            (*buffer).pts = nanos(number);
-            (*buffer).duration = nanos(number + 1) - nanos(number);
-            (f.gst_app_src_push_buffer)(self.source, buffer)
+            (f.gst_buffer_fill)(buffer, 0, bytes.as_ptr().cast(), bytes.len());
+            (*buffer).pts = from;
+            (*buffer).duration = to - from;
+            (f.gst_app_src_push_buffer)(source, buffer)
         };
-        self.last_number = number;
         if result != FLOW_OK {
             self.message(MESSAGE_ERROR, Duration::from_secs(1))?;
             return Err(Error::Recording("the encoder stopped".to_owned()));
@@ -399,6 +468,17 @@ impl Encoder for Writer {
         self.push(number)
     }
 
+    fn write_sound(&mut self, samples: &[i16]) -> Result<()> {
+        if self.sound.is_null() || samples.is_empty() {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let nanos = |n| n * 1_000_000_000 / u64::from(SAMPLE_RATE);
+        let from = self.samples;
+        self.samples += samples.len() as u64 / u64::from(CHANNELS);
+        self.hand_over(self.sound, &bytes, nanos(from), nanos(self.samples))
+    }
+
     fn finish(&mut self, length: Duration) -> Result<()> {
         // The last one lasts as long as a picture does, so it has to be there
         // at the end.
@@ -409,8 +489,12 @@ impl Encoder for Writer {
         if end > self.last_number {
             self.push(end)?;
         }
-        // SAFETY: the source is valid.
-        unsafe { (self.gst.0.gst_app_src_end_of_stream)(self.source) };
+        for source in [self.source, self.sound] {
+            if !source.is_null() {
+                // SAFETY: the source is valid.
+                unsafe { (self.gst.0.gst_app_src_end_of_stream)(source) };
+            }
+        }
         if self.message(MESSAGE_EOS | MESSAGE_ERROR, Duration::ZERO)? {
             return Ok(());
         }
@@ -431,7 +515,7 @@ impl Drop for Writer {
         // the pipeline has stopped.
         unsafe {
             (f.gst_element_set_state)(self.pipeline, STATE_NULL);
-            for object in [self.source, self.bus, self.pipeline] {
+            for object in [self.source, self.sound, self.bus, self.pipeline] {
                 if !object.is_null() {
                     (f.gst_object_unref)(object);
                 }
@@ -475,7 +559,7 @@ mod tests {
     /// there is.
     #[test]
     fn gstreamer_encodes_these_sizes() {
-        let gst = match GStreamer::load() {
+        let gst = match GStreamer::load(true) {
             Ok(gst) => gst,
             Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => {
                 eprintln!("skipped: {e}");
@@ -484,10 +568,7 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         let dir = tempfile::tempdir().expect("dir");
-        for kind in ENCODERS
-            .iter()
-            .filter(|k| k.elements.iter().all(|e| gst.has(e)))
-        {
+        for kind in ENCODERS.iter().filter(|k| gst.has_all(k)) {
             for size in [
                 (128, 128),
                 (130, 2304),
@@ -497,7 +578,8 @@ mod tests {
             ] {
                 let name = format!("a \"{}\".{}", size.0, kind.extension);
                 let path = dir.path().join(name);
-                let mut writer = gst.writer_of(kind, &path, size).expect("writer");
+                let sound = size.0 != 128;
+                let mut writer = gst.writer_of(kind, &path, size, sound).expect("writer");
                 let start = Instant::now();
                 let mut nv12 = Vec::new();
                 for i in 0..4_u8 {
@@ -506,6 +588,12 @@ mod tests {
                     writer.write(Some(&nv12), i.into()).expect("write");
                 }
                 writer.write(None, 9).expect("write");
+                if sound {
+                    // More than one time, as when recording.
+                    for _ in 0..10 {
+                        writer.write_sound(&[1000; 3200]).expect("sound");
+                    }
+                }
                 writer.finish(time_of(10)).expect("finish");
                 drop(writer);
                 println!("{} {size:?}: {:?}", kind.elements[0], start.elapsed());
@@ -519,11 +607,13 @@ mod tests {
 
     #[test]
     fn a_full_disk_is_noticed() {
-        let Ok(gst) = GStreamer::load() else { return };
+        let Ok(gst) = GStreamer::load(true) else {
+            return;
+        };
         if !Path::new("/dev/full").exists() {
             return;
         }
-        let Ok(mut writer) = gst.writer(Path::new("/dev/full"), (640, 480)) else {
+        let Ok(mut writer) = gst.writer(Path::new("/dev/full"), (640, 480), false) else {
             return;
         };
         let mut nv12 = vec![128_u8; 640 * 480 * 3 / 2];

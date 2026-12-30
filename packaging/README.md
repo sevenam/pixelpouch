@@ -49,7 +49,7 @@ Needs a membership of the [Apple Developer Program](https://developer.apple.com/
 | `APPLE_API_KEY` | The contents of a `.p8` key from App Store Connect › Users and Access › Integrations, for notarising |
 | `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` | Shown next to that key |
 
-Screen recording needs no entitlement, and has no usage text to put in `Info.plist`: the app explains it itself (`screen_access.rs`). macOS ties that permission to the signature. With an ad-hoc one that changes with every build, so people have to allow each new version again; with a certificate they don't.
+The microphone, for the sound of recordings, takes the entitlement in `macos/app.entitlements` and the text in `Info.plist` that macOS shows when it asks. Screen recording needs no entitlement, and has no such text: the app explains it itself (`screen_access.rs`). macOS ties that permission to the signature. With an ad-hoc one that changes with every build, so people have to allow each new version again; with a certificate they don't.
 
 ### Windows
 

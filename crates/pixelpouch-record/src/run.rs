@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::sound::{DELAY, Sound};
 use crate::{Error, Recording, Result, Signals};
 
 /// Pictures in a second.
@@ -30,6 +31,10 @@ pub trait Encoder {
     /// shown from picture `number` on, counted at [`RATE`].
     fn write(&mut self, nv12: Option<&[u8]>, number: u64) -> Result<()>;
 
+    /// Hands over the sound that follows what there was, as pairs of samples
+    /// for left and right (see [`crate::sound`]). Only if there is to be sound.
+    fn write_sound(&mut self, samples: &[i16]) -> Result<()>;
+
     /// Completes the file, for a video of this length.
     fn finish(&mut self, length: Duration) -> Result<()>;
 }
@@ -38,17 +43,24 @@ pub trait Encoder {
 /// file behind if there is nothing in it.
 pub fn record(
     mut source: impl Source,
+    mut sound: Option<Sound>,
     mut encoder: impl Encoder,
     (width, height): (u32, u32),
     path: PathBuf,
     signals: &Signals,
 ) -> Result<Recording> {
-    let result = run(&mut source, &mut encoder, signals);
+    let result = run(&mut source, sound.as_mut(), &mut encoder, signals);
     signals.stop.store(true, Ordering::Relaxed);
     let was_stopped = source.was_stopped();
     // Nothing needs to watch the screen while the file is completed.
     drop(source);
     let result = result.and_then(|(duration, cut_short)| {
+        if let (Some(mut sound), Some(started)) = (sound.take(), signals.started.get()) {
+            // The rest may still be on its way.
+            let ago = (*started + duration).elapsed();
+            std::thread::sleep(DELAY.saturating_sub(ago));
+            encoder.write_sound(&sound.take(*started, duration))?;
+        }
         encoder.finish(duration)?;
         Ok((duration, cut_short.filter(|_| !was_stopped)))
     });
@@ -79,6 +91,7 @@ pub fn record(
 /// if that was for another reason; fails if there is nothing in it.
 fn run(
     source: &mut impl Source,
+    mut sound: Option<&mut Sound>,
     encoder: &mut impl Encoder,
     signals: &Signals,
 ) -> Result<(Duration, Option<Error>)> {
@@ -108,6 +121,14 @@ fn run(
         };
         // Only now, so that the time shown isn't more than there is.
         signals.started.get_or_init(|| started);
+        if let Some(sound) = &mut sound {
+            let samples = sound.take(started, time_of(number + 1).saturating_sub(DELAY));
+            if !samples.is_empty()
+                && let Err(e) = encoder.write_sound(&samples)
+            {
+                return Ok((time_of(number + 1), Some(e)));
+            }
+        }
         // Pictures there was no time for are left out: the one before is
         // shown for longer.
         number = (number + 1).max(number_at(started.elapsed()));
@@ -155,6 +176,7 @@ pub fn bit_rate((width, height): (u32, u32)) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::samples_in;
 
     /// Different pictures, and none where `false`; fails after them.
     struct Fake {
@@ -193,11 +215,17 @@ mod tests {
     struct Written {
         pictures: Vec<(u64, Option<Vec<u8>>)>,
         length: Option<Duration>,
+        samples: usize,
     }
 
     impl Encoder for &mut Written {
         fn write(&mut self, nv12: Option<&[u8]>, number: u64) -> Result<()> {
             self.pictures.push((number, nv12.map(<[u8]>::to_vec)));
+            Ok(())
+        }
+
+        fn write_sound(&mut self, samples: &[i16]) -> Result<()> {
+            self.samples += samples.len();
             Ok(())
         }
 
@@ -208,7 +236,32 @@ mod tests {
     }
 
     fn record(source: Fake, written: &mut Written, signals: &Signals) -> Result<Recording> {
-        super::record(source, written, (8, 8), "no-such-file".into(), signals)
+        super::record(
+            source,
+            None,
+            written,
+            (8, 8),
+            "no-such-file".into(),
+            signals,
+        )
+    }
+
+    #[test]
+    fn the_sound_is_as_long_as_the_video() {
+        let mut written = Written::default();
+        let signals = Signals::default();
+        let made = super::record(
+            fake(&[true; 20]),
+            Some(Sound::new(Instant::now())),
+            &mut written,
+            (8, 8),
+            "no-such-file".into(),
+            &signals,
+        )
+        .expect("made");
+        let samples = usize::try_from(samples_in(made.duration)).expect("length");
+        assert!(samples > 0);
+        assert_eq!(written.samples, samples * 2);
     }
 
     #[test]

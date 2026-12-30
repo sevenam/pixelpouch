@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 use pixelpouch_capture::{CaptureBackend as _, MonitorInfo, Rect};
 use pixelpouch_library::{Library, NewVideo, Screenshot};
-use pixelpouch_record::{Error, Options, Recorder, Target};
+use pixelpouch_record::{Error, Options, Recorder, Sounds, Target};
 
 use crate::countdown::{BACKGROUND, FRAME, HINT, corner, corners};
 use crate::events::{Event, EventSender};
@@ -36,6 +36,7 @@ pub struct Recording {
     /// What to record, and how.
     target: Target,
     cursor: bool,
+    sounds: Sounds,
     /// What the library is told; the file once there is one.
     video: NewVideo,
     stage: Stage,
@@ -68,10 +69,17 @@ pub struct Saved {
 impl Recording {
     /// Gets ready to record. The file and the time in `video` are filled in
     /// when it starts. `has_tray` is whether it can be stopped there.
-    pub fn new(target: Target, cursor: bool, video: NewVideo, has_tray: bool) -> Self {
+    pub fn new(
+        target: Target,
+        cursor: bool,
+        sounds: Sounds,
+        video: NewVideo,
+        has_tray: bool,
+    ) -> Self {
         Self {
             target,
             cursor,
+            sounds,
             video,
             stage: Stage::Starting(Instant::now()),
             bar: Bar::new(target, has_tray),
@@ -149,6 +157,7 @@ impl Recording {
         let options = Options {
             target: self.target,
             cursor: self.cursor,
+            sounds: self.sounds,
             leave_out: Some(TITLE.to_owned()),
             path,
         };

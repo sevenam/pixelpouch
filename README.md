@@ -87,13 +87,14 @@ PixelPouch can also record a video: choose **Record region**, **Record window** 
 
 You select a region or a window as for a screenshot. While it records, a small window in the bottom right corner of the screen shows the time and a **Stop** button. It isn't in the video, and can be dragged out of the way. The hotkeys for recording and **Stop recording** in both menus stop it too. The video then goes into the [library](#videos).
 
-- Videos are MP4 files (H.264; on Linux WebM if there is no encoder for that) with 30 pictures a second, without sound. They show the mouse cursor if **Include the mouse cursor** is on in the settings.
+- Videos are MP4 files (H.264; on Linux WebM if there is no encoder for that) with 30 pictures a second. They show the mouse cursor if **Include the mouse cursor** is on in the settings.
+- Turn on **Computer sound**, **Microphone** or both in the menu of the **Capture** button or under **Settings › Captures** to have them in the video. Both are off at first. PixelPouch uses the default devices of the system.
 - A window is recorded where it is at the start: the video doesn't follow it when it moves, and shows what is put in front of it.
 - An area larger than 4096 × 2304 pixels, such as two 4K monitors, is made smaller, as H.264 has no room for more.
-- On macOS it takes version 12.3. The Dock icon is gone while it records, as the window with the time could otherwise not show over an app in full screen.
+- On macOS it takes version 12.3, and version 13 for the computer's sound. macOS asks whether PixelPouch may use the microphone when you first record with it. The Dock icon is gone while it records, as the window with the time could otherwise not show over an app in full screen.
 - Before Windows 10 version 2004, the window with the time can't be kept out of the video.
 - The "N" editions of Windows need the Media Feature Pack, from the optional features in the Windows settings.
-- On Linux it takes GStreamer with its base, good and ugly plugins, which the `.deb` recommends (`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly`).
+- On Linux it takes GStreamer with its base, good and ugly plugins, which the `.deb` recommends (`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly`). Sound comes from PipeWire, and is AAC with `gstreamer1.0-libav` or the bad plugins, or else MP3 in the MP4 files.
 - X11 can't leave the window with the time out of the video, so it goes to a corner outside of what is recorded. If there is none, as with the full screen of a single monitor, it isn't shown and you stop with the tray menu or the hotkey. Without a tray it stays, and is in the video.
 - On Wayland it works a little differently, see [below](#wayland).
 

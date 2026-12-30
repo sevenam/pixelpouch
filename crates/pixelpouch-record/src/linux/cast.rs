@@ -21,7 +21,6 @@ use pipewire::spa::buffer::meta::MetaVideoCrop;
 use pipewire::spa::param::ParamType;
 use pipewire::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use pipewire::spa::param::video::{VideoFormat, VideoInfoRaw};
-use pipewire::spa::pod::serialize::PodSerializer;
 use pipewire::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
 use pipewire::spa::utils::{
     Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes,
@@ -29,7 +28,7 @@ use pipewire::spa::utils::{
 use pipewire::stream::{StreamFlags, StreamState};
 use pixelpouch_capture::Rect;
 
-use super::failed;
+use super::{failed, to_bytes};
 use crate::painted::Screen;
 use crate::picture::{Turn, copy_turned};
 use crate::run::RATE;
@@ -533,12 +532,6 @@ impl Sink {
         drop(now);
         self.state.news.notify_all();
     }
-}
-
-fn to_bytes(object: Object) -> Vec<u8> {
-    PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
-        .map(|(cursor, _)| cursor.into_inner())
-        .unwrap_or_default()
 }
 
 fn property(key: u32, value: Value) -> Property {

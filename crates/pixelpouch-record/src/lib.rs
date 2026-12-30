@@ -1,4 +1,5 @@
-//! Records a part of the screen to an MP4 file (H.264), without sound. On
+//! Records a part of the screen to an MP4 file (H.264), with sound if
+//! asked for. On
 //! Linux it is a `WebM` file (VP8) if there is no encoder for the other.
 //!
 //! On Windows Desktop Duplication gives the pictures and Media Foundation,
@@ -6,6 +7,7 @@
 //! and `AVFoundation`. On Linux the pictures come from the X server or, on
 //! Wayland, from the desktop through `PipeWire`, and `GStreamer` writes the file.
 
+use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -14,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use pixelpouch_capture::Rect;
 pub use pixelpouch_core::{Error, Result};
+pub use sound::Sounds;
+use sound::Track;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -28,6 +32,7 @@ mod parts;
 #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 mod picture;
 mod run;
+mod sound;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
@@ -70,6 +75,7 @@ pub struct Options {
     pub target: Target,
     /// With the mouse cursor.
     pub cursor: bool,
+    pub sounds: Sounds,
     /// The title of a window of this process that macOS leaves out of the
     /// video. On Windows, `pixelpouch-cloak` does that for a window.
     pub leave_out: Option<String>,
@@ -189,6 +195,32 @@ fn record(options: Options, signals: &Signals) -> Result<Recording> {
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn record(_: Options, _: &Signals) -> Result<Recording> {
     Err(Error::Unsupported("recording the screen"))
+}
+
+/// Records what the computer plays to `track`, until what this returns is
+/// dropped.
+fn computer_sound(track: Arc<Track>) -> Result<Box<dyn Any>> {
+    #[cfg(windows)]
+    return windows::sound::listen(track, true);
+    #[cfg(target_os = "macos")]
+    return macos::sound::computer(track);
+    #[cfg(target_os = "linux")]
+    return linux::sound::listen(track, true);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported("recording sound"))
+}
+
+/// The same for the microphone. macOS may ask the user about it first.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+fn microphone(track: Arc<Track>, signals: &Signals) -> Result<Box<dyn Any>> {
+    #[cfg(windows)]
+    return windows::sound::listen(track, false);
+    #[cfg(target_os = "macos")]
+    return macos::sound::microphone(track, signals);
+    #[cfg(target_os = "linux")]
+    return linux::sound::listen(track, false);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Err(Error::Unsupported("recording sound"))
 }
 
 /// The area to record on the systems that have no other target.
