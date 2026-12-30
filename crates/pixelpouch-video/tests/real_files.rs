@@ -207,3 +207,120 @@ fn the_sound() {
     assert!(stopped.is_ok());
     assert_eq!(pieces, 1);
 }
+
+/// `colours.mp4` is red, green, blue and white for a second each, with a tone
+/// only while it is blue. It can only be decoded from its start.
+#[test]
+fn trimming() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("å, 100% #1 colours.mp4");
+    std::fs::copy(file("colours.mp4"), &path).expect("copy");
+    let to = dir.path().join("å, 100% #2.mp4");
+    let ms = Duration::from_millis;
+    let trim = |start, end, going: &mut dyn FnMut(f32) -> bool| {
+        pixelpouch_video::trim(&path, ms(start), ms(end), &to, going)
+    };
+
+    let mut last = 0.0;
+    let trimmed = trim(1500, 3400, &mut |done| {
+        assert!((last..=1.0).contains(&done), "{done} after {last}");
+        last = done;
+        true
+    });
+    match trimmed {
+        Ok(()) => {}
+        Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let info = pixelpouch_video::info(&to).expect("info");
+    assert_eq!((info.width, info.height), (320, 240));
+    let length = info.duration.expect("a length");
+    assert!(length.abs_diff(ms(1900)) <= ms(70), "{length:?}");
+    for (at, colour) in [
+        (0, [false, true, false]),
+        (400, [false, true, false]),
+        (600, [false, false, true]),
+        (1400, [false, false, true]),
+        (1600, [true, true, true]),
+        (1800, [true, true, true]),
+    ] {
+        let picture = pixelpouch_video::frame_at(&to, ms(at)).expect("a picture");
+        let [r, g, b, _] = picture.get_pixel(160, 120).0;
+        assert_eq!([r, g, b].map(|c| c > 100), colour, "{at}: {r} {g} {b}");
+    }
+    let mut heard = Vec::new();
+    pixelpouch_video::sound(&to, Duration::ZERO, &mut |piece| {
+        heard.extend(piece);
+        true
+    })
+    .expect("sound");
+    for (i, piece) in heard.chunks(480).enumerate() {
+        let loudest = piece.iter().flatten().fold(0.0, |m: f32, s| s.abs().max(m));
+        match i {
+            ..42 | 158..186 => assert!(loudest < 0.02, "{i}: {loudest}"),
+            58..142 => assert!(loudest > 0.05, "{i}: {loudest}"),
+            _ => {}
+        }
+    }
+
+    // Beyond its end.
+    std::fs::remove_file(&to).expect("remove");
+    trim(3000, 60_000, &mut |_| true).expect("trim");
+    let info = pixelpouch_video::info(&to).expect("info");
+    let length = info.duration.expect("a length");
+    assert!(length.abs_diff(ms(1000)) <= ms(70), "{length:?}");
+
+    // Nothing is left behind otherwise.
+    std::fs::remove_file(&to).expect("remove");
+    assert!(trim(2000, 2000, &mut |_| true).is_err());
+    assert!(!to.exists());
+    let stopped = trim(0, 4000, &mut |_| false);
+    // It may be done before it is asked.
+    assert!(matches!(
+        stopped,
+        Ok(()) | Err(pixelpouch_video::Error::Cancelled)
+    ));
+    assert_eq!(to.exists(), stopped.is_ok());
+}
+
+/// A video without sound, that is a `WebM` where those can be written.
+#[test]
+fn trimming_others() {
+    let dir = tempfile::tempdir().expect("dir");
+    let names: &[&str] = if cfg!(any(windows, target_os = "macos")) {
+        &["red-blue.mp4", "turned.mp4"]
+    } else {
+        &["red-blue.mp4", "turned.mp4", "red-blue.webm"]
+    };
+    for name in names {
+        let path = file(name);
+        let to = dir.path().join("trimmed");
+        let to = to.with_extension(pixelpouch_video::trimmed_extension(&path));
+        let whole = pixelpouch_video::info(&path).expect("info").duration;
+        let quarter = whole.expect("a length") / 4;
+        match pixelpouch_video::trim(&path, quarter, 3 * quarter, &to, &mut |_| true) {
+            Ok(()) => {}
+            Err(e) if std::env::var_os("PIXELPOUCH_TEST_VIDEO").is_none() => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{name}: {e}"),
+        }
+        let info = pixelpouch_video::info(&to).expect("info");
+        assert_eq!((info.width, info.height), (320, 240), "{name}");
+        assert!(!info.sound);
+        let length = info.duration.expect("a length");
+        assert!(
+            length.abs_diff(2 * quarter) <= Duration::from_millis(70),
+            "{name}: {length:?}"
+        );
+        let picture = pixelpouch_video::frame_at(&to, quarter).expect("a picture");
+        let [r, _, b, _] = picture.get_pixel(40, 120).0;
+        assert!(r > 180 && b < 70, "{name}: {r} {b}");
+        let [r, _, b, _] = picture.get_pixel(280, 120).0;
+        assert!(r < 70 && b > 180, "{name}: {r} {b}");
+    }
+}

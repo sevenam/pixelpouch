@@ -1,4 +1,4 @@
-//! Pictures and sound through `AVFoundation`. It can't read `WebM`.
+//! Pictures, sound and trimming through `AVFoundation`. It can't read `WebM`.
 // Newer systems would have programs wait for the frame another way, which the
 // oldest ones PixelPouch runs on don't have.
 #![allow(deprecated)]
@@ -7,14 +7,16 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::time::Duration;
 
+use block2::RcBlock;
 use image::{ImageFormat, RgbaImage, imageops};
 use objc2::AnyThread as _;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
 use objc2_av_foundation::{
+    AVAssetExportPresetHighestQuality, AVAssetExportSession, AVAssetExportSessionStatus,
     AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
-    AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo, AVURLAsset,
+    AVFileTypeMPEG4, AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo, AVURLAsset,
 };
 use objc2_core_audio_types::kAudioFormatLinearPCM;
 use objc2_core_foundation::{CFRetained, CGAffineTransform};
@@ -29,6 +31,7 @@ use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
 
 use crate::pictures::{Cut, Sampler, Take};
 use crate::sound::{Frame, Hear, Placer, SAMPLE_RATE};
+use crate::trim::{Going, POLL, Part};
 
 pub fn frame(path: &Path, at: Duration, exact: bool) -> Result<RgbaImage, String> {
     // The thread this runs on has no pool of its own.
@@ -68,6 +71,61 @@ fn png(path: &Path, at: Duration, exact: bool) -> Result<Vec<u8>, String> {
     };
     png.map(|p| p.to_vec())
         .ok_or_else(|| "the frame could not be read".to_owned())
+}
+
+/// See [`crate::trim::trim`].
+pub fn trim(path: &Path, part: &Part, to: &Path, going: Going<'_>) -> Result<bool, String> {
+    autoreleasepool(|_| {
+        let to = to.to_str().ok_or("its path isn't Unicode")?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(to));
+        // SAFETY: constants.
+        let (best, mp4) = unsafe { (AVAssetExportPresetHighestQuality, AVFileTypeMPEG4) };
+        // SAFETY: nothing is changed any more once it has started, and the
+        // rest may be asked of it meanwhile.
+        unsafe {
+            let export =
+                AVAssetExportSession::exportSessionWithAsset_presetName(&*asset(path)?, best)
+                    .ok_or("macOS can't convert it")?;
+            // It raises an exception for one that it can't write.
+            let mp4 = mp4.ok_or("macOS knows no MP4")?;
+            if !export.supportedFileTypes().containsObject(mp4) {
+                return Err("macOS can't convert it".to_owned());
+            }
+            export.setOutputFileType(Some(mp4));
+            export.setOutputURL(Some(&url));
+            export.setShouldOptimizeForNetworkUse(true);
+            export.setTimeRange(CMTimeRange {
+                start: time(part.start),
+                duration: time(part.length()),
+            });
+            let (tx, done) = std::sync::mpsc::channel();
+            let over = RcBlock::new(move || {
+                let _ = tx.send(());
+            });
+            export.exportAsynchronouslyWithCompletionHandler(&over);
+            let mut cancelled = false;
+            // Also waits for a cancelled one, which may still write.
+            while matches!(
+                done.recv_timeout(POLL),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if !cancelled && !going(export.progress()) {
+                    cancelled = true;
+                    export.cancelExport();
+                }
+            }
+            if cancelled {
+                return Ok(false);
+            }
+            if export.status() == AVAssetExportSessionStatus::Completed {
+                return Ok(true);
+            }
+            Err(export.error().map_or_else(
+                || "no reason given".to_owned(),
+                |e| e.localizedDescription().to_string(),
+            ))
+        }
+    })
 }
 
 /// See [`crate::pictures::pictures`].

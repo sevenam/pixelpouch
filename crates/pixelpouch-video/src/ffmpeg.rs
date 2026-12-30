@@ -11,6 +11,28 @@ use image::{ImageFormat, RgbaImage};
 
 use crate::pictures::{Cut, Take};
 use crate::sound::{Frame, Hear, PIECE, SAMPLE_RATE};
+use crate::trim::{Going, Part};
+
+/// How to encode H.264, best first. Not every `ffmpeg` has the first one.
+const MP4: [&[&str]; 2] = [
+    &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"],
+    &["-c:v", "libopenh264", "-rc_mode", "quality", "-b:v"],
+];
+/// The same for `WebM`.
+const WEBM: [&[&str]; 1] = [&[
+    "-c:v",
+    "libvpx-vp9",
+    "-deadline",
+    "realtime",
+    "-cpu-used",
+    "6",
+    "-row-mt",
+    "1",
+    "-crf",
+    "24",
+    "-b:v",
+    "0",
+]];
 
 pub fn frame(path: &Path, at: Duration) -> Result<RgbaImage, String> {
     // Not taken for another protocol, whatever it is called.
@@ -97,6 +119,93 @@ fn run(
     } else {
         Err(format!("ffmpeg: {status}: {message}"))
     }
+}
+
+/// See [`crate::trim::trim`].
+pub fn trim(path: &Path, part: &Part, to: &Path, going: Going<'_>) -> Result<bool, String> {
+    let webm = to.extension().is_some_and(|e| e == "webm");
+    let ways: &[&[&str]] = if webm { &WEBM } else { &MP4 };
+    let mut result = Err("there is no way to encode it".to_owned());
+    for way in ways {
+        let mut more = true;
+        result = run(trimming(path, part, to, webm, way), |output| {
+            let done = progress(output)?;
+            // Not known at first.
+            if let Some(done) = done {
+                more = going(part.progress(done));
+            }
+            Ok(more)
+        })
+        .map(|()| more);
+        match &result {
+            Err(e) if e.contains("Unknown encoder") => {}
+            _ => break,
+        }
+    }
+    result
+}
+
+fn trimming(path: &Path, part: &Part, to: &Path, webm: bool, way: &[&str]) -> Command {
+    // From a bit before, for what is still shown at the start.
+    let from = part.start.saturating_sub(Duration::from_secs(2));
+    let skip = (part.start - from).as_secs_f64();
+    let mut command = reading(path, from, Some(part.end));
+    command.args(["-map", "0:v:0", "-map_chapters", "-1", "-vf"]);
+    // A steady rate, as there may be nothing new for long, also at the start
+    // and at the end. H.264 takes even sizes only.
+    command.arg(format!(
+        "fps=fps='if(gt(source_fps,0),min(source_fps,60),30)':start_time={skip:.3},\
+         setpts=PTS-{skip:.3}/TB,tpad=stop=-1:stop_mode=clone,\
+         crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,format=yuv420p"
+    ));
+    command.args(way);
+    if way.last() == Some(&"-b:v") {
+        // This one has to be told; more than enough for what is on a screen.
+        let pixels = u64::from(part.size.0) * u64::from(part.size.1);
+        command.arg((pixels * 6).clamp(2_000_000, 50_000_000).to_string());
+    }
+    if part.sound {
+        command
+            .args(["-map", "0:a:0", "-b:a", "192k", "-c:a"])
+            .arg(if webm { "libopus" } else { "aac" })
+            .arg("-af")
+            // Silence where there is none, also at the start.
+            .arg(format!(
+                "atrim=start={skip:.3},asetpts=PTS-{skip:.3}/TB,\
+                 aresample={SAMPLE_RATE}:async=1:first_pts=0"
+            ));
+    }
+    let length = part.length().as_secs_f64();
+    command.args(["-t", &format!("{length:.3}")]);
+    if !webm {
+        command.args(["-movflags", "+faststart"]);
+    }
+    let mut file = OsString::from("file:");
+    file.push(to);
+    command
+        .args(["-progress", "pipe:1", "-y", "-f"])
+        .arg(if webm { "webm" } else { "mp4" })
+        .arg(file);
+    command
+}
+
+/// Reads the next line of what `ffmpeg` says about how far it is; the time
+/// if it is about that.
+fn progress(output: &mut ChildStdout) -> std::io::Result<Option<Duration>> {
+    let mut line = Vec::new();
+    let mut byte = [0];
+    loop {
+        output.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&line);
+    let micros = line.strip_prefix("out_time_us=");
+    Ok(micros
+        .and_then(|m| m.trim().parse().ok())
+        .map(Duration::from_micros))
 }
 
 /// See [`crate::pictures::pictures`].
