@@ -177,7 +177,9 @@ impl Part {
                         // The whole length, so that both are at the same scale.
                         let slider = egui::Slider::new(&mut value, 0.0..=length)
                             .custom_formatter(|n, _| time(n))
-                            .custom_parser(parse_time);
+                            .custom_parser(parse_time)
+                            // Or what is typed is limited before it is complete.
+                            .update_while_editing(false);
                         ui.add(slider).labelled_by(label.id);
                     });
                     *chosen = value.clamp(*range.start(), range.end().max(*range.start()));

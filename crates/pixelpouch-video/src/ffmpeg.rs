@@ -148,7 +148,7 @@ pub fn trim(path: &Path, part: &Part, to: &Path, going: Going<'_>) -> Result<boo
 fn trimming(path: &Path, part: &Part, to: &Path, webm: bool, way: &[&str]) -> Command {
     // From a bit before, for what is still shown at the start.
     let from = part.start.saturating_sub(Duration::from_secs(2));
-    let skip = (part.start - from).as_secs_f64();
+    let skip = part.start.saturating_sub(from).as_secs_f64();
     let mut command = reading(path, from, Some(part.end));
     command.args(["-map", "0:v:0", "-map_chapters", "-1", "-vf"]);
     // A steady rate, as there may be nothing new for long, also at the start

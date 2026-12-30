@@ -17,8 +17,9 @@ use crate::video_part::{self, Part, time};
 
 /// How often progress is shown anew.
 const PROGRESS: Duration = Duration::from_millis(100);
-/// How many pictures a second a recording has.
-const RATE: u32 = 30;
+/// To show what is near the end, a tenth of a second before it. Any closer
+/// there is no picture in some videos.
+const RATE: u32 = 10;
 
 /// What came of trimming a video: the new one, or `None` if it was cancelled.
 pub type Trimmed = Result<Option<Screenshot>, String>;
