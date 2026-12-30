@@ -220,8 +220,6 @@ pub struct PageQuery {
     /// `None` for the first page, else the previous page's [`Page::next`].
     pub after: Option<Cursor>,
     pub limit: u32,
-    /// Leave out videos.
-    pub images_only: bool,
 }
 
 /// One page of screenshots, newest first.
@@ -665,12 +663,11 @@ impl Library {
                 .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM screenshots \
                      WHERE (captured_at, id) < (?1, ?2) \
-                     AND (?4 = 0 OR duration_ms IS NULL) \
                      ORDER BY captured_at DESC, id DESC LIMIT ?3"
                 ))
                 .map_err(db_err)?;
             stmt.query_map(
-                params![after.captured_at, after.id, limit, query.images_only],
+                params![after.captured_at, after.id, limit],
                 screenshot_from_row,
             )
             .map_err(db_err)?
@@ -680,11 +677,10 @@ impl Library {
                 .conn
                 .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM screenshots \
-                     WHERE ?2 = 0 OR duration_ms IS NULL \
                      ORDER BY captured_at DESC, id DESC LIMIT ?1"
                 ))
                 .map_err(db_err)?;
-            stmt.query_map(params![limit, query.images_only], screenshot_from_row)
+            stmt.query_map(params![limit], screenshot_from_row)
                 .map_err(db_err)?
                 .collect::<rusqlite::Result<_>>()
         }

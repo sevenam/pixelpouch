@@ -435,17 +435,8 @@ fn videos_are_taken_in() {
     assert_eq!(video.content_hash, blake3::hash(VIDEO).to_hex().to_string());
     assert!(library.scan(&Task::QUIET).expect("scan").is_unchanged());
 
-    // It has no text to read, and isn't among the images.
+    // It has no text to read.
     assert!(library.without_recognized_text().expect("ids").is_empty());
-    let page = |images_only| {
-        let query = crate::PageQuery {
-            after: None,
-            limit: 10,
-            images_only,
-        };
-        library.page(&query).expect("page").items.len()
-    };
-    assert_eq!((page(false), page(true)), (1, 0));
     assert_eq!(library.count_videos().expect("count"), 1);
 
     // What is known about it outlives the index, and a delete.

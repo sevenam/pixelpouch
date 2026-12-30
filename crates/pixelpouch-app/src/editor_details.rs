@@ -212,6 +212,9 @@ fn details(
             marked_row(ui, "App", &or_none(&s.source_app), &matches.app);
             marked_row(ui, "Window", &or_none(&s.window_title), &matches.title);
             row(ui, "Size", &format_size(s, crop));
+            if let Some(length) = s.duration.filter(|d| !d.is_zero()) {
+                row(ui, "Length", &library_grid::length(length));
+            }
             row(ui, "File size", &format_bytes(s.file_size));
             row(
                 ui,
@@ -220,6 +223,7 @@ fn details(
                     pixelpouch_library::CaptureMode::Region => "Region",
                     pixelpouch_library::CaptureMode::Window => "Window",
                     pixelpouch_library::CaptureMode::FullScreen => "Full screen",
+                    pixelpouch_library::CaptureMode::Imported if s.is_video() => "Imported video",
                     pixelpouch_library::CaptureMode::Imported => "Imported image",
                 },
             );
@@ -282,9 +286,10 @@ fn details(
 fn file_buttons(ui: &mut egui::Ui, s: &Screenshot, text: Option<&str>) -> Option<Command> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        let has_text = text.is_some_and(|t| !t.is_empty());
-        let copy_text = ui
-            .add_enabled(
+        // Text in videos isn't read.
+        let copy_text = (!s.is_video()).then(|| {
+            let has_text = text.is_some_and(|t| !t.is_empty());
+            ui.add_enabled(
                 has_text,
                 egui::Button::new((icon(Icon::ScanText), "Copy text")),
             )
@@ -292,17 +297,21 @@ fn file_buttons(ui: &mut egui::Ui, s: &Screenshot, text: Option<&str>) -> Option
                 "Copy the text in the screenshot ({})",
                 ui.ctx().format_shortcut(&COPY_TEXT)
             ))
-            .on_disabled_hover_text(no_text(text.is_some()));
+            .on_disabled_hover_text(no_text(text.is_some()))
+        });
         let show_file = ui.button((icon(Icon::FolderOpen), "Show file"));
-        let delete = ui
-            .button((icon(Icon::Trash2), "Delete screenshot…"))
-            .on_hover_text("Delete the whole screenshot, not just what is selected on it");
+        let delete = if s.is_video() {
+            ui.button((icon(Icon::Trash2), "Delete video…"))
+        } else {
+            ui.button((icon(Icon::Trash2), "Delete screenshot…"))
+                .on_hover_text("Delete the whole screenshot, not just what is selected on it")
+        };
         for (button, command) in [
             (copy_text, Command::CopyText(s.id)),
-            (show_file, Command::Reveal(vec![s.clone()])),
-            (delete, Command::Delete(vec![s.clone()])),
+            (Some(show_file), Command::Reveal(vec![s.clone()])),
+            (Some(delete), Command::Delete(vec![s.clone()])),
         ] {
-            if button.clicked() {
+            if let Some(button) = button.filter(egui::Response::clicked) {
                 // Or the keys would go to the button from now on.
                 button.surrender_focus();
                 action = Some(command);

@@ -1,0 +1,23 @@
+[package]
+name = "pixelpouch-play"
+description = "Plays videos, with their sound."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pixelpouch-video.workspace = true
+image.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# From 0.3.49 on it says how much sound it needs.
+pipewire = { workspace = true, features = ["v0_3_49"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal.workspace = true
+
+[lints]
+workspace = true

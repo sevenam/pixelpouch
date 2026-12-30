@@ -71,7 +71,7 @@ impl std::fmt::Debug for Recent {
 }
 
 impl Recent {
-    /// Reads the newest screenshots, without videos, again if the library changed since.
+    /// Reads the newest screenshots and videos again if the library changed since.
     fn read(&mut self, library: &Library, revision: u64) {
         if self.read_at == Some(revision) {
             return;
@@ -80,7 +80,6 @@ impl Recent {
         let query = PageQuery {
             after: None,
             limit: COUNT,
-            images_only: true,
         };
         match library.page(&query) {
             Ok(page) => {
@@ -276,6 +275,9 @@ impl Recent {
                 &mut None
             };
             library_grid::paint_thumbnail(ui, inner, s, thumbs, last);
+            if let Some(duration) = s.duration {
+                library_grid::paint_video(ui.painter(), rect, duration);
+            }
             if is_open {
                 ui.painter().rect_stroke(
                     rect,

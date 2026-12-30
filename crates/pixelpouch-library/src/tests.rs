@@ -166,7 +166,6 @@ fn pages_run_newest_first_without_gaps_or_repeats() {
     let mut query = PageQuery {
         after: None,
         limit: 4,
-        images_only: false,
     };
     loop {
         let page = lib.page(&query).expect("page");
@@ -190,7 +189,6 @@ fn empty_library_has_one_empty_page() {
         .page(&PageQuery {
             after: None,
             limit: 50,
-            images_only: false,
         })
         .expect("page");
     assert!(page.items.is_empty());
@@ -296,7 +294,6 @@ fn page_from_50k_items_is_fast() {
     let mut deep = PageQuery {
         after: None,
         limit: 1000,
-        images_only: false,
     };
     for _ in 0..40 {
         deep.after = lib.page(&deep).expect("walk").next;
@@ -304,12 +301,10 @@ fn page_from_50k_items_is_fast() {
     let deep = PageQuery {
         after: deep.after,
         limit: 100,
-        images_only: false,
     };
     let first = PageQuery {
         after: None,
         limit: 100,
-        images_only: false,
     };
     for query in [first, deep] {
         let best = (0..5)

@@ -16,6 +16,9 @@ const DURATION: u64 = 0x4489;
 const TRACKS: u64 = 0x1654_AE6B;
 const TRACK: u64 = 0xAE;
 const VIDEO: u64 = 0xE0;
+const TRACK_TYPE: u64 = 0x83;
+/// The type of a track with sound.
+const SOUND: u64 = 2;
 const PIXEL_WIDTH: u64 = 0xB0;
 const PIXEL_HEIGHT: u64 = 0xBA;
 /// The video itself.
@@ -137,12 +140,14 @@ pub fn info<R: Read + Seek>(file: &mut R) -> io::Result<Info> {
         .iter()
         .find(|e| e.id == TRACKS)
         .ok_or_else(nothing)?;
+    let (mut shown, mut sound) = (None, false);
     for track in elements(file, tracks.start, tracks.end)? {
         if track.id != TRACK {
             continue;
         }
         let track = elements(file, track.start, track.end)?;
-        let Some(video) = track.iter().find(|e| e.id == VIDEO) else {
+        sound |= unsigned(file, &track, TRACK_TYPE)? == Some(SOUND);
+        let Some(video) = track.iter().find(|e| e.id == VIDEO && shown.is_none()) else {
             continue;
         };
         let video = elements(file, video.start, video.end)?;
@@ -153,14 +158,16 @@ pub fn info<R: Read + Seek>(file: &mut R) -> io::Result<Info> {
                 .filter(|p| *p > 0))
         };
         if let (Some(width), Some(height)) = (side(PIXEL_WIDTH)?, side(PIXEL_HEIGHT)?) {
-            return Ok(Info {
-                width,
-                height,
-                duration,
-            });
+            shown = Some((width, height));
         }
     }
-    Err(nothing())
+    let (width, height) = shown.ok_or_else(nothing)?;
+    Ok(Info {
+        width,
+        height,
+        duration,
+        sound,
+    })
 }
 
 /// The length from its floating point number, in steps of `scale`.
@@ -204,7 +211,7 @@ mod tests {
             element(PIXEL_WIDTH, &640_u16.to_be_bytes()),
             element(PIXEL_HEIGHT, &360_u16.to_be_bytes()),
         ];
-        let sound = element(TRACK, &element(0x83, &[2]));
+        let sound = element(TRACK, &element(TRACK_TYPE, &[2]));
         let video = element(TRACK, &element(VIDEO, &video.concat()));
         [
             element(SEGMENT_INFO, &about.concat()),
@@ -225,6 +232,7 @@ mod tests {
         let found = info(&mut file).expect("info");
         assert_eq!((found.width, found.height), (640, 360));
         assert_eq!(found.duration, Some(Duration::from_millis(1234)));
+        assert!(found.sound);
         let whole = file.into_inner();
         for length in 0..whole.len() {
             let mut part = Cursor::new(&whole[..length]);

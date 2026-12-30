@@ -1,5 +1,5 @@
 //! The editor: one screenshot with its annotations, a toolbar, and saving
-//! what was changed by itself. It also steps to the other screenshots in the
+//! what was changed by itself. Videos open here too, and are played. It also steps to the other screenshots in the
 //! library, and shows the details of this one at the right and the newest
 //! ones at the bottom.
 //!
@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
-use pixelpouch_core::settings::{AnnotationLooks, LibraryView};
+use pixelpouch_core::settings::{AnnotationLooks, LibraryView, PlaybackOptions};
 use pixelpouch_editor::document::BLOCKS;
 use pixelpouch_editor::editor::main_color;
 use pixelpouch_editor::render::flatten;
@@ -27,6 +27,7 @@ use crate::editor_canvas::Canvas;
 use crate::editor_details::{self, COPY_TEXT, DetailsPanel};
 use crate::editor_note::Note;
 use crate::editor_recent::Recent;
+use crate::editor_video::{self, Video};
 use crate::icons::{self, Icon, icon};
 use crate::image_loader::ImageLoader;
 use crate::library_actions::{self, Command};
@@ -168,6 +169,7 @@ struct Open {
 enum State {
     Loading,
     Open(Box<Open>),
+    Video(Box<Video>),
     Failed(String),
 }
 
@@ -182,6 +184,8 @@ pub struct EditorPage {
     /// Where the screenshot is in the grid's order, or was before it no
     /// longer matched the search and filters.
     index: usize,
+    /// Play it once it is open, if it is a video.
+    play: bool,
     details: DetailsPanel,
     note: Note,
     /// A text field or menu had the keyboard in the last frame. An Esc now
@@ -201,6 +205,18 @@ pub struct Around<'a> {
     pub recent: &'a mut Recent,
 }
 
+/// What is kept from one screenshot to the next, and changed here.
+#[derive(Debug)]
+pub struct Kept<'a> {
+    /// Which panels to show.
+    pub view: &'a mut LibraryView,
+    /// How new annotations look.
+    pub looks: &'a mut AnnotationLooks,
+    /// What draws them.
+    pub tool: &'a mut Tool,
+    pub playback: &'a mut PlaybackOptions,
+}
+
 /// Where the screenshot is among the others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Place {
@@ -214,25 +230,18 @@ struct Place {
 }
 
 impl Place {
-    /// `last` is where it was when it was last there. `image_from` finds the
-    /// first one from an index on, or before it if not `true`, that isn't a
-    /// video.
-    fn new(
-        index: Option<usize>,
-        last: usize,
-        count: usize,
-        mut image_from: impl FnMut(usize, bool) -> Option<usize>,
-    ) -> Self {
+    /// `last` is where it was when it was last there.
+    fn new(index: Option<usize>, last: usize, count: usize) -> Self {
         let at = index.unwrap_or(last).min(count);
         // What came after it is now in its place.
         let next = at + usize::from(index.is_some());
         Self {
             index,
             count,
-            previous: image_from(at, false),
-            next: image_from(next, true),
-            first: image_from(0, true),
-            last: image_from(count, false),
+            previous: at.checked_sub(1),
+            next: (next < count).then_some(next),
+            first: (count > 0).then_some(0),
+            last: count.checked_sub(1),
         }
     }
 
@@ -366,6 +375,7 @@ impl EditorPage {
             zoom: Zoom::Fit,
             toggle_zoom_at: None,
             index: 0,
+            play: false,
             details: DetailsPanel::default(),
             note: Note::default(),
             keys_elsewhere: false,
@@ -413,6 +423,32 @@ impl EditorPage {
         }
     }
 
+    /// Plays it if it is a video, once it is open.
+    pub fn play(&mut self) {
+        match &mut self.state {
+            State::Video(video) => video.play(),
+            _ => self.play = true,
+        }
+    }
+
+    /// Pauses it if it is a video.
+    pub fn pause(&mut self) {
+        self.play = false;
+        if let State::Video(video) = &mut self.state {
+            video.pause();
+        }
+    }
+
+    /// Closes the file of a video, so that it can be deleted or moved. It is
+    /// opened again when it is shown.
+    pub fn release_file(&mut self) {
+        if matches!(self.state, State::Video(_))
+            && let State::Video(video) = std::mem::replace(&mut self.state, State::Loading)
+        {
+            video.close();
+        }
+    }
+
     /// Whether there is anything on the screenshot, or it is cropped.
     pub fn is_annotated(&self) -> bool {
         matches!(&self.state, State::Open(open) if !open.editor.document().is_empty())
@@ -432,7 +468,13 @@ impl EditorPage {
             loader,
             ..
         } = around;
-        if matches!(self.state, State::Loading)
+        if matches!(self.state, State::Loading) && self.screenshot.is_video() {
+            let mut video = Video::open(ctx, library.file_path(&self.screenshot));
+            if std::mem::take(&mut self.play) {
+                video.play();
+            }
+            self.state = State::Video(Box::new(video));
+        } else if matches!(self.state, State::Loading)
             && let Some(image) = loader.take(self.screenshot.id)
         {
             // The annotations are never read ahead, as they may change.
@@ -466,7 +508,7 @@ impl EditorPage {
             .flatten()
             .filter_map(|i| grid.get(library, i).cloned())
             .collect();
-        let mut wanted: Vec<&Screenshot> = neighbours.iter().collect();
+        let mut wanted: Vec<&Screenshot> = neighbours.iter().filter(|s| !s.is_video()).collect();
         if matches!(self.state, State::Loading) {
             wanted.insert(0, &self.screenshot);
         }
@@ -478,9 +520,7 @@ impl EditorPage {
         let count = grid.len(library);
         let index = grid.index_of(self.screenshot.id);
         self.index = index.unwrap_or(self.index);
-        Place::new(index, self.index, count, |from, forward| {
-            grid.image_from(library, from, forward)
-        })
+        Place::new(index, self.index, count)
     }
 
     /// Saves changes if it is time to, or with `now` right away. Returns
@@ -569,8 +609,13 @@ impl EditorPage {
         self.note.reload();
         if same(&found) {
             self.screenshot = found;
-            if let State::Open(open) = &mut self.state {
-                open.failed = None;
+            match &mut self.state {
+                State::Open(open) => open.failed = None,
+                // It may have been renamed or moved.
+                State::Video(video) if video.path() != library.file_path(&self.screenshot) => {
+                    self.release_file();
+                }
+                _ => {}
             }
         } else {
             // The file was replaced by another image.
@@ -584,19 +629,21 @@ impl EditorPage {
     }
 
     /// Draws the page. `around` is `None` while the library isn't there.
-    /// `keys` is whether it may take keyboard input. `view` says which panels
-    /// to show, `looks` how new annotations look and `tool` what draws them,
-    /// which are changed here.
-    /// Returns what was asked of the app.
+    /// `keys` is whether it may take keyboard input. Returns what was asked of
+    /// the app.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         mut around: Option<Around<'_>>,
-        view: &mut LibraryView,
         keys: bool,
-        looks: &mut AnnotationLooks,
-        tool: &mut Tool,
+        kept: Kept<'_>,
     ) -> Option<Asked> {
+        let Kept {
+            view,
+            looks,
+            tool,
+            playback,
+        } = kept;
         let mut place = Place::default();
         if let Some(around) = &mut around {
             self.load(ui.ctx(), around, looks, *tool);
@@ -612,10 +659,14 @@ impl EditorPage {
             if let Some(around) = &mut around {
                 delete = recent_keyboard(ui, around.recent, self.keys_elsewhere);
             }
-            page_keyboard(ui, &mut actions);
+            page_keyboard(ui, self.screenshot.is_video(), &mut actions);
             // Left for the menu that it closes, if there is one.
             let escape = !self.keys_elsewhere
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if let State::Video(video) = &mut self.state {
+                video.press(&editor_video::Key::pressed(ui), playback);
+                video_keyboard(ui, &self.screenshot, &mut actions);
+            }
             if let State::Open(open) = &self.state {
                 let editor = &open.editor;
                 let movable = editor.has_selection() || editor.cropping().is_some();
@@ -670,7 +721,11 @@ impl EditorPage {
                 asked = command.map(Asked::Command).or(asked);
             }
         }
-        let on_image = self.image(ui, around, keys && is_typing, &actions, looks);
+        let on_image = if matches!(self.state, State::Video(_)) {
+            self.video(ui, around, &actions, playback)
+        } else {
+            self.image(ui, around, keys && is_typing, &actions, looks)
+        };
         if let State::Open(open) = &self.state {
             // Another screenshot isn't cropped just because this one was.
             *tool = match open.editor.tool {
@@ -703,6 +758,36 @@ impl EditorPage {
         command.map(Asked::Command)
     }
 
+    /// The video, filling the rest of `ui`, after doing `actions`.
+    fn video(
+        &mut self,
+        ui: &mut egui::Ui,
+        around: Option<Around<'_>>,
+        actions: &[Action],
+        playback: &mut PlaybackOptions,
+    ) -> Option<Asked> {
+        let State::Video(video) = &mut self.state else {
+            return None;
+        };
+        let (mut asked, mut zoom_by) = (None, None);
+        for action in actions {
+            match action {
+                Action::Ask(what) => asked = Some(what.clone()),
+                Action::ZoomBy(by) => zoom_by = Some(*by),
+                Action::Zoom(to) => self.zoom = *to,
+                _ => {}
+            }
+        }
+        let s = &self.screenshot;
+        let elsewhere = video.show(ui, &mut self.zoom, zoom_by, playback, |ui, zoom| {
+            preview(ui, s, around.map(|a| a.thumbs), zoom);
+        });
+        if elsewhere {
+            asked = Some(Asked::Command(Command::PlayElsewhere(s.clone())));
+        }
+        asked
+    }
+
     /// The image, filling the rest of `ui`, after doing `actions` to what is
     /// on it. `takes_typing` is whether what is typed goes there.
     #[allow(clippy::too_many_lines)] // one short part for each action
@@ -731,6 +816,8 @@ impl EditorPage {
                 preview(ui, screenshot, around.map(|a| a.thumbs), zoom);
                 return asked;
             }
+            // Drawn by `video`.
+            State::Video(_) => return asked,
             State::Failed(error) => {
                 ui.add_space(8.0);
                 ui.colored_label(
@@ -846,8 +933,11 @@ impl EditorPage {
                 ui.label(&position);
                 ("Next", "Right")
             };
-            let hint =
-                format!("{name} screenshot ({key}, or {arrow} arrow when nothing is selected)");
+            let hint = if self.screenshot.is_video() {
+                format!("{name} screenshot or video ({key})")
+            } else {
+                format!("{name} screenshot ({key}, or {arrow} arrow when nothing is selected)")
+            };
             let there_is = place.target(to).is_some();
             let face = Face::Icon(image, name);
             button(ui, there_is, false, face, &hint, Action::Go(to));
@@ -859,7 +949,11 @@ impl EditorPage {
             star.surrender_focus();
             actions.push(Action::Favourite);
         }
-        let hint = "Show details, category, tags, note and the text in it (I)";
+        let hint = if self.screenshot.is_video() {
+            "Show details, category, tags and note (I)"
+        } else {
+            "Show details, category, tags, note and the text in it (I)"
+        };
         let mut button = tool_button(actions);
         let details = view.show_details;
         let face = Face::Both(Icon::PanelRight, "Details");
@@ -879,8 +973,17 @@ impl EditorPage {
     ) {
         ui.horizontal_wrapped(|ui| {
             self.library_bar(ui, place, view, actions);
-            let State::Open(open) = &self.state else {
-                return;
+            let open = match &self.state {
+                State::Open(open) => open,
+                State::Video(_) => {
+                    ui.separator();
+                    zoom_bar(ui, self.zoom, actions);
+                    ui.separator();
+                    share_bar(ui, true, actions);
+                    video_bar(ui, &self.screenshot, actions);
+                    return;
+                }
+                _ => return,
             };
             let mut button = tool_button(actions);
             ui.separator();
@@ -893,40 +996,10 @@ impl EditorPage {
             ui.separator();
             drop(button);
             change_bar(ui, &open.editor, actions);
-            let mut button = tool_button(actions);
             ui.separator();
-            let fit = self.zoom == Zoom::Fit;
-            for (chosen, face, hint, action) in [
-                (
-                    false,
-                    Face::Icon(Icon::ZoomOut, "Zoom out"),
-                    "Zoom out (-)",
-                    Action::ZoomBy(1.0 / ZOOM_STEP),
-                ),
-                (
-                    false,
-                    Face::Icon(Icon::ZoomIn, "Zoom in"),
-                    "Zoom in (+)",
-                    Action::ZoomBy(ZOOM_STEP),
-                ),
-                (
-                    fit,
-                    Face::Text("Fit"),
-                    "Fit to the window (0)",
-                    Action::Zoom(Zoom::Fit),
-                ),
-                (
-                    false,
-                    Face::Text("1:1"),
-                    "Actual size (1)",
-                    Action::Zoom(Zoom::ACTUAL),
-                ),
-            ] {
-                button(ui, true, chosen, face, hint, action);
-            }
+            zoom_bar(ui, self.zoom, actions);
             ui.separator();
-            drop(button);
-            share_bar(ui, actions);
+            share_bar(ui, false, actions);
         });
         if let State::Open(open) = &self.state {
             ui.add_space(2.0);
@@ -942,6 +1015,62 @@ impl EditorPage {
             });
         }
         ui.add_space(4.0);
+    }
+}
+
+/// The buttons to zoom.
+fn zoom_bar(ui: &mut egui::Ui, zoom: Zoom, actions: &mut Vec<Action>) {
+    let mut button = tool_button(actions);
+    let fit = zoom == Zoom::Fit;
+    for (chosen, face, hint, action) in [
+        (
+            false,
+            Face::Icon(Icon::ZoomOut, "Zoom out"),
+            "Zoom out (-)",
+            Action::ZoomBy(1.0 / ZOOM_STEP),
+        ),
+        (
+            false,
+            Face::Icon(Icon::ZoomIn, "Zoom in"),
+            "Zoom in (+)",
+            Action::ZoomBy(ZOOM_STEP),
+        ),
+        (
+            fit,
+            Face::Text("Fit"),
+            "Fit to the window (0)",
+            Action::Zoom(Zoom::Fit),
+        ),
+        (
+            false,
+            Face::Text("1:1"),
+            "Actual size (1)",
+            Action::Zoom(Zoom::ACTUAL),
+        ),
+    ] {
+        button(ui, true, chosen, face, hint, action);
+    }
+}
+
+/// What else can be done with a video.
+fn video_bar(ui: &mut egui::Ui, video: &Screenshot, actions: &mut Vec<Action>) {
+    let mut button = tool_button(actions);
+    for (image, text, hint, command) in [
+        (
+            Icon::Film,
+            "Save as GIF…",
+            "Save it or a part of it as a GIF, for places that don't take videos",
+            Command::SaveGif(video.clone()),
+        ),
+        (
+            Icon::ExternalLink,
+            library_actions::PLAY_ELSEWHERE,
+            "Open it in the player that the system has for videos",
+            Command::PlayElsewhere(video.clone()),
+        ),
+    ] {
+        let action = Action::Ask(Asked::Command(command));
+        button(ui, true, false, Face::Both(image, text), hint, action);
     }
 }
 
@@ -1097,11 +1226,15 @@ fn preview(
     );
 }
 
-/// The ways to get the screenshot out.
-fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-    let copy = ui.button((icon(Share::Copy.icon()), "Copy")).on_hover_text(
-        "Copy the screenshot with everything on it (Ctrl+C, when nothing or all is selected)",
-    );
+/// The ways to get the screenshot or video out.
+fn share_bar(ui: &mut egui::Ui, is_video: bool, actions: &mut Vec<Action>) {
+    let copy = ui
+        .button((icon(Share::Copy.icon()), "Copy"))
+        .on_hover_text(if is_video {
+            "Copy the video, to paste into a folder or an app that takes files (Ctrl+C)"
+        } else {
+            "Copy the screenshot with everything on it (Ctrl+C, when nothing or all is selected)"
+        });
     if copy.clicked() {
         // Or the keys would go to the button from now on.
         copy.surrender_focus();
@@ -1113,7 +1246,11 @@ fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             (
                 "Save as…",
                 save_shortcut.as_str(),
-                "Save a copy as PNG, JPEG or WebP",
+                if is_video {
+                    "Save a copy"
+                } else {
+                    "Save a copy as PNG, JPEG or WebP"
+                },
                 Share::SaveAs,
             ),
             (
@@ -1124,6 +1261,10 @@ fn share_bar(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
             ),
             ("Copy path", "", "Copy where that file is", Share::CopyPath),
         ] {
+            // Copying a video does that already.
+            if is_video && share == Share::CopyFile {
+                continue;
+            }
             let entry = egui::Button::new((icon(share.icon()), label)).shortcut_text(shortcut);
             if ui.add(entry).on_hover_text(hint).clicked() {
                 actions.push(Action::Ask(Asked::Share(share)));
@@ -1528,14 +1669,17 @@ fn recent_keyboard(ui: &egui::Ui, recent: &mut Recent, elsewhere: bool) -> Optio
 }
 
 /// The keys for the screenshot as a whole: Page Up and Down, Home and End go
-/// to others; F stars it, I shows its details, Ctrl+Shift+C copies its text.
-fn page_keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
+/// to others; F stars it, I shows its details, Ctrl+Shift+C copies its text,
+/// which isn't read in videos.
+fn page_keyboard(ui: &egui::Ui, is_video: bool, actions: &mut Vec<Action>) {
     use egui::Key;
     ui.input_mut(|i| {
         if i.consume_shortcut(&COPY_TEXT) {
             // It may count as copying the image as well.
             i.events.retain(|e| !matches!(e, egui::Event::Copy));
-            actions.push(Action::CopyText);
+            if !is_video {
+                actions.push(Action::CopyText);
+            }
         }
         for (key, action) in [
             (Key::PageUp, Action::Go(Go::Previous)),
@@ -1544,6 +1688,47 @@ fn page_keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
             (Key::End, Action::Go(Go::Last)),
             (Key::F, Action::Favourite),
             (Key::I, Action::ToggleDetails),
+        ] {
+            if i.consume_key(egui::Modifiers::NONE, key) {
+                actions.push(action);
+            }
+        }
+    });
+}
+
+/// The keys for a video that don't play it: to copy, save or delete it, to
+/// undo that, and to zoom.
+fn video_keyboard(ui: &egui::Ui, video: &Screenshot, actions: &mut Vec<Action>) {
+    use egui::{Key, Modifiers};
+    if library_actions::copy_requested(ui) {
+        actions.push(Action::Ask(Asked::Share(Share::Copy)));
+    }
+    let undo = Asked::Command(Command::UndoDelete);
+    let delete = Asked::Command(Command::Delete(vec![video.clone()]));
+    ui.input_mut(|i| {
+        for (shortcut, asked) in [(SAVE_AS, Asked::Share(Share::SaveAs)), (UNDO, undo)] {
+            if i.consume_shortcut(&shortcut) {
+                actions.push(Action::Ask(asked));
+            }
+        }
+        for key in [Key::Delete, Key::Backspace] {
+            if i.consume_key(Modifiers::NONE, key) {
+                actions.push(Action::Ask(delete.clone()));
+            }
+        }
+    });
+    zoom_keyboard(ui, actions);
+}
+
+fn zoom_keyboard(ui: &egui::Ui, actions: &mut Vec<Action>) {
+    use egui::Key;
+    ui.input_mut(|i| {
+        for (key, action) in [
+            (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
+            (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
+            (Key::Minus, Action::ZoomBy(1.0 / ZOOM_STEP)),
+            (Key::Num0, Action::Zoom(Zoom::Fit)),
+            (Key::Num1, Action::Zoom(Zoom::ACTUAL)),
         ] {
             if i.consume_key(egui::Modifiers::NONE, key) {
                 actions.push(action);
@@ -1621,17 +1806,13 @@ fn keyboard(ui: &egui::Ui, movable: bool, actions: &mut Vec<Action>) {
             (Key::Delete, Action::Delete),
             (Key::Backspace, Action::Delete),
             (Key::Enter, Action::Confirm),
-            (Key::Plus, Action::ZoomBy(ZOOM_STEP)),
-            (Key::Equals, Action::ZoomBy(ZOOM_STEP)),
-            (Key::Minus, Action::ZoomBy(1.0 / ZOOM_STEP)),
-            (Key::Num0, Action::Zoom(Zoom::Fit)),
-            (Key::Num1, Action::Zoom(Zoom::ACTUAL)),
         ] {
             if i.consume_key(Modifiers::NONE, key) {
                 actions.push(action);
             }
         }
     });
+    zoom_keyboard(ui, actions);
 }
 
 /// The image with its annotations and what is selected, filling `ui`.
@@ -1969,25 +2150,14 @@ fn selection(painter: &egui::Painter, editor: &Editor, view: &View, per_point: f
 mod tests {
     use super::*;
 
-    /// Among images only.
-    fn place(index: Option<usize>, last: usize, count: usize) -> Place {
-        Place::new(index, last, count, |from, forward| {
-            if forward {
-                (from < count).then_some(from)
-            } else {
-                from.min(count).checked_sub(1)
-            }
-        })
-    }
-
     #[test]
     fn steps_through_the_library() {
-        let first = place(Some(0), 0, 3);
+        let first = Place::new(Some(0), 0, 3);
         assert_eq!(first.target(Go::Previous), None);
         assert_eq!(first.target(Go::First), None);
         assert_eq!(first.target(Go::Next), Some(1));
         assert_eq!(first.target(Go::Last), Some(2));
-        let last = place(Some(2), 2, 3);
+        let last = Place::new(Some(2), 2, 3);
         assert_eq!(last.target(Go::Previous), Some(1));
         assert_eq!(last.target(Go::Next), None);
         assert_eq!(last.target(Go::Last), None);
@@ -2036,14 +2206,14 @@ mod tests {
     #[test]
     fn steps_on_from_one_that_no_longer_matches() {
         // It was the second; what was the third is that now.
-        let gone = place(None, 1, 3);
+        let gone = Place::new(None, 1, 3);
         assert_eq!(gone.target(Go::Previous), Some(0));
         assert_eq!(gone.target(Go::Next), Some(1));
         // It was the last.
-        let gone = place(None, 3, 3);
+        let gone = Place::new(None, 3, 3);
         assert_eq!(gone.target(Go::Previous), Some(2));
         assert_eq!(gone.target(Go::Next), None);
-        let empty = place(None, 5, 0);
+        let empty = Place::new(None, 5, 0);
         for to in [Go::Previous, Go::Next, Go::First, Go::Last] {
             assert_eq!(empty.target(to), None);
         }

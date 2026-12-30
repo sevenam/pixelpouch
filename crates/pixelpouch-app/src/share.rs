@@ -75,6 +75,15 @@ impl Item {
         }
     }
 
+    /// What is at `file`, as it is.
+    pub fn unedited(file: PathBuf) -> Self {
+        Self {
+            file,
+            edited_at: None,
+            image: None,
+        }
+    }
+
     /// The screenshot at `file` as it is in the editor, which may not be
     /// saved yet: it looks like `image`, and may be `annotated` or cropped.
     pub fn edited(file: PathBuf, annotated: bool, image: RgbaImage) -> Self {

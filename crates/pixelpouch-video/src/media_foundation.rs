@@ -1,4 +1,5 @@
-//! All pictures of a video, one after the other, through Media Foundation.
+//! All pictures of a video, one after the other, and its sound, through Media
+//! Foundation.
 //!
 //! The "N" editions of Windows come without it. Its functions are looked up
 //! when they are needed, as the app wouldn't even start there otherwise.
@@ -11,11 +12,13 @@ use image::{RgbaImage, imageops};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_ROTATION, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFMediaType_Video, MFSTARTUP_LITE, MFVideoArea, MFVideoFormat_RGB32,
+    MFAudioFormat_Float, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_LITE, MFVideoArea,
+    MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -25,18 +28,15 @@ use windows::Win32::System::LibraryLoader::{
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, Result, s, w};
 
 use crate::pictures::{Cut, Sampler, Take};
+use crate::sound::{Frame, Hear, Placer, SAMPLE_RATE};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0.cast_unsigned();
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0.cast_unsigned();
 const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0.cast_unsigned();
 
 /// See [`crate::pictures::pictures`].
 pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> std::result::Result<(), String> {
-    let platform = Platform::start().map_err(|e| {
-        format!(
-            "Windows has no Media Foundation, which reads the video. On an \"N\" edition of \
-             Windows, install the Media Feature Pack from its optional features ({e})"
-        )
-    })?;
+    let platform = platform()?;
     let mut reader = Reader::open(&platform, path, cut.start).map_err(|e| e.to_string())?;
     let mut sampler = Sampler::new(cut, &Picture::read, take);
     while let Some((at, picture)) = reader.next().map_err(|e| e.to_string())? {
@@ -45,6 +45,109 @@ pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> std::result::Result<(
         }
     }
     sampler.finish()
+}
+
+/// See [`crate::sound::sound`].
+pub fn sound(path: &Path, start: Duration, take: Hear<'_>) -> std::result::Result<(), String> {
+    let platform = platform()?;
+    let mut read = || -> Result<()> {
+        let source = open_sound(&platform, path, start)?;
+        let mut placer = Placer::new(start, take);
+        loop {
+            let (flags, ticks, sample) = read_sample(&source, AUDIO)?;
+            if let Some(sample) = sample
+                && !placer.offer(ticks * 100, frames(&sample)?)
+            {
+                return Ok(());
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0.cast_unsigned() != 0 {
+                return Ok(());
+            }
+        }
+    };
+    read().map_err(|e| e.to_string())
+}
+
+fn platform() -> std::result::Result<Platform, String> {
+    Platform::start().map_err(|e| {
+        format!(
+            "Windows has no Media Foundation, which reads the video. On an \"N\" edition of \
+             Windows, install the Media Feature Pack from its optional features ({e})"
+        )
+    })
+}
+
+/// Opens the sound of a video, from this time on or a bit before.
+fn open_sound(platform: &Platform, path: &Path, start: Duration) -> Result<IMFSourceReader> {
+    let make = &platform.functions;
+    let url = HSTRING::from(path);
+    // SAFETY: each function stores what it is asked to make. The other calls
+    // get interfaces and values that live until they return.
+    unsafe {
+        let reader: IMFSourceReader =
+            made(|p| (make.source_reader)(PCWSTR(url.as_ptr()), std::ptr::null_mut(), p))?;
+        reader.SetStreamSelection(ALL, false)?;
+        reader.SetStreamSelection(AUDIO, true)?;
+        // It converts to this if the sound is something else.
+        let wanted: IMFMediaType = made(|p| (make.media_type)(p))?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+        wanted.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE)?;
+        wanted.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        reader.SetCurrentMediaType(AUDIO, None, &wanted)?;
+        go_to(&reader, start)?;
+        Ok(reader)
+    }
+}
+
+/// Goes to this time, or a bit before, where others aren't needed.
+fn go_to(reader: &IMFSourceReader, start: Duration) -> Result<()> {
+    if start.is_zero() {
+        return Ok(());
+    }
+    let ticks = i64::try_from(start.as_nanos() / 100).unwrap_or(i64::MAX);
+    // SAFETY: both values live until it returns.
+    unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(ticks)) }
+}
+
+/// What comes next in a stream: flags, a time in steps of 100 ns, and the
+/// sample if there is one.
+fn read_sample(reader: &IMFSourceReader, stream: u32) -> Result<(u32, i64, Option<IMFSample>)> {
+    let (mut flags, mut ticks, mut sample) = (0, 0, None);
+    // SAFETY: the pointers are valid.
+    unsafe {
+        reader.ReadSample(
+            stream,
+            0,
+            None,
+            Some(&raw mut flags),
+            Some(&raw mut ticks),
+            Some(&raw mut sample),
+        )?;
+    }
+    Ok((flags, ticks, sample))
+}
+
+/// The sound in a sample, which has two channels of floating point numbers.
+fn frames(sample: &IMFSample) -> Result<Vec<Frame>> {
+    // SAFETY: the buffer is locked while it is read, and says itself how much
+    // there is.
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let (mut start, mut length) = (std::ptr::null_mut(), 0);
+        buffer.Lock(&raw mut start, None, Some(&raw mut length))?;
+        let frames = std::slice::from_raw_parts(start, length as usize)
+            .chunks_exact(size_of::<Frame>())
+            .map(|b| {
+                [
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                ]
+            })
+            .collect();
+        buffer.Unlock()?;
+        Ok(frames)
+    }
 }
 
 /// The functions of Media Foundation that this uses.
@@ -178,11 +281,7 @@ impl<'a> Reader<'a> {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(VIDEO, None, &wanted)?;
-            if !start.is_zero() {
-                // Goes to a picture before it that doesn't need others.
-                let ticks = i64::try_from(start.as_nanos() / 100).unwrap_or(i64::MAX);
-                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(ticks))?;
-            }
+            go_to(&reader, start)?;
             Ok(Self {
                 layout: layout(&reader, turn)?,
                 source: reader,
@@ -195,18 +294,7 @@ impl<'a> Reader<'a> {
     /// The next picture and when it is shown; `None` at the end.
     fn next(&mut self) -> Result<Option<(Duration, Picture)>> {
         loop {
-            let (mut flags, mut ticks, mut sample) = (0, 0, None);
-            // SAFETY: the pointers are valid.
-            unsafe {
-                self.source.ReadSample(
-                    VIDEO,
-                    0,
-                    None,
-                    Some(&raw mut flags),
-                    Some(&raw mut ticks),
-                    Some(&raw mut sample),
-                )?;
-            }
+            let (flags, ticks, sample) = read_sample(&self.source, VIDEO)?;
             let has = |flag: i32| flags & flag.cast_unsigned() != 0;
             if has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) {
                 self.layout = layout(&self.source, self.turn)?;

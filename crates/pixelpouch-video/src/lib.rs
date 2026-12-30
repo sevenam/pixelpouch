@@ -1,6 +1,7 @@
 //! What the library needs to know about a video: how large and how long it
 //! is ([`info`]), and what it looks like ([`frame`]). Also turns videos into
-//! GIFs ([`save_gif`]).
+//! GIFs ([`save_gif`]), and hands over their pictures ([`pictures`]) and sound
+//! ([`sound`]) one after the other, to play them.
 //!
 //! The first is read from the file itself, for MP4 and `WebM`. Decoding is left
 //! to the system: Windows and macOS can do it, and on Linux it takes the
@@ -24,11 +25,13 @@ mod macos;
 #[allow(unsafe_code)]
 mod media_foundation;
 mod pictures;
+mod sound;
 #[cfg(windows)]
 mod windows_media;
 
 pub use gif::{Progress, save_gif};
-pub use pictures::Cut;
+pub use pictures::{Cut, Take, pictures};
+pub use sound::{SAMPLE_RATE, sound};
 
 /// The extensions of the videos this can read.
 pub const EXTENSIONS: [&str; 2] = ["mp4", "webm"];
@@ -41,6 +44,8 @@ pub struct Info {
     pub height: u32,
     /// `None` if the file doesn't say.
     pub duration: Option<Duration>,
+    /// Whether there is any sound in it.
+    pub sound: bool,
 }
 
 /// Whether a file with this name is a video this can read.

@@ -10,6 +10,7 @@ mod editor_details;
 mod editor_note;
 mod editor_page;
 mod editor_recent;
+mod editor_video;
 mod events;
 #[cfg(target_os = "linux")]
 mod frames;
