@@ -2,6 +2,7 @@
 
 pub mod instance;
 pub mod ocr;
+pub mod recorder;
 pub mod selection;
 pub mod settings;
 

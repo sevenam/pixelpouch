@@ -40,12 +40,18 @@ pub fn saved_line(id: i64) -> String {
 
 /// Per-user socket name.
 pub fn socket_name() -> io::Result<Name<'static>> {
+    name_for(None)
+}
+
+/// The socket for `purpose`, or else the running instance's.
+pub(crate) fn name_for(purpose: Option<&str>) -> io::Result<Name<'static>> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::GenericNamespaced;
         // Named pipes are machine-wide; the user name keeps sessions apart.
         let user = std::env::var("USERNAME").unwrap_or_default();
-        format!("{}-{user}", crate::APP_NAME).to_ns_name::<GenericNamespaced>()
+        let purpose = purpose.map(|p| format!("-{p}")).unwrap_or_default();
+        format!("{}-{user}{purpose}", crate::APP_NAME).to_ns_name::<GenericNamespaced>()
     }
     #[cfg(not(windows))]
     {
@@ -56,7 +62,7 @@ pub fn socket_name() -> io::Result<Name<'static>> {
         // logout; elsewhere the cache dir is the closest per-user place.
         let dir = dirs.runtime_dir().unwrap_or_else(|| dirs.cache_dir());
         std::fs::create_dir_all(dir)?;
-        dir.join("instance.sock")
+        dir.join(format!("{}.sock", purpose.unwrap_or("instance")))
             .to_fs_name::<GenericFilePath>()
             .map(Name::into_owned)
     }

@@ -26,6 +26,8 @@ pixelpouch-editor = { path = "crates/pixelpouch-editor" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+# Stopping a recording with Ctrl+C.
+ctrlc = { version = "3", features = ["termination"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "1"

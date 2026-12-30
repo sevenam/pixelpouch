@@ -50,7 +50,7 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
-| `pixelpouch-cli` | Screenshots from the terminal (`pixelpouch-cli`) |
+| `pixelpouch-cli` | Screenshots and recording from the terminal (`pixelpouch-cli`) |
 
 ## Building
 
@@ -98,6 +98,7 @@ You select a region or a window as for a screenshot. While it records, a small w
 - On Linux it takes GStreamer with its base, good and ugly plugins, which the `.deb` recommends (`sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly`). Sound comes from PipeWire, and is AAC with `gstreamer1.0-libav` or the bad plugins, or else MP3 in the MP4 files.
 - X11 can't leave the window with the time out of the video, so it goes to a corner outside of what is recorded. If there is none, as with the full screen of a single monitor, it isn't shown and you stop with the tray menu or the hotkey. Without a tray it stays, and is in the video.
 - On Wayland it works a little differently, see [below](#wayland).
+- `pixelpouch-cli` can [record from the terminal](#recording-from-the-terminal).
 
 ### Screenshots from the terminal
 
@@ -139,6 +140,37 @@ bindsym Print exec pixelpouch-cli region --clipboard
 - Selecting by hand happens in PixelPouch, which is started in the tray if it isn't running, and stays there. `Ctrl+C` in the terminal stops it. The screenshot goes only where the command says: without `--clipboard` it isn't copied, and it doesn't open in the editor, whatever the settings say.
 - On macOS it is the terminal that needs the permission to record the screen, except for selecting by hand, where it is PixelPouch.
 - On Wayland your desktop may ask you first, and a single monitor or a rectangle only works with one monitor connected. There, a window can only be captured with `--select`.
+
+### Recording from the terminal
+
+`pixelpouch-cli record` records a video of the full screen, a region or a window, which you choose as for a screenshot. It records until you press `Ctrl+C`, then saves the video to the library and prints its path.
+
+```sh
+pixelpouch-cli record full                           # every monitor, until Ctrl+C
+pixelpouch-cli record full --monitor 2 --duration 10 # one, for 10 seconds
+pixelpouch-cli record region                         # select an area by hand
+pixelpouch-cli record region --rect 100,50,800,600   # x, y, width and height
+pixelpouch-cli record window --window "Release notes" # one with this in its title
+pixelpouch-cli record window --select                # click one
+pixelpouch-cli record full --output demo.mp4         # to a file instead of the library
+pixelpouch-cli record full --sound --microphone      # with what the computer plays, and your voice
+pixelpouch-cli record stop                           # stop it from another terminal or a script
+```
+
+`record stop` waits until the video is saved, so that a script can go on with it. It also makes a single shortcut that starts and stops recording, such as for Sway and i3:
+
+```
+bindsym Shift+Print exec pixelpouch-cli record stop || pixelpouch-cli record full
+```
+
+- The mouse cursor, the computer's sound and the microphone are in the video if they are on in PixelPouch's settings. `--cursor`, `--sound` and `--microphone` turn them on for one video, and `--no-cursor`, `--no-sound` and `--no-microphone` off. `--delay` and `--json` work as for screenshots.
+- Only one recording from the terminal runs at a time. `record stop` doesn't stop one that you started in PixelPouch.
+- There is no window with the time. If you select by hand, PixelPouch's own window stays away until the recording ends.
+- [What applies to recording in PixelPouch](#recording-the-screen) applies here too: videos are MP4 files, and a window is recorded where it is at the start, with whatever is in front of it.
+- If the recording ends early, such as when the disk is full, what there is is saved and its path printed, and the exit code is 1.
+- On Windows, stop the recording before you close the terminal's window, or there is no video.
+- On macOS the terminal needs the permissions to record the screen and to use the microphone. For selecting by hand PixelPouch needs the first one as well.
+- On Wayland your desktop asks what to record, so `--monitor` and `--window` aren't there: use `record full` or `record window --select`. A region needs a single monitor and XWayland.
 
 ### Searching the library
 

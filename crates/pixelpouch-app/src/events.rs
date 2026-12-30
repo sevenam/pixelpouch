@@ -106,7 +106,8 @@ pub enum Event {
     Request(Request),
     /// Have the user select something for another program.
     Select(selection::Request, Caller),
-    /// The program with this [`Caller::id`] no longer waits.
+    /// The program with this [`Caller::id`] no longer waits, or is done
+    /// recording what was selected.
     CallerGone(u64),
     /// A global hotkey with this id was pressed.
     Hotkey(u32),

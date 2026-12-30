@@ -157,6 +157,10 @@ fn wait_for_selection(
             if let Err(e) = selection::write_answer(&mut stream, &answers) {
                 tracing::info!(error = %e, "the program that waited for a selection is gone");
                 sender.send(Event::CallerGone(id));
+            } else if request.to_record {
+                // It says nothing more, but hangs up when it is done.
+                let _ = stream.read(&mut [0]);
+                sender.send(Event::CallerGone(id));
             }
         })
         .map(drop)

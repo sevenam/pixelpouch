@@ -6,6 +6,10 @@
 //! the end the [`Answer`] as a line of JSON, followed by the pixels if there
 //! are any. The `wait` lines are how it finds out that the program is gone.
 //!
+//! If the selection is to be recorded, the answer comes once PixelPouch's
+//! windows are gone from the screen. They stay away until the program hangs up,
+//! see [`Recorded`].
+//!
 //! Both sides may be of different versions: JSON fields may be added, but
 //! not removed or changed.
 
@@ -40,6 +44,8 @@ pub struct Request {
     /// Whether the mouse cursor is to be in the picture; `None` leaves it to
     /// the settings.
     pub cursor: Option<bool>,
+    /// The program is going to record it.
+    pub to_record: bool,
 }
 
 impl Request {
@@ -55,7 +61,8 @@ impl Request {
             Some(false) => " no-cursor",
             None => "",
         };
-        format!("select {what}{cursor}")
+        let record = if self.to_record { " record" } else { "" };
+        format!("select {what}{cursor}{record}")
     }
 
     /// Parses [`Request::to_wire`]'s output.
@@ -70,13 +77,24 @@ impl Request {
             "window" => Select::Window,
             _ => return None,
         };
-        let cursor = match words.next() {
-            None => None,
+        let mut next = words.next();
+        let cursor = match next {
             Some("cursor") => Some(true),
             Some("no-cursor") => Some(false),
-            Some(_) => return None,
+            _ => None,
         };
-        words.next().is_none().then_some(Self { what, cursor })
+        if cursor.is_some() {
+            next = words.next();
+        }
+        let to_record = next == Some("record");
+        if to_record {
+            next = words.next();
+        }
+        next.is_none().then_some(Self {
+            what,
+            cursor,
+            to_record,
+        })
     }
 }
 
@@ -99,6 +117,10 @@ pub struct Selected {
     pub height: u32,
     /// The part of the desktop it shows: x, y, width and height.
     pub bounds: (i32, i32, u32, u32),
+    /// The size of the desktop that `bounds` is a part of, where that differs
+    /// from what the system says: on Wayland.
+    #[serde(default)]
+    pub of: Option<(u32, u32)>,
     /// The app and title, if a window was selected.
     pub window: Option<(String, String)>,
     /// When the screen was as it shows.
@@ -119,9 +141,16 @@ pub enum SelectError {
     Quit,
 }
 
+/// Keeps PixelPouch's windows away from a selection that is being recorded,
+/// until this is dropped.
+#[derive(Debug)]
+pub struct Recorded {
+    _stream: LocalSocketStream,
+}
+
 /// Asks the running PixelPouch to have the user select something, and waits
 /// until that is done.
-pub fn select(name: &Name<'_>, request: Request) -> Result<Answer, SelectError> {
+pub fn select(name: &Name<'_>, request: Request) -> Result<(Answer, Recorded), SelectError> {
     let mut stream = LocalSocketStream::connect(name.borrow()).map_err(SelectError::NotRunning)?;
     writeln!(stream, "{}", request.to_wire())
         .and_then(|()| stream.flush())
@@ -132,10 +161,14 @@ pub fn select(name: &Name<'_>, request: Request) -> Result<Answer, SelectError> 
     if reader.read_line(&mut ack).is_err() || ack.trim() != "ok" {
         return Err(SelectError::Unknown);
     }
-    read_answer(&mut reader).map_err(|e| {
+    let answer = read_answer(&mut reader).map_err(|e| {
         tracing::debug!(error = %e, "no answer");
         SelectError::Quit
-    })
+    })?;
+    let recorded = Recorded {
+        _stream: reader.into_inner(),
+    };
+    Ok((answer, recorded))
 }
 
 fn read_answer(reader: &mut impl BufRead) -> io::Result<Answer> {
@@ -193,11 +226,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let sender = std::thread::spawn(move || {
             std::thread::sleep(delay);
-            tx.send(answer)
+            tx.send(answer).is_ok()
         });
         let mut wire = Vec::new();
         write_answer(&mut wire, &rx)?;
-        sender.join().expect("thread").expect("send");
+        assert!(sender.join().expect("thread"));
         let mut reader = wire.strip_prefix(b"ok\n").expect("ok");
         read_answer(&mut reader)
     }
@@ -206,13 +239,20 @@ mod tests {
     fn requests_round_trip() {
         for what in [Select::Region, Select::Window] {
             for cursor in [None, Some(true), Some(false)] {
-                let request = Request { what, cursor };
-                assert_eq!(Request::from_wire(&request.to_wire()), Some(request));
+                for to_record in [false, true] {
+                    let request = Request {
+                        what,
+                        cursor,
+                        to_record,
+                    };
+                    assert_eq!(Request::from_wire(&request.to_wire()), Some(request));
+                }
             }
         }
         let region = Request {
             what: Select::Region,
             cursor: None,
+            to_record: false,
         };
         assert_eq!(Request::from_wire("select region\r\n"), Some(region));
         for line in [
@@ -221,6 +261,8 @@ mod tests {
             "capture region",
             "select region now",
             "select region cursor now",
+            "select region record cursor",
+            "select region record record",
         ] {
             assert_eq!(Request::from_wire(line), None, "{line:?}");
         }
@@ -232,6 +274,7 @@ mod tests {
             width: 2,
             height: 1,
             bounds: (-5, 0, 2, 1),
+            of: Some((30, 20)),
             window: Some(("App".to_owned(), "A\n\"title\"".to_owned())),
             captured_at: SystemTime::UNIX_EPOCH + Duration::from_millis(1_234_567),
             // Line ends in the pixels don't matter.

@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 
 use pixelpouch_capture::{Capture, CapturedWindow, Rect, RgbaImage};
 use pixelpouch_core::instance;
-use pixelpouch_core::selection::{self, Answer, Request, START_FLAG};
+use pixelpouch_core::selection::{self, Answer, Recorded, Request, START_FLAG};
 
 use crate::programs;
 
@@ -33,10 +33,22 @@ pub fn start_app() -> anyhow::Result<()> {
     bail!("PixelPouch isn't running and did not start")
 }
 
-/// Has the user select something, and gives that and when the screen was as
-/// it shows; `None` if they cancel.
-pub fn select(request: Request) -> anyhow::Result<Option<(Capture, SystemTime)>> {
-    let selected = match selection::select(&instance::socket_name()?, request)? {
+/// What the user selected.
+#[derive(Debug)]
+pub struct Selection {
+    pub capture: Capture,
+    /// When the screen was as it shows.
+    pub captured_at: SystemTime,
+    /// See [`selection::Selected::of`].
+    pub of: Option<(u32, u32)>,
+    /// Keeps PixelPouch's windows away, if the request was to record it.
+    pub recorded: Recorded,
+}
+
+/// Has the user select something; `None` if they cancel.
+pub fn select(request: Request) -> anyhow::Result<Option<Selection>> {
+    let (answer, recorded) = selection::select(&instance::socket_name()?, request)?;
+    let selected = match answer {
         Answer::Captured(selected) => selected,
         Answer::Cancelled => return Ok(None),
         Answer::Failed(e) => bail!(e),
@@ -51,7 +63,12 @@ pub fn select(request: Request) -> anyhow::Result<Option<(Capture, SystemTime)>>
             .window
             .map(|(app_name, title)| CapturedWindow { title, app_name }),
     };
-    Ok(Some((capture, selected.captured_at)))
+    Ok(Some(Selection {
+        capture,
+        captured_at: selected.captured_at,
+        of: selected.of,
+        recorded,
+    }))
 }
 
 /// Through the shell, because a child process would inherit the pipe that
