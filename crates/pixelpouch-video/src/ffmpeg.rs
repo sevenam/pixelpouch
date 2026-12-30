@@ -110,14 +110,30 @@ pub fn pictures(path: &Path, cut: &Cut, take: Take<'_>) -> Result<(), String> {
             cut.rate
         ))
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-    let mut picture = RgbaImage::new(width, height);
+    // One that stays is handed over as one. Not for too long at once, as
+    // someone may be waiting for it.
+    let most = (cut.rate / 10).max(1);
+    let (mut held, mut times) = (RgbaImage::new(width, height), 0);
+    let mut picture = held.clone();
     // It may round to one more at the end.
     let mut left = cut.count().unwrap_or(u32::MAX);
-    run(command, |output| {
+    let mut more = true;
+    let result = run(command, |output| {
         output.read_exact(&mut picture)?;
+        if times > 0 && (times == most || picture != held) {
+            more = take(&held, std::mem::take(&mut times));
+        }
+        if times == 0 {
+            std::mem::swap(&mut held, &mut picture);
+        }
+        times += 1;
         left -= 1;
-        Ok(take(&picture, 1) && left > 0)
-    })
+        Ok(more && left > 0)
+    });
+    if more && times > 0 {
+        take(&held, times);
+    }
+    result
 }
 
 /// See [`crate::sound::sound`].

@@ -475,7 +475,10 @@ impl<P: Send + 'static> Player<P> {
         let reel = self.reel.as_ref().filter(|r| r.started && self.playing)?;
         Some(match &reel.next {
             Some(next) => next.from.saturating_sub(self.at).clamp(MS, TICK),
-            None if reel.done => TICK,
+            None if reel.done => {
+                let end = self.info.duration.unwrap_or(reel.until);
+                end.saturating_sub(self.at).clamp(MS, TICK)
+            }
             None => POLL,
         })
     }

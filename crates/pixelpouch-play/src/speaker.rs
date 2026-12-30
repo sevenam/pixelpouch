@@ -17,7 +17,7 @@ mod device;
 use device as system;
 
 /// How long it may take until something can be heard.
-const PATIENCE: Duration = Duration::from_secs(3);
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Tells that something can be heard now.
 type Ready = Box<dyn FnOnce() + Send>;

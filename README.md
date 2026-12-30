@@ -45,7 +45,8 @@ A crash inside a graphics driver or another part of the system isn't in the log 
 | `pixelpouch-cloak` | Keeps new windows out of sight on Windows until they are painted |
 | `pixelpouch-library` | Screenshot library / storage |
 | `pixelpouch-record` | Recording the screen to a video |
-| `pixelpouch-video` | Size, length and pictures of videos in the library, and saving them as GIF |
+| `pixelpouch-video` | Size, length, pictures and sound of videos in the library, and saving them as GIF |
+| `pixelpouch-play` | Playing videos: what to show when, and their sound |
 | `pixelpouch-clipboard` | Copying to the system clipboard |
 | `pixelpouch-editor` | Annotations: model, editing, and the renderer for the screen and copies |
 | `pixelpouch-app` | The desktop application binary (`pixelpouch`) |
@@ -226,13 +227,22 @@ Screenshots are ordinary image files in the library folder (**Settings › Libra
 
 ### Videos
 
-MP4 and WebM videos in the library folder are in the library too, marked with their length. They can have a category, tags and a star, are searched like screenshots, and are copied, saved and deleted the same way. `Enter` or a double-click plays one in your system's video player. They can't be edited, so the editor and its strip of newest screenshots pass over them, and text in them isn't read.
+MP4 and WebM videos in the library folder are in the library too, marked with their length. They can have a category, tags and a star, are searched like screenshots, and are copied, saved and deleted the same way. They can't be edited, and text in them isn't read.
+
+`Enter` or a double-click plays a video in the editor. Below it are play and pause, a timeline to click or drag, and the volume, which PixelPouch remembers. On the right you can write a note, as for screenshots. **Open in another player** in the toolbar and in the context menu starts your system's video player instead.
+
+| Key | |
+| --- | --- |
+| `Space` | Play or pause |
+| `←` / `→` | 5 seconds back or forward |
+| `M` | Sound off or on |
+| `Page Up` / `Page Down` | Previous or next in the library |
 
 **Save as GIF…** in the context menu of a video makes a GIF of it, or of a part, for places that don't take videos. Two pictures show where the part starts and ends. Choose how large the GIF should be and how many pictures a second it has: 800 pixels wide and 10 a second at first, and after that what you chose last. The file is saved where you say, not in the library, and has no sound.
 
 GIFs are much larger than videos if a lot moves in them. As only what changes is stored, one of a window where little happens stays small. PixelPouch warns before it makes one that may become large, and shows the size so far while it does, so that you can cancel. A GIF has at most 256 colours for what changes from one picture to the next, so photos and films in it look a little coarser.
 
-Their thumbnails are made by the system, which also reads the videos for GIFs. Where it can't decode a video, there is a film icon instead, and no GIF can be made: on macOS that is so for WebM, on Windows for formats without an installed codec, and on Linux without the program `ffmpeg` (package `ffmpeg`), which the `.deb` recommends.
+Their thumbnails are made by the system, which also reads the videos to play them and for GIFs. Where it can't decode a video, there is a film icon instead, and PixelPouch can neither play it nor make a GIF of it: on macOS that is so for WebM, on Windows for formats without an installed codec, and on Linux without the program `ffmpeg` (package `ffmpeg`), which the `.deb` recommends. Sound on Linux takes PipeWire; without it videos play silently.
 
 ### macOS permission
 

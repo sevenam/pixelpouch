@@ -93,8 +93,8 @@ fn plays_to_the_end_and_over_again() {
             assert!(cinema.player.is_playing());
             let seen = cinema.run(|player, _| !player.is_playing());
             let took = start.elapsed();
-            // Opening the speakers can take three seconds.
-            assert!((ms(1900)..ms(6500)).contains(&took), "{name}: {took:?}");
+            // Opening the speakers can take two seconds.
+            assert!((ms(1900)..ms(5500)).contains(&took), "{name}: {took:?}");
             assert!(!seen.is_empty(), "{name}");
             assert_eq!(cinema.player.position(), ms(2000), "{name}");
         }

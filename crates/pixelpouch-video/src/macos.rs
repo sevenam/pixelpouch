@@ -241,7 +241,7 @@ impl Reader {
     }
 
     /// What comes next; `None` at the end.
-    fn next(&self) -> Result<Option<CFRetained<CMSampleBuffer>>, String> {
+    fn next(&self) -> Result<Option<Retained<CMSampleBuffer>>, String> {
         // SAFETY: reading has started.
         let (sample, status) =
             unsafe { (self.output.copyNextSampleBuffer(), self.source.status()) };
